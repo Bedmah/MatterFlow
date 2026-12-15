@@ -6,8 +6,8 @@
 <p><strong>Mattermost and eXpress in one window for Windows</strong></p>
 <p>Switch between work accounts in tabs.<br>
 Need two chats side by side? Move one to a second monitor.</p>
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.0/MatterFlow-0.1.0-Setup-x64.exe"><img src="download-en.svg" alt="Download for Windows x64"></a></p>
-<p><strong>0.1.0 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.0">What's new</a> · <a href="../LICENSE">MIT</a> · <a href="../README.md">Русский</a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.1/MatterFlow-0.1.1-Setup-x64.exe"><img src="download-en.svg" alt="Download for Windows x64"></a></p>
+<p><strong>0.1.1 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.1">What's new</a> · <a href="../LICENSE">MIT</a> · <a href="../README.md">Русский</a></p>
 </div>
 
 ## What you can do
@@ -22,7 +22,7 @@ Need two chats side by side? Move one to a second monitor.</p>
 1. Open MatterFlow from the Start menu, choose a service, enter the server address and sign in.
 1. Add a second account under Connected services. eXpress requires WebView2 Runtime. Mattermost works without it.
 
-<p><strong>Before installing.</strong> The installer and app are unsigned. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.0/SHA256SUMS.txt">SHA-256 checksums</a> · <a href="COMPATIBILITY_MATRIX.md">Beta limitations</a></p>
+<p><strong>Before installing.</strong> The installer and app are unsigned. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.1/SHA256SUMS.txt">SHA-256 checksums</a> · <a href="COMPATIBILITY_MATRIX.md">Beta limitations</a></p>
 
 <details>
 <summary>Updates and documentation</summary>

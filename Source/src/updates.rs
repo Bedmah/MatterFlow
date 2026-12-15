@@ -288,7 +288,10 @@ mod tests {
     fn versions_and_assets() {
         assert!(parse("0.0.8") < parse("0.1.0\n"));
         assert!(parse("0.1.9") < parse("0.1.10\r\n"));
-        assert_eq!(parse("0.1.0"), parse(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            parse(include_str!("../../version.txt")),
+            parse(env!("CARGO_PKG_VERSION"))
+        );
         for s in [
             "0.0.8\n\n",
             "-1.0.1",

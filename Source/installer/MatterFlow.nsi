@@ -35,27 +35,49 @@ Page custom OptionsPage OptionsLeave
  Quit
 !macroend
 
-
-; Accept a registered path only in this profile. Refuse redirected parents.
-!macro CheckPath prefix
- GetFullPathName $2 "$INSTDIR"
- StrCpy $3 "$PROFILE\"
- StrLen $4 $3
- StrCpy $5 $2 $4
- ${If} $2 != "$INSTDIR"
- ${OrIf} $5 != $3
- ${OrIf} $2 == "$LOCALAPPDATA"
+; Validate the absolute path without requiring the installation to exist.
+; Check every existing component. Missing directories are allowed only before
+; creation, never during extraction or uninstall.
+!macro CheckPath prefix mustExist
+ StrCpy $2 "$INSTDIR"
+ System::Call 'kernel32::GetFullPathNameW(w r2, i ${NSIS_MAX_STRLEN}, w .r3, p 0) i .r4'
+ StrCpy $5 "$PROFILE\"
+ StrLen $6 $5
+ StrCpy $7 $3 $6
+ ${If} $4 == 0
+ ${OrIf} $4 >= ${NSIS_MAX_STRLEN}
+ ${OrIf} $3 != $2
+ ${OrIf} "$PROFILE" == ""
+ ${OrIf} "$LOCALAPPDATA" == ""
+ ${OrIf} $7 != $5
+ ${OrIf} $3 == "$LOCALAPPDATA"
   !insertmacro StopWith 87 "Проверьте каталог установки в профиле пользователя."
  ${EndIf}
  ${Do}
-  System::Call 'kernel32::GetFileAttributesW(w r2)i.r6'
-  ${If} $6 != -1
-   IntOp $6 $6 & 0x400
-   ${If} $6 != 0
-    !insertmacro StopWith 1603 "Каталог перенаправлен. Установка отменена."
+  System::Call 'kernel32::GetFileAttributesW(w r2) i .r6 ?e'
+  Pop $7
+  ${If} $6 == -1
+   ; ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on a fresh install.
+   ${If} $7 != 2
+   ${AndIf} $7 != 3
+    !insertmacro StopWith 1603 "Нет доступа к каталогу установки. Проверьте права на папку."
+   ${EndIf}
+   !if ${mustExist} == 1
+    !insertmacro StopWith 1603 "Не удалось открыть каталог установки."
+   !endif
+  ${Else}
+   ; Require FILE_ATTRIBUTE_DIRECTORY and reject FILE_ATTRIBUTE_REPARSE_POINT.
+   IntOp $6 $6 & 0x410
+   ${If} $6 != 16
+    !insertmacro StopWith 1603 "Путь занят файлом или перенаправлен. Установка отменена."
    ${EndIf}
   ${EndIf}
-  ${${prefix}GetParent} "$2" $2
+  ${${prefix}GetParent} "$2" $3
+  ${If} $3 == ""
+  ${OrIf} $3 == $2
+   !insertmacro StopWith 87 "Не удалось проверить родительский каталог."
+  ${EndIf}
+  StrCpy $2 $3
  ${LoopUntil} $2 == "$PROFILE"
 !macroend
 
@@ -71,11 +93,12 @@ Function .onInit
  ReadRegStr $INSTDIR HKCU "${ARP}" "InstallLocation"
  ${If} $INSTDIR == ""
    StrCpy $INSTDIR "$LOCALAPPDATA\Programs\MatterFlow"
- ${ElseIf} $INSTDIR != "$LOCALAPPDATA\Programs\MatterFlow"
+ ${EndIf}
+ !insertmacro CheckPath "" 0
+ ${If} $INSTDIR != "$LOCALAPPDATA\Programs\MatterFlow"
  ${AndIfNot} ${FileExists} "$INSTDIR\Uninstall-MatterFlow.exe"
    !insertmacro StopWith 87 "Не удалось подтвердить предыдущую установку."
  ${EndIf}
- !insertmacro CheckPath ""
  StrCpy $menu 1
  StrCpy $desk 0
  StrCpy $auto 0
@@ -137,9 +160,19 @@ FunctionEnd
 Section
  SetRegView 64
  SetShellVarContext current
+ ; Revalidate after the options page and create missing parents on demand.
+ !insertmacro CheckPath "" 0
+ ClearErrors
+ CreateDirectory "$INSTDIR"
+ ${If} ${Errors}
+  !insertmacro StopWith 1603 "Не удалось создать каталог MatterFlow. Проверьте доступ к папке."
+ ${EndIf}
+ !insertmacro CheckPath "" 1
  ClearErrors
  SetOutPath "$INSTDIR"
- IfErrors failed
+ ${If} ${Errors}
+  !insertmacro StopWith 1603 "Не удалось открыть каталог MatterFlow для установки."
+ ${EndIf}
  ; Recover interrupted moves before staging any replacements.
  !insertmacro Recover MatterFlow.exe
  !insertmacro Recover LICENSE
@@ -217,7 +250,7 @@ Function un.onInit
  ${If} $0 != "$INSTDIR"
    !insertmacro StopWith 87 "Неизвестный каталог программы."
  ${EndIf}
- !insertmacro CheckPath "un."
+ !insertmacro CheckPath "un." 1
 FunctionEnd
 
 !macro PurgeProfile name
@@ -229,6 +262,7 @@ FunctionEnd
 !macroend
 Section "Uninstall"
  SetRegView 64
+ !insertmacro CheckPath "un." 1
  ClearErrors
  Delete "$INSTDIR\MatterFlow.exe"
  IfFileExists "$INSTDIR\MatterFlow.exe" 0 +3

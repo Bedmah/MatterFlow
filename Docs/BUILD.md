@@ -16,8 +16,15 @@ cargo deny check advisories licenses
 cargo build --release --locked --no-default-features --bin matterflow
 ```
 
-Для упаковки из чистого первого коммита с исходниками выполните в Source `./scripts/release.ps1`. По умолчанию создаётся новый каталог в LocalAppData/MatterFlowBuild. Нужен makensis.exe в PATH или NSIS в Ubuntu WSL. Для распакованного пакета NSIS в WSL переменная MF_NSIS_ROOT указывает на каталог, содержащий usr/bin и usr/share. При этом файлы сборки и источник должны быть доступны пользователю nobody. Для последующих локальных экспериментов независимо от истории Git используйте `./scripts/build.ps1 -OutDir C:\Builds\MatterFlow-test` с новой папкой вне Git. Поддерживаются пути без переноса строк.
+Для локальной сборки установщика 0.1.1 из каталога Source выполните в PowerShell
 
-Скрипт подготовки проверяет version.txt, манифест, ресурсы, ссылки, автора, состав дерева и исходный архив. Публикация ограничена первым импортом 0.1.0, требует отдельного допуска, GitHub CLI и явного флага. Не публикуйте результаты стендов. Локальный тест последовательности доступен через `./scripts/release-test.ps1`. При смене версии меняйте Cargo.toml и обновляйте Cargo.lock, version.txt, заголовок CHANGELOG и обе версии README. Манифест задаёт номер для EXE и интерфейса. Параметры установщика и SBOM берутся из проверенного version.txt.
+```powershell
+$out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToString("N"))
+./scripts/build.ps1 -OutDir $out
+```
+
+Установщик Windows x64, SBOM.json и SHA256SUMS.txt появятся в подпапке release. Нужен makensis.exe в PATH или NSIS в Ubuntu WSL. Для распакованного пакета NSIS в WSL переменная MF_NSIS_ROOT указывает на каталог, содержащий usr/bin и usr/share. При этом файлы сборки и источник должны быть доступны пользователю nobody.
+
+Скрипт release.ps1 рассчитан только на первый импорт 0.1.0. Для следующих версий используйте build.ps1. Скрипт сверяет Cargo.toml и version.txt. Номер для EXE и интерфейса задаётся в Cargo.toml. Обновляйте также Cargo.lock, CHANGELOG и обе версии README.
 
 Примеры с lab предназначены для одноразового сервера и синтетических пользователей. Не запускайте их с рабочими учётными данными. Для обычной сборки опустите lab.
