@@ -1,0 +1,525 @@
+use super::*;
+use egui::text::{LayoutJob, TextFormat};
+use pulldown_cmark::{Event as E, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
+
+pub(super) struct Body {
+    pub job: LayoutJob,
+    pub icons: Vec<(usize, String)>,
+    pub links: Vec<(Range<usize>, String)>,
+    pub code: Vec<String>,
+}
+impl Body {
+    pub fn scaled(mut self, size: u8) -> Self {
+        if size != 15 {
+            for section in &mut self.job.sections {
+                section.format.font_id.size *= f32::from(size) / 15.;
+            }
+        }
+        self
+    }
+}
+pub(super) const TONES: [&str; 6] = [
+    "",
+    "_light_skin_tone",
+    "_medium_light_skin_tone",
+    "_medium_skin_tone",
+    "_medium_dark_skin_tone",
+    "_dark_skin_tone",
+];
+pub(super) fn emoji(name: &str) -> String {
+    if let Some(e) = emojis::get(name) {
+        return e.as_str().into();
+    }
+    let (root, shade) = TONES
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(i, suffix)| name.strip_suffix(suffix).map(|base| (base, i)))
+        .min_by_key(|(base, _)| base.len())
+        .unwrap_or((name, 0));
+    let lookup = match root {
+        "thinking_face" => "thinking",
+        "rolling_on_the_floor_laughing" => "rofl",
+        "robot_face" => "robot",
+        "face_with_rolling_eyes" => "roll_eyes",
+        "slightly_smiling_face" => "slightly_smiling_face",
+        "hugging_face" => "hugs",
+        "face_palm" => "facepalm",
+        "star-struck" => "star_struck",
+        "thumbsup" => "+1",
+        "thumbsdown" => "-1",
+        other => other,
+    };
+    if let Some(e) = emojis::get_by_shortcode(lookup) {
+        return e
+            .skin_tones()
+            .and_then(|mut it| it.nth(shade))
+            .unwrap_or(e)
+            .as_str()
+            .to_string();
+    }
+    format!(":{name}:")
+}
+fn expand(t: &str) -> String {
+    let mut out = String::new();
+    let mut tail = t;
+    while let Some((before, next)) = tail.split_once(':') {
+        out.push_str(before);
+        if let Some((name, rest)) = next.split_once(':')
+            && name.len() <= 72
+            && !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"+-_".contains(&c))
+            && !emoji(name).starts_with(':')
+        {
+            out.push_str(&emoji(name));
+            tail = rest
+        } else {
+            out.push(':');
+            tail = next
+        }
+    }
+    out.push_str(tail);
+    out
+}
+pub(super) fn safe(url: &str) -> bool {
+    !url.chars().any(|c| c.is_control() || c == '\\')
+        && url::Url::parse(url).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.has_host()
+                && u.username().is_empty()
+                && u.password().is_none()
+        })
+}
+fn syntax(job: &mut LayoutJob, t: &str, f: &TextFormat) {
+    for word in t.split_inclusive(|c: char| !c.is_alphanumeric() && c != '_') {
+        let mut style = f.clone();
+        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        if matches!(
+            clean,
+            "let"
+                | "pub"
+                | "mut"
+                | "if"
+                | "else"
+                | "true"
+                | "false"
+                | "fn"
+                | "async"
+                | "await"
+                | "for"
+                | "while"
+                | "import"
+                | "class"
+                | "def"
+                | "const"
+                | "return"
+                | "function"
+                | "var"
+                | "match"
+                | "use"
+                | "struct"
+                | "impl"
+                | "from"
+                | "SELECT"
+                | "FROM"
+                | "WHERE"
+        ) {
+            style.color = acc_color()
+        } else if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+            style.color = ok_color()
+        }
+        job.append(word, 0., style);
+    }
+}
+// Reserve equal column widths only for compact tables. Wide tables still wrap.
+fn columns(text: &str) -> std::collections::VecDeque<Vec<usize>> {
+    let mut tables = std::collections::VecDeque::new();
+    if !text.contains('|') || !text.contains("---") {
+        return tables;
+    }
+    let mut widths = Vec::new();
+    let mut column = 0;
+    let mut len = 0;
+    for evt in Parser::new_ext(text, Options::ENABLE_TABLES) {
+        match evt {
+            E::Start(Tag::Table(align)) => {
+                widths = vec![0; align.len().min(64)];
+                column = 0;
+            }
+            E::Start(Tag::TableCell) => len = 0,
+            E::Text(s) | E::Code(s) if !widths.is_empty() => len += s.chars().count(),
+            E::End(TagEnd::TableCell) => {
+                if let Some(w) = widths.get_mut(column) {
+                    *w = (*w).max(len.min(28))
+                }
+                column += 1;
+            }
+            E::End(TagEnd::TableHead | TagEnd::TableRow) => column = 0,
+            E::End(TagEnd::Table) => tables.push_back(std::mem::take(&mut widths)),
+            _ => {}
+        }
+    }
+    tables
+}
+pub(super) fn render(text: &str, width: f32) -> Body {
+    let mut tables = columns(text);
+    let mut widths = Vec::new();
+    let mut column = 0;
+    let mut cell_start = 0;
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width;
+    let mut fmt = TextFormat::simple(font(15.), txt_color());
+    let mut stack = Vec::new();
+    let mut links = Vec::new();
+    let mut code = Vec::<String>::new();
+    let mut block = false;
+    let mut pending = false;
+    let mut link = None;
+    let mut lists = Vec::new();
+    let mut chars = 0;
+    let mut icons = Vec::new();
+    for evt in Parser::new_ext(
+        text,
+        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
+    ) {
+        if pending && !matches!(evt, E::End(_)) && !job.text.is_empty() {
+            job.append("\n", 0., fmt.clone());
+            chars += 1;
+            pending = false;
+        }
+        match evt {
+            E::Start(tag) => {
+                stack.push(fmt.clone());
+                match tag {
+                    Tag::Strong => fmt.font_id = semibold(fmt.font_id.size),
+                    Tag::Emphasis => fmt.italics = true,
+                    Tag::Strikethrough => fmt.strikethrough = Stroke::new(1_f32, dim_color()),
+                    Tag::Heading { level, .. } => {
+                        fmt.font_id = semibold((24. - level as u8 as f32 * 1.6).max(16.))
+                    }
+                    Tag::BlockQuote(_) => {
+                        fmt.color = dim_color();
+                        job.append("▏ ", 0., fmt.clone());
+                        chars += 2;
+                    }
+                    Tag::CodeBlock(_) => {
+                        block = true;
+                        fmt.font_id = FontId::monospace(14.);
+                        fmt.background = field_color();
+                        code.push(String::new());
+                    }
+                    Tag::List(n) => lists.push(n),
+                    Tag::Item => {
+                        let prefix = if let Some(Some(n)) = lists.last_mut() {
+                            let v = format!("{n}. ");
+                            *n += 1;
+                            v
+                        } else {
+                            "• ".into()
+                        };
+                        let prefix = format!(
+                            "{}{prefix}",
+                            "  ".repeat(lists.len().saturating_sub(1).min(10))
+                        );
+                        chars += prefix.chars().count();
+                        job.append(&prefix, 0., fmt.clone())
+                    }
+                    Tag::Table(_) => {
+                        widths = tables.pop_front().unwrap_or_default();
+                        column = 0;
+                        fmt.font_id = FontId::monospace(14.);
+                    }
+                    Tag::TableHead => fmt.color = acc_color(),
+                    Tag::TableCell => cell_start = chars,
+                    Tag::Link { dest_url, .. } if safe(&dest_url) => {
+                        link = Some((chars, dest_url.to_string()));
+                        fmt.color = acc_color();
+                        fmt.underline = Stroke::new(1_f32, acc_color())
+                    }
+                    _ => {}
+                }
+            }
+            E::End(tag) => {
+                match tag {
+                    TagEnd::Link => {
+                        if let Some((start, url)) = link.take() {
+                            links.push((start..chars, url))
+                        }
+                    }
+                    TagEnd::CodeBlock => {
+                        block = false;
+                        pending = true
+                    }
+                    TagEnd::List(_) => {
+                        lists.pop();
+                        pending = true
+                    }
+                    TagEnd::TableCell => {
+                        column += 1;
+                        if column < widths.len() {
+                            let n = widths[column - 1].saturating_sub(chars - cell_start);
+                            let sep = format!("{} │ ", " ".repeat(n));
+                            job.append(
+                                &sep,
+                                0.,
+                                TextFormat::simple(FontId::monospace(14.), dim_color()),
+                            );
+                            chars += n + 3;
+                        } else if widths.is_empty() {
+                            job.append(" │ ", 0., fmt.clone());
+                            chars += 3;
+                        }
+                    }
+                    TagEnd::Paragraph
+                    | TagEnd::Item
+                    | TagEnd::BlockQuote(_)
+                    | TagEnd::Heading(_) => pending = true,
+                    TagEnd::TableHead | TagEnd::TableRow => {
+                        column = 0;
+                        pending = true
+                    }
+                    _ => {}
+                }
+                if let Some(old) = stack.pop() {
+                    fmt = old
+                }
+            }
+            E::Text(s) if block => {
+                if let Some(chunk) = code.last_mut() {
+                    chunk.push_str(&s);
+                }
+                let body = s.trim_end_matches('\n');
+                syntax(&mut job, body, &fmt);
+                chars += body.chars().count()
+            }
+            E::Code(s) => {
+                let mut f = fmt.clone();
+                f.font_id = FontId::monospace(14.);
+                f.background = field_color();
+                chars += s.chars().count();
+                job.append(&s, 0., f)
+            }
+            E::Html(s) | E::InlineHtml(s) => {
+                chars += s.chars().count();
+                job.append(&s, 0., fmt.clone());
+            }
+            E::Text(s) => {
+                let body = expand(&s);
+                for word in body.split_inclusive(char::is_whitespace) {
+                    let mut f = fmt.clone();
+                    let clean = word.trim_end();
+                    if clean.starts_with(['@', '#']) {
+                        f.color = acc_color();
+                        f.background = selected_color()
+                    }
+                    let mut clean = clean.trim_end_matches(['.', ',', '!', ':', ';', '…']);
+                    if clean.ends_with(')')
+                        && clean.matches(')').count() > clean.matches('(').count()
+                    {
+                        clean = &clean[..clean.len() - 1];
+                    }
+                    if link.is_none() && safe(clean) {
+                        f.color = acc_color();
+                        links.push((chars..chars + clean.chars().count(), clean.to_owned()))
+                    }
+                    if f.color == acc_color() || (word.is_ascii() && !word.contains(':')) {
+                        chars += word.chars().count();
+                        job.append(word, 0., f);
+                        continue;
+                    }
+                    use unicode_segmentation::UnicodeSegmentation;
+                    let mut rest = word;
+                    let mut start = 0;
+                    while !rest.is_empty() {
+                        let g = rest.graphemes(true).next().unwrap();
+                        let custom = rest
+                            .strip_prefix(':')
+                            .and_then(|n| n.split_once(':'))
+                            .map(|(n, _)| n)
+                            .filter(|n| {
+                                (2..=64).contains(&n.len())
+                                    && n.bytes()
+                                        .all(|c| c.is_ascii_alphanumeric() || b"-_+".contains(&c))
+                            });
+                        let len = if let Some(name) = custom {
+                            name.len() + 2
+                        } else {
+                            g.len()
+                        };
+                        if icons.len() < 128
+                            && (custom.is_some() || (!g.is_ascii() && emojis::get(g).is_some()))
+                        {
+                            let plain = &word[start..word.len() - rest.len()];
+                            job.append(plain, 0., f.clone());
+                            chars += plain.chars().count();
+                            icons.push((chars, custom.unwrap_or(g).to_string()));
+                            let mut reserved = f.clone();
+                            reserved.font_id = font(18.);
+                            reserved.color = Color32::TRANSPARENT;
+                            job.append("\u{2003}", 0., reserved);
+                            chars += 1;
+                            start = word.len() - rest.len() + len;
+                        }
+                        rest = &rest[len..];
+                    }
+                    chars += word[start..].chars().count();
+                    job.append(&word[start..], 0., f);
+                }
+            }
+            E::SoftBreak | E::HardBreak => pending = true,
+            E::Rule => {
+                job.append("─────────", 0., fmt.clone());
+                chars += 9;
+                pending = true
+            }
+            E::TaskListMarker(ok) => {
+                job.append(if ok { "☑ " } else { "☐ " }, 0., fmt.clone());
+                chars += 2
+            }
+            _ => {}
+        }
+    }
+    Body {
+        job,
+        links,
+        code,
+        icons,
+    }
+}
+pub(super) fn paint(ui: &Ui, r: &Response, b: &Body, m: &mut media::Media, list: &[Emoji]) {
+    if b.icons.is_empty() || !ui.is_rect_visible(r.rect) {
+        return;
+    }
+    let layout = ui.fonts_mut(|f| f.layout_job(b.job.clone()));
+    for (i, name) in &b.icons {
+        let mut cursor = egui::text::CCursor::new(*i);
+        cursor.prefer_next_row = true;
+        let p = layout.pos_from_cursor(cursor);
+        let after = layout.pos_from_cursor(egui::text::CCursor::new(*i + 1));
+        let span = (after.left() - p.left()).clamp(8., p.height().max(8.));
+        let at = r.rect.min + vec2(p.left() + span * 0.5, p.center().y);
+        let rect = Rect::from_center_size(at, Vec2::splat(span));
+        if ui.is_rect_visible(rect) {
+            popup::draw_glyph(ui, m, list, name, at, span - 0.5);
+            if ui.rect_contains_pointer(rect) {
+                r.clone().on_hover_text(name);
+            }
+        }
+    }
+}
+pub(super) fn link_at(ui: &Ui, r: &Response, b: &Body) -> Option<String> {
+    if b.links.is_empty() {
+        return None;
+    }
+    let at = r.hover_pos()?;
+    let galley = ui.fonts_mut(|f| f.layout_job(b.job.clone()));
+    let index = galley.cursor_from_pos(at - r.rect.min).index;
+    let url = b
+        .links
+        .iter()
+        .find(|(range, _)| range.contains(&index))?
+        .1
+        .clone();
+    r.clone()
+        .on_hover_text(&url)
+        .on_hover_cursor(CursorIcon::PointingHand);
+    r.clicked().then_some(url)
+}
+pub(super) fn highlight(job: &mut egui::text::LayoutJob, query: &str) {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return;
+    }
+    let text = job.text.to_lowercase();
+    if text.len() != job.text.len() {
+        return;
+    }
+    let hits: Vec<_> = text
+        .match_indices(&q)
+        .map(|(at, v)| at..at + v.len())
+        .filter(|r| job.text.get(r.clone()).is_some())
+        .collect();
+    if hits.is_empty() {
+        return;
+    }
+    for part in std::mem::take(&mut job.sections) {
+        let mut begin = part.byte_range.start;
+        let end = part.byte_range.end;
+        for hit in &hits {
+            if hit.end <= begin {
+                continue;
+            }
+            if hit.start >= end {
+                break;
+            }
+            if begin < hit.start {
+                let mut p = part.clone();
+                p.byte_range = begin..hit.start;
+                job.sections.push(p)
+            }
+            let mut p = part.clone();
+            p.byte_range = begin.max(hit.start)..end.min(hit.end);
+            p.format.background = Color32::from_rgb(249, 202, 91);
+            p.format.color = Color32::from_rgb(28, 34, 41);
+            begin = p.byte_range.end;
+            job.sections.push(p);
+        }
+        if begin < end {
+            let mut p = part;
+            p.byte_range = begin..end;
+            job.sections.push(p)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn blocks_and_link_punctuation() {
+        let b = render(
+            "~~~rs\nlet a = 1;\n~~~\n\n~~~js\nalert('x');\n~~~\n\n(слово) https://example.org/a(b).",
+            470.,
+        );
+        assert_eq!(b.code, ["let a = 1;\n", "alert('x');\n"]);
+        assert_eq!(b.links[0].1, "https://example.org/a(b)");
+    }
+    #[test]
+    fn compact_table_columns_align() {
+        let b = render("| Вывод | Код |\n| --- | --- |\n| Да | 200 |", 360.);
+        let lines = b.job.text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].chars().position(|v| v == '│'),
+            lines[1].chars().position(|v| v == '│')
+        );
+        assert!(lines[1].ends_with("200"));
+    }
+    #[test]
+    fn emoji_slots() {
+        assert_eq!(emoji("thumbsup_medium_dark_skin_tone"), "👍🏾");
+        let b = render(
+            "🎉 👩🏽‍💻 :custom_team: :+1_medium_light_skin_tone: `:smile:`",
+            350.,
+        );
+        assert_eq!(
+            b.icons.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(),
+            ["🎉", "👩🏽‍💻", "custom_team", "👍🏼"]
+        );
+        assert!(b.job.text.contains(":smile:"));
+    }
+    #[test]
+    fn no_active_content() {
+        let r = render(
+            "**bold** ~~old~~ [test](javascript:alert) [ok](https://example.invalid) :rocket:",
+            400.,
+        );
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.icons[0].1, "🚀");
+        assert!(!safe("file:///C:/test"));
+        assert!(!safe("https://x@evil.com"))
+    }
+}

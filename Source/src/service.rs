@@ -1,0 +1,662 @@
+use super::*;
+use crate::files::local;
+use futures_util::TryStreamExt;
+use std::path::{Path, PathBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_util::io::ReaderStream;
+fn key(s: &str) -> Result<&str> {
+    if s.is_empty()
+        || s.len() > 200
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        Err(Error::Protocol)
+    } else {
+        Ok(s)
+    }
+}
+struct PartialFile(Option<PathBuf>);
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+impl Api {
+    pub async fn usernames(&self, names: &[String]) -> Result<Vec<User>> {
+        self.post("users/usernames", json!(names)).await
+    }
+    pub async fn config(&self) -> Result<Value> {
+        self.get("config/client?format=old").await
+    }
+    pub async fn preferences(&self) -> Result<Vec<Preference>> {
+        self.get("users/me/preferences").await
+    }
+    pub async fn categories(&self, team: &str) -> Result<Vec<Category>> {
+        let mut board: Sidebar = self
+            .get(&format!("users/me/teams/{}/channels/categories", id(team)?))
+            .await?;
+        board.categories.sort_by_key(|c| {
+            board
+                .order
+                .iter()
+                .position(|v| v == &c.id)
+                .unwrap_or(usize::MAX)
+        });
+        Ok(board.categories)
+    }
+    pub async fn statuses(&self, users: &[String]) -> Result<Vec<Presence>> {
+        self.post("users/status/ids", json!(users)).await
+    }
+    pub async fn custom_emoji(&self, page: usize) -> Result<Vec<Emoji>> {
+        self.get(&format!("emoji?page={page}&per_page=200&sort=name"))
+            .await
+    }
+    pub async fn media(&self, m: &MediaKey) -> Result<Vec<u8>> {
+        let path = match m {
+            MediaKey::Standard(name) => {
+                if name.len() > 180 || !name.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+                    return Err(Error::Protocol);
+                }
+                self.ready()?;
+                let r = self
+                    .check(
+                        self.http
+                            .get(format!("{}/static/emoji/{name}.png", self.base))
+                            .send()
+                            .await?,
+                    )
+                    .await?;
+                return bytes(r, 128 * 1024).await;
+            }
+            MediaKey::Avatar(u, t) => format!("users/{}/image?_={t}", id(u)?),
+            MediaKey::Preview(f) => format!("files/{}/preview", id(f)?),
+            MediaKey::Thumbnail(f) => format!("files/{}/thumbnail", id(f)?),
+            MediaKey::Full(f) => format!("files/{}", id(f)?),
+            MediaKey::Named(n) => format!("emoji/{}/image", self.emoji_by_name(n).await?.id),
+            MediaKey::Emoji(e) => format!("emoji/{}/image", id(e)?),
+        };
+        bytes(
+            self.request(self.http.get(self.url(&path))).await?,
+            if matches!(m, MediaKey::Full(_)) {
+                32 << 20
+            } else {
+                3 << 20
+            },
+        )
+        .await
+    }
+    pub async fn directory(&self, team: &str, term: &str) -> Result<Vec<Channel>> {
+        self.post(
+            &format!("teams/{}/channels/search", id(team)?),
+            json!({"term":term,"include_search_by_id":false}),
+        )
+        .await
+    }
+    pub async fn participants(&self, ch: &str, page: usize) -> Result<Vec<User>> {
+        self.get(&format!(
+            "users?in_channel={}&page={page}&per_page=100",
+            id(ch)?
+        ))
+        .await
+    }
+    pub async fn upload_avatar(&self, user: &str, path: &Path) -> Result<()> {
+        let path = path.to_owned();
+        let (name, b) = tokio::task::spawn_blocking(move || crate::files::read(&path))
+            .await
+            .map_err(|_| Error::LocalFile)??;
+        if !matches!(
+            image::guess_format(&b),
+            Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+        ) {
+            return Err(Error::LocalFile);
+        }
+        let form = reqwest::multipart::Form::new()
+            .part("image", reqwest::multipart::Part::bytes(b).file_name(name));
+        self.request(
+            self.http
+                .post(self.url(&format!("users/{}/image", id(user)?)))
+                .multipart(form),
+        )
+        .await?;
+        Ok(())
+    }
+    // Playbooks exposes its own versioned API under the configured Site URL.
+    // Never use a manifest-provided host or send a session to a link in a card.
+    pub async fn playbooks(
+        &self,
+        team: &str,
+        runs: bool,
+        page: usize,
+        detail: Option<&str>,
+    ) -> Result<Value> {
+        let kind = if runs { "runs" } else { "playbooks" };
+        let team = id(team)?;
+        let url = format!("{}/plugins/playbooks/api/v0/{kind}", self.base);
+        let path = match detail {
+            Some(key) => format!("{url}/{}", id(key)?),
+            None => format!("{url}?team_id={team}&page={page}&per_page=30"),
+        };
+        let mut data: Value = decode(self.request(self.http.get(path)).await?).await?;
+        let valid = |v: &Value| {
+            v["team_id"].as_str() == Some(team)
+                && v["id"].as_str().is_some_and(|s| id(s).is_ok())
+                && v["delete_at"].as_i64().unwrap_or(0) == 0
+        };
+        if let Some(key) = detail {
+            if !valid(&data) || data["id"] != key {
+                return Err(Error::Forbidden);
+            }
+        } else if data["items"].is_null() && data["total_count"] == 0 {
+            data["items"] = json!([]);
+        } else {
+            let items = data["items"].as_array_mut().ok_or(Error::Protocol)?;
+            items.retain(valid);
+            items.truncate(30);
+        }
+        Ok(data)
+    }
+    /// Read on demand. The current active endpoint does not expose media state.
+    /// Older versions also expose a per-channel snapshot with session details.
+    pub async fn call_snapshot(&self, channel: &str) -> Result<CallSnapshot> {
+        let channel = id(channel)?;
+        let base = format!("{}/plugins/com.mattermost.calls", self.base);
+        let active = match self
+            .request(self.http.get(format!("{base}/calls/{channel}/active")))
+            .await
+        {
+            Ok(resp) => {
+                #[derive(Deserialize)]
+                struct Status {
+                    active: bool,
+                }
+                let value: Status = decode(resp).await?;
+                if !value.active {
+                    return Ok(CallSnapshot::default());
+                }
+                true
+            }
+            Err(Error::Missing) => false,
+            Err(e) => return Err(e),
+        };
+        let response = match self
+            .request(self.http.get(format!("{base}/{channel}")))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(Error::Missing) if active => {
+                return Ok(CallSnapshot {
+                    active: true,
+                    ..Default::default()
+                });
+            }
+            Err(e) => return Err(e),
+        };
+        let state: Value = decode(response).await?;
+        if state["channel_id"].as_str() != Some(channel) {
+            return Err(Error::Protocol);
+        }
+        let call = &state["call"];
+        if call.is_null() {
+            return Ok(CallSnapshot::default());
+        }
+        id(call["id"].as_str().ok_or(Error::Protocol)?)?;
+        let mut summary = CallSnapshot {
+            active: true,
+            thread: ["thread_id", "post_id"]
+                .iter()
+                .find_map(|key| id(call[*key].as_str()?).ok().map(str::to_owned)),
+            sharing: call["screen_sharing_session_id"]
+                .as_str()
+                .map(|s| !s.is_empty()),
+            ..Default::default()
+        };
+        if let Some(sessions) = call["sessions"].as_array() {
+            let mut people = std::collections::HashSet::new();
+            let mut video = std::collections::HashSet::new();
+            let mut complete = true;
+            for sess in sessions {
+                let name = id(sess["user_id"].as_str().ok_or(Error::Protocol)?)?;
+                people.insert(name);
+                match sess["video"].as_bool() {
+                    Some(true) => {
+                        video.insert(name);
+                    }
+                    Some(false) => {}
+                    None => complete = false,
+                }
+            }
+            summary.participants = Some(people.len());
+            summary.camera = complete.then_some(video.len())
+        }
+        Ok(summary)
+    }
+
+    pub async fn plugin_names(&self) -> Result<Vec<String>> {
+        let list: Vec<Value> = self.get("plugins/webapp").await?;
+        Ok(list
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .collect())
+    }
+    pub async fn submit_form(&self, form: Value) -> Result<Value> {
+        self.post("actions/dialogs/submit", form).await
+    }
+    pub async fn integration(&self, team: &str, c: &Command) -> Result<Value> {
+        match c {
+            Command::Action(p, action, option) => {
+                self.post(
+                    &format!("posts/{}/actions/{}", id(p)?, key(action)?),
+                    json!({"selected_option":option}),
+                )
+                .await
+            }
+            Command::Slash(ch, root, text) => {
+                self.post(
+                    "commands/execute",
+                    json!({"channel_id":id(ch)?,"team_id":id(team)?,"root_id":root,"command":text}),
+                )
+                .await
+            }
+            _ => Err(Error::Protocol),
+        }
+    }
+    pub async fn command(&self, team: &str, user: &str, c: &Command) -> Result<Option<Channel>> {
+        let uid = id(user)?;
+        let categories = || -> Result<String> {
+            Ok(format!(
+                "users/{uid}/teams/{}/channels/categories",
+                id(team)?
+            ))
+        };
+        let put = |s: &str, data: Value| self.http.put(self.url(s)).json(&data);
+        let delete = |s: &str| self.http.delete(self.url(s));
+        let post = |s: &str, data: Value| self.http.post(self.url(s)).json(&data);
+        let b=match c{
+ Command::Category(v) if v.id.is_empty()=>post(&categories()?,json!({"user_id":uid,"team_id":id(team)?,"type":"custom","display_name":v.display_name,"channel_ids":[]})),
+ Command::Category(v)=>put(&format!("{}/{}",categories()?,key(&v.id)?),json!(v)),
+ Command::Move(list)=>put(&categories()?,json!(list)),
+ Command::RemoveCategory(cid)=>delete(&format!("{}/{}",categories()?,key(cid)?)),
+ Command::ReadChannels(ids)=>{if ids.is_empty(){return Err(Error::Protocol)}for ch in ids{id(ch)?;} post("channels/members/me/mark_read",json!(ids))},
+ Command::Order(list)=>put(&format!("{}/order",categories()?),json!(list)),
+ Command::Preference(cat,name,value)=>{
+ let body=json!([{"category":cat,"user_id":uid,"name":name,"value":value.as_deref().unwrap_or("")}]);
+ if value.is_some(){put("users/me/preferences",body)}else{post("users/me/preferences/delete",body)}
+ },
+ Command::Join(ch,u,yes)=>if *yes{post(&format!("channels/{}/members",id(ch)?),json!({"user_id":id(u)?}))}else{delete(&format!("channels/{}/members/{}",id(ch)?,id(u)?))},
+ Command::Mute(ch,on)=>put(&format!("channels/{}/members/{uid}/notify_props",id(ch)?),json!({"channel_id":ch,"user_id":uid,"mark_unread":if *on{"mention"}else{"all"}})),
+ Command::Create(title,slug,private)=>return self.post("channels",json!({"team_id":id(team)?,"display_name":title,"name":slug,"type":if *private{"P"}else{"O"}})).await.map(Some),
+ Command::Group(users)=>{let mut all=users.clone();all.push(uid.to_owned());return self.post("channels/group",json!(all)).await.map(Some)},
+ Command::Profile(v)=>put("users/me/patch",json!({"first_name":v.first_name,"last_name":v.last_name,"nickname":v.nickname,"position":v.position})),
+ Command::Notify(mode)=>{let mut props=self.me().await?.notify_props;props["desktop"]=json!(mode);put("users/me/patch",json!({"notify_props":props}))},
+ Command::Status(v)=>put(&format!("users/{uid}/status"),json!({"user_id":uid,"status":v})),
+ Command::Custom(status)=>{let path=format!("users/{uid}/status/custom");match status{None=>delete(&path),Some(v)=>put(&path,v.clone())}},
+ Command::Pin(p,on)=>post(&format!("posts/{}/{}",id(p)?,if *on{"pin"}else{"unpin"}),json!({})),
+ Command::Follow(p,on)=>{let s=format!("users/{uid}/teams/{}/threads/{}/following",id(team)?,id(p)?);if *on{put(&s,json!({}))}else{delete(&s)}},
+ Command::Action(..)|Command::Slash(..)=>{self.integration(team,c).await?;return Ok(None)},
+ };
+        self.request(b).await?;
+        Ok(None)
+    }
+    pub async fn tracked(&self, team: &str) -> Result<Vec<Thread>> {
+        Ok(self
+            .tracked_page(team, None, PAGE)
+            .await?
+            .threads
+            .unwrap_or_default())
+    }
+    pub async fn tracked_page(
+        &self,
+        team: &str,
+        before: Option<&str>,
+        size: usize,
+    ) -> Result<Threads> {
+        let mut path = format!(
+            "users/me/teams/{}/threads?per_page={}&extended=true",
+            id(team)?,
+            size.clamp(1, 100)
+        );
+        if let Some(cursor) = before {
+            path.push_str(&format!("&before={}", id(cursor)?));
+        }
+        self.get(&path).await
+    }
+    pub async fn read_thread(&self, team: &str, root: &str, at: i64) -> Result<()> {
+        self.request(self.http.put(self.url(&format!(
+            "users/me/teams/{}/threads/{}/read/{at}",
+            id(team)?,
+            id(root)?
+        ))))
+        .await?;
+        Ok(())
+    }
+    pub async fn thread_page(&self, p: &str, cursor: Option<(&str, i64)>) -> Result<Vec<Post>> {
+        let mut path = format!("posts/{}/thread?perPage=60&direction=up", id(p)?);
+        if let Some((before, ts)) = cursor {
+            path.push_str(&format!("&fromPost={}&fromCreateAt={ts}", id(before)?))
+        }
+        let result: PostList = self.get(&path).await?;
+        let mut posts: Vec<_> = result
+            .posts
+            .into_values()
+            .filter(|v| v.id == p || v.root_id == p)
+            .collect();
+        posts.sort_by_key(|v| v.create_at);
+        Ok(posts)
+    }
+    pub async fn pinned(&self, ch: &str) -> Result<Vec<Post>> {
+        let v: PostList = self.get(&format!("channels/{}/pinned", id(ch)?)).await?;
+        Ok(v.ordered())
+    }
+    pub async fn saved(&self, team: &str) -> Result<Vec<Post>> {
+        Ok(self.saved_page(team, 0, PAGE).await?.0)
+    }
+    pub async fn saved_page(
+        &self,
+        team: &str,
+        page: usize,
+        size: usize,
+    ) -> Result<(Vec<Post>, bool)> {
+        let size = size.clamp(1, 100);
+        let v: PostList = self
+            .get(&format!(
+                "users/me/posts/flagged?team_id={}&page={page}&per_page={size}",
+                id(team)?
+            ))
+            .await?;
+        let more = v.has_next.unwrap_or(v.order.len() >= size);
+        Ok((v.ordered(), more))
+    }
+    pub async fn search_files(&self, team: &str, term: &str) -> Result<Vec<FileInfo>> {
+        let list: FileList = self
+            .post(
+                &format!("teams/{}/files/search", id(team)?),
+                json!({"terms":term,"is_or_search":false}),
+            )
+            .await?;
+        let mut map = list.file_infos.unwrap_or_default();
+        Ok(list
+            .order
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|k| map.remove(&k))
+            .collect())
+    }
+    pub async fn remind(&self, user: &str, post: &str, seconds: i64) -> Result<()> {
+        if seconds <= jiff::Timestamp::now().as_second()
+            || jiff::Timestamp::from_second(seconds).is_err()
+        {
+            return Err(Error::Rejected(400));
+        }
+        let path = format!("users/{}/posts/{}/reminder", id(user)?, id(post)?);
+        self.request(
+            self.http
+                .post(self.url(&path))
+                .json(&json!({"target_time":seconds})),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn get_post(&self, p: &str) -> Result<Post> {
+        self.get(&format!("posts/{}", id(p)?)).await
+    }
+    pub async fn around(&self, p: &str) -> Result<(String, Vec<Post>)> {
+        let center = self.get_post(p).await?;
+        let ch = center.channel_id.clone();
+        let path = format!("channels/{}/posts?per_page=30&after={}", id(&ch)?, id(p)?);
+        let (mut before, after) =
+            tokio::try_join!(self.history(&ch, Some(p)), self.get::<PostList>(&path))?;
+        before.push(center);
+        before.extend(after.ordered());
+        before.retain(|v| v.channel_id == ch);
+        Ok((ch, before))
+    }
+    pub async fn channel_page(
+        &self,
+        ch: &str,
+        before: Option<&str>,
+        crt: bool,
+    ) -> Result<Vec<Post>> {
+        let mut path = format!(
+            "channels/{}/posts?per_page={PAGE}&collapsedThreads={crt}&collapsedThreadsExtended={crt}",
+            id(ch)?
+        );
+        if let Some(b) = before {
+            path.push_str(&format!("&before={}", id(b)?))
+        }
+        let list: PostList = self.get(&path).await?;
+        Ok(list
+            .ordered()
+            .into_iter()
+            .filter(|v| v.channel_id == ch)
+            .collect())
+    }
+    pub async fn post_files(
+        &self,
+        ch: &str,
+        text: &str,
+        pending: &str,
+        root: &str,
+        files: &[String],
+    ) -> Result<Post> {
+        if files.is_empty() {
+            return self.send(ch, text, pending, root).await;
+        }
+        let p:Post=self.post("posts",json!({"channel_id":id(ch)?,"message":text,"pending_post_id":pending,"root_id":root,"file_ids":files})).await?;
+        if p.channel_id != ch || id(&p.id).is_err() {
+            return Err(Error::Protocol);
+        }
+        Ok(p)
+    }
+    pub async fn upload_path(
+        &self,
+        ch: &str,
+        path: &Path,
+        progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    ) -> Result<String> {
+        local(path)?;
+        let name = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .filter(|v| !v.contains(['"', '\\', '/']) && !v.chars().any(char::is_control))
+            .ok_or(Error::LocalFile)?;
+        let meta = tokio::fs::symlink_metadata(path)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        let size = meta.len();
+        if !meta.is_file() || size == 0 {
+            return Err(Error::LocalFile);
+        }
+        let cfg = self.config().await?;
+        if cfg["EnableFileAttachments"] == "false" || cfg["EnableFileAttachments"] == false {
+            return Err(Error::Forbidden);
+        }
+        if cfg["MaxFileSize"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .or_else(|| cfg["MaxFileSize"].as_u64())
+            .is_some_and(|max| size > max)
+        {
+            return Err(Error::TooLarge);
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        let mut sent = 0;
+        let reader = ReaderStream::with_capacity(file.take(size), 64 * 1024).inspect_ok(move |b| {
+            sent += b.len() as u64;
+            progress(sent, size)
+        });
+        let part =
+            reqwest::multipart::Part::stream_with_length(reqwest::Body::wrap_stream(reader), size)
+                .file_name(name.to_owned());
+        let form = reqwest::multipart::Form::new()
+            .text("channel_id", id(ch)?.to_owned())
+            .part("files", part);
+        let resp = self
+            .request(
+                self.http
+                    .post(self.url("files"))
+                    .multipart(form)
+                    .timeout(Duration::from_secs(3600)),
+            )
+            .await?;
+        let v: Value = decode(resp).await?;
+        Ok(id(v["file_infos"][0]["id"].as_str().ok_or(Error::Protocol)?)?.into())
+    }
+    pub async fn download_path(
+        &self,
+        f: &FileInfo,
+        path: &Path,
+        progress: impl Fn(u64, u64),
+    ) -> Result<()> {
+        local(path)?;
+        let size = u64::try_from(f.size).map_err(|_| Error::Protocol)?;
+        let mut r = self
+            .request(
+                self.http
+                    .get(self.url(&format!("files/{}", id(&f.id)?)))
+                    .timeout(Duration::from_secs(3600)),
+            )
+            .await?;
+        let tmp = path.with_file_name(format!(".matterflow-{:032x}.part", rand::random::<u128>()));
+        let mut partial = PartialFile(None);
+        let mut out = tokio::fs::File::create_new(&tmp)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        partial.0 = Some(tmp.clone());
+        let mut done = 0;
+        while let Some(b) = r.chunk().await? {
+            done += b.len() as u64;
+            if done > size {
+                return Err(Error::TooLarge);
+            }
+            out.write_all(&b).await.map_err(|_| Error::LocalFile)?;
+            progress(done, size)
+        }
+        if size != done {
+            return Err(Error::Protocol);
+        }
+        out.flush().await.map_err(|_| Error::LocalFile)?;
+        drop(out);
+        tokio::fs::hard_link(&tmp, path)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        drop(partial);
+        Ok(())
+    }
+}
+impl Api {
+    pub async fn emoji_by_name(&self, name: &str) -> Result<Emoji> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'_' | b'+'))
+        {
+            return Err(Error::Protocol);
+        }
+        let emoji: Emoji = self.get(&format!("emoji/name/{name}")).await?;
+        if emoji.name != name {
+            return Err(Error::Protocol);
+        }
+        id(&emoji.id)?;
+        Ok(emoji)
+    }
+    pub async fn find_emoji(&self, q: &str) -> Result<Vec<Emoji>> {
+        self.post("emoji/search", json!({"term":q})).await
+    }
+    pub async fn read_all_threads(&self, team: &str) -> Result<()> {
+        self.request(
+            self.http
+                .put(self.url(&format!("users/me/teams/{}/threads/read", id(team)?))),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn latest_reply(&self, root: &str) -> Result<Option<Post>> {
+        let list: PostList = self
+            .get(&format!(
+                "posts/{}/thread?perPage=2&direction=up",
+                id(root)?
+            ))
+            .await?;
+        Ok(list
+            .posts
+            .into_values()
+            .filter(|p| p.root_id == root && p.delete_at == 0)
+            .max_by_key(|p| p.create_at))
+    }
+    pub async fn working_posts(&self, team: &str, scheduled: bool) -> Result<Vec<WorkingPost>> {
+        let team = id(team)?;
+        let mut posts: Vec<WorkingPost> = if scheduled {
+            let mut rows: std::collections::HashMap<String, Option<Vec<WorkingPost>>> = self
+                .get(&format!(
+                    "posts/scheduled/team/{team}?includeDirectChannels=true"
+                ))
+                .await?;
+            [team, "directChannels"]
+                .into_iter()
+                .flat_map(|k| rows.remove(k).flatten().unwrap_or_default())
+                .collect()
+        } else {
+            self.get::<Option<Vec<WorkingPost>>>(&format!("users/me/teams/{team}/drafts"))
+                .await?
+                .unwrap_or_default()
+        };
+        posts.retain(|p| {
+            id(&p.channel_id).is_ok()
+                && (!scheduled || id(&p.id).is_ok())
+                && (p.root_id.is_empty() || id(&p.root_id).is_ok())
+        });
+        posts.sort_by_key(|p| {
+            if scheduled {
+                p.scheduled_at
+            } else {
+                p.update_at.saturating_neg()
+            }
+        });
+        Ok(posts)
+    }
+    pub async fn save_work(&self, post: &WorkingPost, scheduled: bool) -> Result<WorkingPost> {
+        id(&post.channel_id)?;
+        if !post.root_id.is_empty() {
+            id(&post.root_id)?;
+        }
+        for f in post.file_ids.iter().flatten() {
+            id(f)?;
+        }
+        let req = if !scheduled {
+            self.http.post(self.url("drafts"))
+        } else if post.id.is_empty() {
+            self.http.post(self.url("posts/schedule"))
+        } else {
+            self.http
+                .put(self.url(&format!("posts/schedule/{}", id(&post.id)?)))
+        };
+        let saved: WorkingPost = decode(self.request(req.json(post)).await?).await?;
+        if saved.channel_id != post.channel_id
+            || saved.root_id != post.root_id
+            || scheduled && (id(&saved.id).is_err() || !post.id.is_empty() && post.id != saved.id)
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(saved)
+    }
+    pub async fn remove_work(&self, p: &WorkingPost, scheduled: bool) -> Result<()> {
+        let route = if scheduled {
+            format!("posts/schedule/{}", id(&p.id)?)
+        } else {
+            let mut url = format!("users/me/channels/{}/drafts", id(&p.channel_id)?);
+            if !p.root_id.is_empty() {
+                url.push('/');
+                url.push_str(id(&p.root_id)?);
+            }
+            url
+        };
+        self.request(self.http.delete(self.url(&route))).await?;
+        Ok(())
+    }
+}

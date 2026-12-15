@@ -1,0 +1,147 @@
+//! Independent credential targets. No plaintext fallback.
+use crate::api::{Error, Result, Session};
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::*,
+    };
+    use zeroize::Zeroizing;
+    fn target(key: &str) -> Vec<u16> {
+        key.encode_utf16().chain([0]).collect()
+    }
+    pub fn read(key: &str) -> Result<Option<Session>> {
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: NUL terminated key lives through the call. A successful CredReadW
+        // returns the complete allocation, including its blob, valid until CredFree.
+        unsafe {
+            if CredReadW(target(key).as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) == 0 {
+                return if GetLastError() == ERROR_NOT_FOUND {
+                    Ok(None)
+                } else {
+                    Err(Error::Vault)
+                };
+            }
+            let cred = &*ptr;
+            let result = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                Err(Error::Vault)
+            } else {
+                let data = std::slice::from_raw_parts(
+                    cred.CredentialBlob,
+                    cred.CredentialBlobSize as usize,
+                );
+                serde_json::from_slice(data)
+                    .map(Some)
+                    .map_err(|_| Error::Vault)
+            };
+            CredFree(ptr.cast());
+            result
+        }
+    }
+    pub fn write(key: &str, s: &Session) -> Result<()> {
+        let mut name = target(key);
+        let mut user = target("MatterFlow");
+        let mut bytes = Zeroizing::new(serde_json::to_vec(s).map_err(|_| Error::Vault)?);
+        if bytes.len() > 2560 {
+            return Err(Error::Vault);
+        }
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: name.as_mut_ptr(),
+            UserName: user.as_mut_ptr(),
+            CredentialBlobSize: bytes.len() as u32,
+            CredentialBlob: bytes.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            ..Default::default()
+        };
+        // SAFETY: buffers above remain live while the OS copies the credential.
+        if unsafe { CredWriteW(&cred, 0) } == 0 {
+            Err(Error::Vault)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn clear(key: &str) -> Result<()> {
+        // SAFETY: the target string is NUL terminated and valid during the call.
+        unsafe {
+            if CredDeleteW(target(key).as_ptr(), CRED_TYPE_GENERIC, 0) == 0
+                && GetLastError() != ERROR_NOT_FOUND
+            {
+                Err(Error::Vault)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    #[cfg(test)]
+    #[tokio::test]
+    #[ignore = "requires isolated Team Edition fixture and FLOW_TEST_PASSWORD"]
+    async fn restore_real_session() {
+        use crate::api::Api;
+        let key = format!("MatterFlow/Test/{:032x}", rand::random::<u128>());
+        let pw = std::env::var("FLOW_TEST_PASSWORD").unwrap();
+        let (api, u) = Api::new("http://127.0.0.1:18065")
+            .unwrap()
+            .login("flowanna", &pw, "")
+            .await
+            .unwrap();
+        write(&key, &api.session(&u)).unwrap();
+        drop(api);
+        let session = read(&key).unwrap().unwrap();
+        clear(&key).unwrap();
+        let fresh = Api::restore(&session).unwrap();
+        assert_eq!(fresh.me().await.unwrap().id, u.id);
+        fresh.logout().await.unwrap();
+    }
+    #[cfg(test)]
+    #[test]
+    fn vault_roundtrip() {
+        let key = format!("MatterFlow/Test/{:032x}", rand::random::<u128>());
+        let sample: Session = serde_json::from_str(
+            r#"{"base":"https://example.invalid/chat","token":"only-synthetic","user_id":"test"}"#,
+        )
+        .unwrap();
+        write(&key, &sample).unwrap();
+        let restored = read(&key).unwrap().unwrap();
+        clear(&key).unwrap();
+        assert!(read(&key).unwrap().is_none());
+        assert_eq!(restored.base, sample.base);
+        assert!(serde_json::to_vec(&sample).unwrap() == serde_json::to_vec(&restored).unwrap());
+    }
+}
+#[cfg(windows)]
+const KEY: &str = "MatterFlow/Session/v1";
+
+#[cfg(windows)]
+fn target(slot: u8) -> String {
+    if slot == 0 {
+        KEY.into()
+    } else {
+        format!("{KEY}/{slot}")
+    }
+}
+#[cfg(windows)]
+pub fn load(slot: u8) -> Result<Option<Session>> {
+    windows::read(&target(slot))
+}
+#[cfg(windows)]
+pub fn save(slot: u8, s: &Session) -> Result<()> {
+    windows::write(&target(slot), s)
+}
+#[cfg(windows)]
+pub fn forget(slot: u8) -> Result<()> {
+    windows::clear(&target(slot))
+}
+#[cfg(not(windows))]
+pub fn load(_: u8) -> Result<Option<Session>> {
+    Ok(None)
+}
+#[cfg(not(windows))]
+pub fn save(_: u8, _: &Session) -> Result<()> {
+    Err(Error::Vault)
+}
+#[cfg(not(windows))]
+pub fn forget(_: u8) -> Result<()> {
+    Ok(())
+}

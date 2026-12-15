@@ -1,0 +1,57 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Контрольная страница WebView2</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#111922;color:#e3edf6;font:16px 'Segoe UI',sans-serif}
+main{width:min(740px,86%);margin:7vh auto}header{color:#65dfc2;letter-spacing:1.6px;font-weight:600;font-size:12px}
+h1{font-size:30px;font-weight:600;margin:10px 0 7px}p{color:#a7bacc;line-height:1.55;margin-top:8px}
+section{margin:28px 0 20px;background:#1a2532;border:1px solid #293849;border-radius:16px;padding:8px 24px}
+div{display:flex;justify-content:space-between;padding:18px 0;border-bottom:1px solid #2c3949}div:last-child{border:0}b{color:#65dfc2;font-weight:500}small{color:#99aec3}
+</style><main><header>MATTERFLOW &nbsp; / &nbsp; ЛОКАЛЬНАЯ ПРОВЕРКА</header>
+<h1>Профиль WebView2</h1><p>Проверка вкладки eXpress на изолированной странице. Корпоративный сервер не используется.</p>
+<section><div>Источник <b>127.0.0.1</b></div><div>Состояние сеанса <b id="session">Ожидание входа</b></div><div>Хранилище сайта <b id="db">Открытие…</b></div><div>Уведомления <b id="perm">Запрос разрешения</b></div></section>
+<small>Тестовая страница ·  Это не интерфейс официального eXpress</small></main>
+<script>
+const notify = data => window.postMessage(data,location.origin);
+const report = tag=>fetch('/event/'+tag).catch(()=>{});
+const openDB=indexedDB.open('check',1);
+openDB.onupgradeneeded=()=>openDB.result.createObjectStore('state');
+let storage;
+function signed() {
+ document.getElementById('session').innerText='Вход подтверждён';
+ notify({type:'login'});notify({type:'unreadChatsCounter',payload:{counter:7}});
+}
+function independent(){
+ document.cookie='lab=2; SameSite=Strict; Path=/; Max-Age=1800';
+ localStorage.setItem('test','other');
+ const tx=storage.transaction('state','readwrite');tx.objectStore('state').put(2,'id');
+ tx.oncomplete=()=>{report('saved2');document.getElementById('session').innerText='Второй тестовый аккаунт';};
+}
+function create(){
+ document.cookie='lab=1; SameSite=Strict; Path=/; Max-Age=1800';
+ localStorage.setItem('test','persist');
+ const tx=storage.transaction('state','readwrite');tx.objectStore('state').put(1,'id');
+ tx.oncomplete=()=>{signed();report('saved');document.getElementById('db').innerText='Cookie, Local Storage и IndexedDB записаны';
+ setTimeout(()=>document.getElementById('perm').innerText=Notification.permission==='granted'?'Разрешены':'Ожидание разрешения',500)};
+}
+openDB.onsuccess=()=>{
+ storage=openDB.result;
+ const r=storage.transaction('state').objectStore('state').get('id');
+ r.onsuccess=()=>{
+ const valid=r.result===1 && localStorage.getItem('test')==='persist' && document.cookie.includes('lab=1');
+ document.getElementById('db').innerText=valid?'Cookie, Local Storage и IndexedDB сохранены':'Хранилище открыто';
+ if (valid){signed();report('restored')}else if(r.result===2 && localStorage.getItem('test')==='other' && document.cookie.includes('lab=2')){
+ document.getElementById('session').innerText='Второй тестовый аккаунт';
+ report('restored2');
+ }else if(!r.result && !localStorage.getItem('test') && !document.cookie.includes('lab=1'))report('empty');
+ }
+};
+function alertSite(){
+ const n=new Notification('Проверка уведомления',{body:'Локальный стенд',tag:'fixed'});
+ n.onshow=()=>report('shown');n.onclick=()=>report('clicked');n.onclose=()=>report('closed');
+}
+function download(){let a=document.createElement('a');a.href='/download';a.download='fixture.bin';a.click();}
+function popup(){window.open('/popup','lab')}
+function logout(){notify({type:'logout'});}
+function expire(){location.hash='/session-expired'}
+function permissions(){Notification.requestPermission().then(v=>{document.getElementById('perm').innerText=v;report(v);});}
+document.getElementById('perm').innerText=Notification.permission==='granted'?'Разрешены':'Ожидание разрешения';
+</script></html>

@@ -1,0 +1,560 @@
+use crate::model::*;
+use reqwest::{Client, RequestBuilder, Response, redirect};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use url::Url;
+use zeroize::Zeroizing;
+
+#[path = "oauth.rs"]
+mod oauth;
+#[path = "service.rs"]
+mod service;
+pub type Result<T> = std::result::Result<T, Error>;
+pub const PAGE: usize = 60;
+#[derive(Clone, Debug, Default)]
+pub struct CallSnapshot {
+    pub active: bool,
+    pub participants: Option<usize>,
+    pub camera: Option<usize>,
+    pub sharing: Option<bool>,
+    pub thread: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Address,
+    Network,
+    Timeout,
+    Protocol,
+    Login,
+    Mfa,
+    Expired,
+    Unauthorized,
+    Forbidden,
+    Missing,
+    Rate(u64),
+    Server(u16),
+    Rejected(u16),
+    Vault,
+    TooLarge,
+    LocalFile,
+    Terms,
+}
+impl Error {
+    pub fn uncertain(self) -> bool {
+        matches!(
+            self,
+            Self::Timeout
+                | Self::Network
+                | Self::Protocol
+                | Self::Server(_)
+                | Self::Rejected(408)
+                | Self::TooLarge
+        )
+    }
+}
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        if e.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Network
+        }
+    }
+}
+pub fn normalize(address: &str) -> Result<String> {
+    let raw = address.trim();
+    if raw.is_empty()
+        || raw.contains(['\\', '?', '#', '@'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::Address);
+    }
+    let text = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let u = Url::parse(&text).map_err(|_| Error::Address)?;
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || !(u.scheme() == "https" || (u.scheme() == "http" && local))
+    {
+        return Err(Error::Address);
+    }
+    Ok(u.as_str().trim_end_matches('/').into())
+}
+fn id(s: &str) -> Result<&str> {
+    if s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        Ok(s)
+    } else {
+        Err(Error::Protocol)
+    }
+}
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Session {
+    pub base: String,
+    pub user_id: String,
+    token: String,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.token)
+    }
+}
+#[derive(Clone)]
+pub struct Api {
+    pub base: String,
+    pub(crate) http: Client,
+    pub(crate) token: Arc<Zeroizing<String>>,
+    cooldown: Arc<Mutex<Option<Instant>>>,
+}
+pub struct Site {
+    pub base: String,
+    pub version: String,
+    pub password_allowed: bool,
+    pub public_oauth: bool,
+    pub terms: bool,
+}
+async fn bytes(mut r: Response, limit: usize) -> Result<Vec<u8>> {
+    if r.content_length().is_some_and(|x| x > limit as u64) {
+        return Err(Error::TooLarge);
+    }
+    let mut buf = Vec::new();
+    while let Some(c) = r.chunk().await? {
+        if buf.len() + c.len() > limit {
+            return Err(Error::TooLarge);
+        }
+        buf.extend_from_slice(&c)
+    }
+    Ok(buf)
+}
+async fn decode<T: DeserializeOwned>(r: Response) -> Result<T> {
+    let data = bytes(r, 16 * 1024 * 1024).await?;
+    serde_json::from_slice(&data).map_err(|_| Error::Protocol)
+}
+impl Api {
+    pub fn new(base: &str) -> Result<Self> {
+        let base = normalize(base)?;
+        if !crate::policy::Policy::read().allows(&base) {
+            return Err(Error::Address);
+        }
+        let mut builder = Client::builder()
+            .retry(reqwest::retry::never())
+            .user_agent(concat!("MatterFlow/", env!("CARGO_PKG_VERSION")))
+            .redirect(redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(22))
+            .http1_only();
+        if base.starts_with("http://") {
+            builder = builder.no_proxy()
+        }
+        Ok(Self {
+            base,
+            http: builder.build()?,
+            token: Arc::new(Zeroizing::new(String::new())),
+            cooldown: Default::default(),
+        })
+    }
+    pub fn restore(s: &Session) -> Result<Self> {
+        let mut api = Self::new(&s.base)?;
+        if api.base != s.base || s.token.is_empty() {
+            return Err(Error::Vault);
+        }
+        api.token = Arc::new(Zeroizing::new(s.token.clone()));
+        Ok(api)
+    }
+    pub fn session(&self, user: &User) -> Session {
+        Session {
+            base: self.base.clone(),
+            token: self.token.to_string(),
+            user_id: user.id.clone(),
+        }
+    }
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}/api/v4/{}", self.base, path)
+    }
+    pub(crate) fn ready(&self) -> Result<()> {
+        if !crate::policy::Policy::read().allows(&self.base) {
+            return Err(Error::Forbidden);
+        }
+        if let Some(left) = self
+            .cooldown
+            .lock()
+            .unwrap()
+            .and_then(|d| d.checked_duration_since(Instant::now()))
+        {
+            return Err(Error::Rate(left.as_secs() + 1));
+        }
+        Ok(())
+    }
+    pub(crate) async fn check(&self, r: Response) -> Result<Response> {
+        let code = r.status().as_u16();
+        if r.status().is_success() {
+            return Ok(r);
+        }
+        if code == 429 {
+            let secs = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(30)
+                .clamp(1, 86400);
+            *self.cooldown.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+            return Err(Error::Rate(secs));
+        }
+        let obj = decode::<Value>(r).await.unwrap_or_default();
+        let kind = obj["id"].as_str().unwrap_or("");
+        Err(match kind {
+            "mfa.validate_token.authenticate.app_error"
+            | "api.user.check_user_mfa.bad_code.app_error" => Error::Mfa,
+            "api.context.session_expired.app_error" if code == 401 => Error::Expired,
+            _ if kind.contains("terms_of_service") => Error::Terms,
+            _ => match code {
+                401 => Error::Unauthorized,
+                403 => Error::Forbidden,
+                404 => Error::Missing,
+                500..=599 => Error::Server(code),
+                _ => Error::Rejected(code),
+            },
+        })
+    }
+    async fn request(&self, b: RequestBuilder) -> Result<Response> {
+        self.ready()?;
+        let b = if self.token.is_empty() {
+            b
+        } else {
+            b.bearer_auth(self.token.as_str())
+        };
+        self.check(b.send().await?).await
+    }
+    async fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
+        decode(self.request(self.http.get(self.url(p))).await?).await
+    }
+    async fn post<T: DeserializeOwned>(&self, p: &str, data: Value) -> Result<T> {
+        decode(
+            self.request(self.http.post(self.url(p)).json(&data))
+                .await?,
+        )
+        .await
+    }
+    pub async fn probe(&self) -> Result<Site> {
+        let ping: Value = self.get("system/ping").await?;
+        if ping["status"] != "OK" {
+            return Err(Error::Protocol);
+        }
+        let cfg: Value = self.get("config/client?format=old").await?;
+        let flag = |name: &str| {
+            cfg[name]
+                .as_str()
+                .and_then(|v| v.parse::<bool>().ok())
+                .or_else(|| cfg[name].as_bool())
+        };
+        Ok(Site {
+            base: self.base.clone(),
+            version: cfg["Version"].as_str().unwrap_or_default().into(),
+            public_oauth: flag("EnableOAuthServiceProvider") == Some(true),
+            password_allowed: [
+                "EnableSignInWithUsername",
+                "EnableSignInWithEmail",
+                "EnableLdap",
+            ]
+            .iter()
+            .any(|k| flag(k) != Some(false)),
+            terms: flag("EnableCustomTermsOfService") == Some(true),
+        })
+    }
+    pub async fn login(mut self, name: &str, password: &str, mfa: &str) -> Result<(Self, User)> {
+        #[derive(Serialize)]
+        struct Credentials<'a> {
+            login_id: &'a str,
+            password: &'a str,
+            token: &'a str,
+        }
+        let r = self
+            .request(self.http.post(self.url("users/login")).json(&Credentials {
+                login_id: name,
+                password,
+                token: mfa,
+            }))
+            .await
+            .map_err(|e| {
+                if matches!(e, Error::Unauthorized | Error::Rejected(400)) {
+                    Error::Login
+                } else {
+                    e
+                }
+            })?;
+        let token = r
+            .headers()
+            .get("token")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::Protocol)?;
+        self.token = Arc::new(Zeroizing::new(token.to_owned()));
+        let verify = async {
+            let profile: User = decode(r).await?;
+            let me = self.me().await?;
+            if me.id != profile.id {
+                return Err(Error::Protocol);
+            }
+            Ok(me)
+        }
+        .await;
+        match verify {
+            Ok(me) => Ok((self, me)),
+            Err(e) => {
+                if e != Error::Expired {
+                    let _ = self.logout().await;
+                }
+                Err(e)
+            }
+        }
+    }
+    pub async fn me(&self) -> Result<User> {
+        let me: User = self.get("users/me").await?;
+        id(&me.id)?;
+        let cfg: Value = self.get("config/client?format=old").await?;
+        if cfg["EnableCustomTermsOfService"] == "true" || cfg["EnableCustomTermsOfService"] == true
+        {
+            let days = cfg["CustomTermsOfServiceReAcceptancePeriod"]
+                .as_str()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or_default();
+            let elapsed = jiff::Timestamp::now()
+                .as_millisecond()
+                .saturating_sub(me.terms_of_service_create_at);
+            if me.terms_of_service_id.is_empty()
+                || cfg["CustomTermsOfServiceId"] != me.terms_of_service_id
+                || elapsed > days.saturating_mul(86400000)
+            {
+                return Err(Error::Terms);
+            }
+        }
+        Ok(me)
+    }
+    pub async fn logout(&self) -> Result<()> {
+        self.request(self.http.post(self.url("users/logout")))
+            .await?;
+        Ok(())
+    }
+    pub async fn direct(&self, me: &str, other: &str) -> Result<Channel> {
+        self.post("channels/direct", json!([id(me)?, id(other)?]))
+            .await
+    }
+    pub async fn people(&self, term: &str) -> Result<Vec<User>> {
+        let q = term.trim().trim_start_matches('@');
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let find =
+            |term: &str| self.post::<Vec<User>>("users/search", json!({"term":term,"limit":100}));
+        let mut users = find(q).await?;
+        if users.is_empty()
+            && let Some(other) = swap_layout(q)
+        {
+            users = find(&other).await?;
+        }
+        users.sort_by_cached_key(|u| (people_score(u, q), u.full_name().to_lowercase()));
+        Ok(users)
+    }
+    pub async fn teams(&self) -> Result<Vec<Team>> {
+        self.get("users/me/teams").await
+    }
+    pub async fn channels(&self, team: &str) -> Result<Vec<Channel>> {
+        if team.is_empty() {
+            self.get("users/me/channels").await
+        } else {
+            self.get(&format!("users/me/teams/{}/channels", id(team)?))
+                .await
+        }
+    }
+    pub async fn members(&self, team: &str) -> Result<Vec<Membership>> {
+        if team.is_empty() {
+            Ok(vec![])
+        } else {
+            self.get(&format!("users/me/teams/{}/channels/members", id(team)?))
+                .await
+        }
+    }
+    pub async fn profiles(&self, ids: &[String]) -> Result<Vec<User>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        self.post("users/ids", json!(ids)).await
+    }
+    pub async fn view(&self, channel: &str) -> Result<()> {
+        self.post::<Value>(
+            "channels/members/me/view",
+            json!({"channel_id":id(channel)?}),
+        )
+        .await?;
+        Ok(())
+    }
+    pub async fn history(&self, channel: &str, before: Option<&str>) -> Result<Vec<Post>> {
+        let mut path = format!(
+            "channels/{}/posts?page=0&per_page={PAGE}&skipFetchThreads=true",
+            id(channel)?
+        );
+        if let Some(cursor) = before {
+            path.push_str("&before=");
+            path.push_str(id(cursor)?)
+        }
+        let result: PostList = self.get(&path).await?;
+        Ok(result
+            .ordered()
+            .into_iter()
+            .filter(|p| p.channel_id == channel)
+            .collect())
+    }
+    pub async fn send(
+        &self,
+        channel: &str,
+        message: &str,
+        pending: &str,
+        root: &str,
+    ) -> Result<Post> {
+        self.post_with_file(channel, message, pending, root, None)
+            .await
+    }
+    pub async fn upload(&self, ch: &str, name: &str, bytes: Vec<u8>) -> Result<String> {
+        let cfg: Value = self.get("config/client?format=old").await?;
+        if cfg["EnableFileAttachments"] == "false" || cfg["EnableFileAttachments"] == false {
+            return Err(Error::Forbidden);
+        }
+        if let Some(max) = cfg["MaxFileSize"]
+            .as_str()
+            .and_then(|v| v.parse::<usize>().ok())
+            && bytes.len() > max
+        {
+            return Err(Error::TooLarge);
+        }
+        let form = reqwest::multipart::Form::new()
+            .text("channel_id", id(ch)?.to_owned())
+            .part(
+                "files",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+        let r = self
+            .request(
+                self.http
+                    .post(self.url("files"))
+                    .multipart(form)
+                    .timeout(Duration::from_secs(90)),
+            )
+            .await?;
+        #[derive(Deserialize)]
+        struct Uploaded {
+            file_infos: Vec<FileInfo>,
+        }
+        let info = decode::<Uploaded>(r)
+            .await?
+            .file_infos
+            .into_iter()
+            .next()
+            .ok_or(Error::Protocol)?;
+        Ok(id(&info.id)?.to_owned())
+    }
+    pub async fn download(&self, file: &str) -> Result<Vec<u8>> {
+        let r = self
+            .request(
+                self.http
+                    .get(self.url(&format!("files/{}", id(file)?)))
+                    .timeout(Duration::from_secs(90)),
+            )
+            .await?;
+        bytes(r, crate::files::SIZE).await
+    }
+    pub async fn post_with_file(
+        &self,
+        channel: &str,
+        message: &str,
+        pending: &str,
+        root: &str,
+        file: Option<&str>,
+    ) -> Result<Post> {
+        let mut data =
+            json!({"channel_id":id(channel)?,"message":message,"pending_post_id":pending});
+        if let Some(f) = file {
+            data["file_ids"] = json!([id(f)?]);
+        }
+        if !root.is_empty() {
+            data["root_id"] = json!(id(root)?)
+        }
+        let post: Post = self.post("posts", data).await?;
+        if post.channel_id != channel || id(&post.id).is_err() {
+            return Err(Error::Protocol);
+        }
+        Ok(post)
+    }
+    pub async fn edit(&self, post: &str, message: &str) -> Result<Post> {
+        let r = self
+            .request(
+                self.http
+                    .put(self.url(&format!("posts/{}/patch", id(post)?)))
+                    .json(&json!({"message":message})),
+            )
+            .await?;
+        decode(r).await
+    }
+    pub async fn delete(&self, post: &str) -> Result<()> {
+        self.request(self.http.delete(self.url(&format!("posts/{}", id(post)?))))
+            .await?;
+        Ok(())
+    }
+    pub async fn react(&self, user: &str, post: &str, emoji: &str, remove: bool) -> Result<()> {
+        if !emoji
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        {
+            return Err(Error::Protocol);
+        }
+        if remove {
+            self.request(self.http.delete(self.url(&format!(
+                "users/{}/posts/{}/reactions/{emoji}",
+                id(user)?,
+                id(post)?
+            ))))
+            .await?;
+        } else {
+            self.post::<Value>(
+                "reactions",
+                json!({"user_id":id(user)?,"post_id":id(post)?,"emoji_name":emoji}),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    pub async fn thread(&self, post: &str) -> Result<Vec<Post>> {
+        let list: PostList = self.get(&format!("posts/{}/thread", id(post)?)).await?;
+        Ok(list.ordered())
+    }
+    pub async fn search(&self, team: &str, terms: &str) -> Result<Vec<Post>> {
+        Ok(self.search_page(team, terms, 0).await?.0)
+    }
+    pub async fn search_page(
+        &self,
+        team: &str,
+        terms: &str,
+        page: usize,
+    ) -> Result<(Vec<Post>, bool)> {
+        let path = if team.is_empty() {
+            "posts/search".into()
+        } else {
+            format!("teams/{}/posts/search", id(team)?)
+        };
+        let list: PostList = self
+            .post(
+                &path,
+                json!({"terms":terms,"is_or_search":false,"page":page,"per_page":PAGE}),
+            )
+            .await?;
+        let more = list.has_next.unwrap_or(false);
+        Ok((list.ordered(), more))
+    }
+}

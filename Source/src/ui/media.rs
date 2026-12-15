@@ -1,0 +1,292 @@
+use super::*;
+use image::{AnimationDecoder, ImageReader};
+use std::{collections::HashMap, io::Cursor, time::Instant};
+use tokio::{sync::mpsc, task::JoinHandle};
+type Frames = Vec<(ColorImage, Duration)>;
+type Packet = (MediaKey, Option<Frames>);
+struct Item {
+    last: Instant,
+    frames: Vec<(TextureHandle, Duration)>,
+    frame: usize,
+    deadline: Instant,
+    cost: usize,
+}
+pub(super) struct Media {
+    items: HashMap<MediaKey, Item>,
+    pub movie: Option<super::video::Movie>,
+    tx: mpsc::Sender<Packet>,
+    rx: mpsc::Receiver<Packet>,
+    jobs: HashMap<MediaKey, JoinHandle<()>>,
+    epoch: (u64, u64),
+    api: Option<matterflow::api::Api>,
+    runtime: Option<tokio::runtime::Handle>,
+    bytes: usize,
+}
+impl Default for Media {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel(8);
+        Self {
+            items: Default::default(),
+            movie: None,
+            tx,
+            rx,
+            jobs: Default::default(),
+            epoch: (0, 0),
+            api: None,
+            runtime: None,
+            bytes: 0,
+        }
+    }
+}
+impl Drop for Media {
+    fn drop(&mut self) {
+        for job in self.jobs.values() {
+            job.abort()
+        }
+    }
+}
+pub(super) fn decode(key: &MediaKey, data: Vec<u8>) -> Option<Frames> {
+    let full = matches!(key, MediaKey::Full(_));
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(if full { 32768 } else { 8192 });
+    limits.max_image_height = Some(if full { 32768 } else { 8192 });
+    limits.max_alloc = Some(if full { 256 << 20 } else { 16 << 20 });
+    let mut reader = ImageReader::new(Cursor::new(&data))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits.clone());
+    if (full || matches!(key, MediaKey::Emoji(_) | MediaKey::Named(_)))
+        && reader.format() == Some(image::ImageFormat::Gif)
+    {
+        use image::ImageDecoder;
+        let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(&data)).ok()?;
+        gif.set_limits(limits).ok()?;
+        let (w, h) = gif.dimensions();
+        let cost = w as usize * h as usize * 4;
+        let cap = if full { 32 << 20 } else { 2 << 20 };
+        if cost == 0 || cost > cap {
+            return None;
+        }
+        let mut output = Vec::new();
+        for frame in gif.into_frames().take((cap / cost).min(160)) {
+            let frame = frame.ok()?;
+            let (n, d) = frame.delay().numer_denom_ms();
+            output.push((
+                ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    frame.buffer().as_raw(),
+                ),
+                Duration::from_millis((n / d.max(1)).max(25) as u64),
+            ));
+        }
+        return Some(output);
+    }
+    use image::ImageDecoder;
+    let decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > if full { 36_000_000 } else { 4_194_304 }
+        || decoder.total_bytes() > 160 << 20
+    {
+        return None;
+    }
+    let img = image::DynamicImage::from_decoder(decoder).ok()?;
+    let side = match key {
+        MediaKey::Avatar(..) => 144,
+        MediaKey::Emoji(_) | MediaKey::Named(_) | MediaKey::Standard(_) => 72,
+        MediaKey::Preview(_) => 840,
+        MediaKey::Thumbnail(_) => 360,
+        MediaKey::Full(_) => 32768,
+    };
+    let img = if img.width().max(img.height()) > side {
+        img.thumbnail(side, side)
+    } else {
+        img
+    };
+    let px = img.into_rgba8();
+    let (w, h) = px.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(vec![(
+        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], px.as_raw()),
+        Duration::ZERO,
+    )])
+}
+impl Media {
+    pub fn poll(&mut self, ctx: &Context, s: &Controller) {
+        let epoch = (s.serial_session, s.chat.extra.generation);
+        if epoch != self.epoch {
+            *self = Self::default();
+            self.epoch = epoch;
+        }
+        self.api = s.api.clone();
+        self.runtime = Some(s.rt.handle().clone());
+        while let Ok((key, frames)) = self.rx.try_recv() {
+            self.jobs.remove(&key);
+            let mut cost = 0;
+            let frames = frames
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(img, d)| {
+                    cost += img.pixels.len() * 4;
+                    (
+                        ctx.load_texture("local media", img, TextureOptions::LINEAR),
+                        d,
+                    )
+                })
+                .collect();
+            let now = Instant::now();
+            if matches!(key, MediaKey::Full(_)) {
+                self.items.retain(|k, _| !matches!(k, MediaKey::Full(_)));
+                self.bytes = self.items.values().map(|v| v.cost).sum()
+            }
+            self.items.insert(
+                key,
+                Item {
+                    last: now,
+                    frames,
+                    frame: 0,
+                    deadline: now,
+                    cost,
+                },
+            );
+            self.bytes += cost;
+            while self.items.len() > 256 || self.bytes > 52 << 20 {
+                let Some(k) = self
+                    .items
+                    .iter()
+                    .min_by_key(|(_, v)| v.last)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.bytes -= self.items.remove(&k).unwrap().cost;
+            }
+        }
+    }
+    pub fn start_clip(&mut self, ctx: &Context, f: &FileInfo, poster: bool) {
+        if let (Some(api), Some(rt)) = (&self.api, &self.runtime) {
+            self.movie = super::video::Movie::open(ctx, api.clone(), rt, f, poster);
+        }
+    }
+    pub fn texture(&mut self, ctx: &Context, key: MediaKey) -> Option<(TextureId, Vec2)> {
+        let now = Instant::now();
+        #[cfg(feature = "lab")]
+        if self
+            .api
+            .as_ref()
+            .is_some_and(|a| a.base == "http://127.0.0.1:18065")
+            && let MediaKey::Thumbnail(id) | MediaKey::Preview(id) = &key
+            && id.starts_with("case-")
+            && !self.items.contains_key(&key)
+        {
+            let size = match id.as_str() {
+                "case-wide" => [320, 180],
+                "case-small" => [54, 44],
+                _ => [96, 96],
+            };
+            let [w, h] = size;
+            let mut img = ColorImage::filled(size, Color32::WHITE);
+            for y in 0..h {
+                for x in 0..w {
+                    let u = x as f32 / w as f32;
+                    let v = y as f32 / h as f32;
+                    img[(x, y)] = if (u - 0.65).hypot((v - 0.38) * h as f32 / w as f32) < 0.093 {
+                        Color32::from_rgb(255, 230, 167)
+                    } else if v > 0.81 + (u * 8.).cos() * 0.13 {
+                        Color32::from_rgb(32, 58, 87)
+                    } else if v > 0.61 + (u * 9.).sin() * 0.16 {
+                        Color32::from_rgb(67, 107, 143)
+                    } else {
+                        Color32::from_rgb((93. + 155. * v) as u8, (110. + 80. * v) as u8, 181)
+                    };
+                }
+            }
+            let tx = ctx.load_texture("fixture", img, TextureOptions::LINEAR);
+            self.items.insert(
+                key.clone(),
+                Item {
+                    last: now,
+                    frames: vec![(tx, Duration::ZERO)],
+                    frame: 0,
+                    deadline: now,
+                    cost: 0,
+                },
+            );
+        }
+        if self
+            .items
+            .get(&key)
+            .is_some_and(|v| v.frames.is_empty() && v.last.elapsed().as_secs() > 90)
+        {
+            self.items.remove(&key);
+        }
+        if let Some(item) = self.items.get_mut(&key) {
+            if item.frames.is_empty() {
+                return None;
+            }
+            item.last = now;
+            if item.frames.len() > 1 {
+                if item.deadline <= now {
+                    item.frame = (item.frame + 1) % item.frames.len();
+                    item.deadline = now + item.frames[item.frame].1
+                }
+                ctx.request_repaint_after(item.deadline - now);
+            }
+            let texture = &item.frames[item.frame].0;
+            return Some((texture.id(), texture.size_vec2()));
+        }
+        if self.jobs.contains_key(&key) || self.jobs.len() >= 6 {
+            return None;
+        }
+        let api = self.api.clone()?;
+        let ctx = ctx.clone();
+        let tx = self.tx.clone();
+        let k = key.clone();
+        let job = self.runtime.as_ref()?.spawn(async move {
+            let mut data = api.media(&k).await;
+            if let MediaKey::Preview(id) = &k
+                && matches!(
+                    data,
+                    Err(Error::Missing | Error::TooLarge | Error::Rejected(400))
+                )
+            {
+                data = api.media(&MediaKey::Thumbnail(id.clone())).await;
+            }
+            let data = data.ok();
+            let key2 = k.clone();
+            let frames = tokio::task::spawn_blocking(move || decode(&key2, data?))
+                .await
+                .ok()
+                .flatten();
+            if tx.send((k, frames)).await.is_ok() {
+                ctx.request_repaint()
+            }
+        });
+        self.jobs.insert(key, job);
+        None
+    }
+    pub fn face(&mut self, ui: &Ui, center: Pos2, r: f32, u: &User, status: Option<&String>) {
+        if let Some((id, _)) = self.texture(
+            ui.ctx(),
+            MediaKey::Avatar(u.id.clone(), u.last_picture_update),
+        ) {
+            let rect = Rect::from_center_size(center, Vec2::splat(2. * r));
+            Image::new((id, rect.size()))
+                .corner_radius(r as u8)
+                .paint_at(ui, rect)
+        } else {
+            chats::avatar(ui, center, r, &u.title(), &u.id)
+        }
+        if let Some(color) = status.and_then(|s| match s.as_str() {
+            "online" => Some(ok_color()),
+            "away" => Some(Color32::from_rgb(240, 175, 63)),
+            "dnd" => Some(bad_color()),
+            _ => None,
+        }) {
+            let pos = center + Vec2::splat(r * 0.72);
+            ui.painter().circle_filled(pos, 5.5, surface_color());
+            ui.painter().circle_filled(pos, 4., color);
+        }
+    }
+}

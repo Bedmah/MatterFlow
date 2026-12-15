@@ -1,0 +1,409 @@
+use futures_util::{SinkExt, StreamExt};
+use matterflow::{
+    api::{Api, Error, normalize},
+    realtime::{Event, listen},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::{Duration, timeout},
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+const USER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+async fn local() -> (TcpListener, Api) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = Api::new(&format!(
+        "http://{}/work/chat/",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    (listener, api)
+}
+async fn request(l: &TcpListener, method: &str, route: &str) -> (TcpStream, String) {
+    site_request(l, method, &format!("api/v4/{route}")).await
+}
+async fn site_request(l: &TcpListener, method: &str, route: &str) -> (TcpStream, String) {
+    let (mut s, _) = l.accept().await.unwrap();
+    let mut b = Vec::new();
+    while !b.ends_with(b"\r\n\r\n") {
+        b.push(s.read_u8().await.unwrap());
+        assert!(b.len() < 12000)
+    }
+    let headers = String::from_utf8(b).unwrap();
+    assert!(headers.starts_with(&format!("{method} /work/chat/{route} HTTP/1.1")));
+    let n: usize = headers
+        .lines()
+        .find_map(|h| {
+            h.to_lowercase()
+                .strip_prefix("content-length: ")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_default();
+    let mut payload = vec![0; n];
+    s.read_exact(&mut payload).await.unwrap();
+    (s, headers + &String::from_utf8(payload).unwrap())
+}
+async fn reply(mut s: TcpStream, status: u16, extra: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status} test\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}\r\n{body}",
+        body.len()
+    );
+    s.write_all(response.as_bytes()).await.unwrap();
+}
+#[test]
+fn base_restrictions() {
+    assert_eq!(
+        normalize("CHAT.example.net/one/two/").unwrap(),
+        "https://chat.example.net/one/two"
+    );
+    for bad in [
+        "http://chat.example",
+        "https://user:pw@example.net",
+        "https://chat/?x",
+        "file:///c:/",
+        "https://a#fragment",
+        "https://host\\@example.net",
+        "http://localhost.example",
+    ] {
+        assert_eq!(normalize(bad), Err(Error::Address))
+    }
+}
+#[tokio::test]
+async fn playbooks_routes_stay_on_site_and_filter_team() {
+    let (listen, api) = local().await;
+    let job = tokio::spawn(async move {
+        for (path, body) in [
+            (
+                format!("runs?team_id={USER}&page=2&per_page=30"),
+                json!({"items":[{"id":CH,"team_id":USER,"name":"run"},{"id":USER,"team_id":CH,"name":"other"}],"has_more":true}),
+            ),
+            (
+                format!("playbooks/{CH}"),
+                json!({"team_id":USER,"id":CH,"title":"check","checklists":[]}),
+            ),
+            (format!("runs/{CH}"), json!({"team_id":CH,"id":CH})),
+        ] {
+            let (mut socket, _) = listen.accept().await.unwrap();
+            let mut line = vec![];
+            while !line.ends_with(b"\r\n\r\n") {
+                line.push(socket.read_u8().await.unwrap())
+            }
+            let text = String::from_utf8(line).unwrap();
+            assert!(text.starts_with(&format!(
+                "GET /work/chat/plugins/playbooks/api/v0/{path} HTTP/1.1"
+            )));
+            reply(socket, 200, "", &body.to_string()).await;
+        }
+    });
+    let rows = api.playbooks(USER, true, 2, None).await.unwrap();
+    assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        api.playbooks(USER, false, 0, Some(CH)).await.unwrap()["title"],
+        "check"
+    );
+    assert!(matches!(
+        api.playbooks(USER, true, 0, Some(CH)).await,
+        Err(Error::Forbidden)
+    ));
+    assert!(matches!(
+        api.playbooks(USER, true, 0, Some("../other")).await,
+        Err(Error::Protocol)
+    ));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn password_mfa_and_redirect_safety() {
+    let (l, a) = local().await;
+    let job = tokio::spawn(async move {
+        let (s, data) = request(&l, "POST", "users/login").await;
+        assert!(data.contains("\"login_id\":\"sample\""));
+        reply(
+            s,
+            401,
+            "",
+            r#"{"id":"api.user.check_user_mfa.bad_code.app_error"}"#,
+        )
+        .await;
+        let (s, data) = request(&l, "POST", "users/login").await;
+        assert!(data.contains("\"token\":\"123456\""));
+        reply(
+            s,
+            307,
+            &format!("Location: http://{}/leak\r\n", l.local_addr().unwrap()),
+            "{}",
+        )
+        .await;
+        assert!(
+            timeout(Duration::from_millis(300), l.accept())
+                .await
+                .is_err()
+        );
+    });
+    assert!(matches!(
+        a.clone().login("sample", "unit-secret", "").await,
+        Err(Error::Mfa)
+    ));
+    assert!(matches!(
+        a.login("sample", "unit-secret", "123456").await,
+        Err(Error::Rejected(307))
+    ));
+    job.await.unwrap()
+}
+#[tokio::test]
+async fn failure_classification_and_shared_backoff() {
+    let (l, a) = local().await;
+    let job = tokio::spawn(async move {
+        for (status, data) in [
+            (401, "{}"),
+            (401, r#"{"id":"api.context.session_expired.app_error"}"#),
+            (403, "{}"),
+            (503, "{}"),
+            (429, "{}"),
+        ] {
+            let (s, _) = request(&l, "GET", "users/me").await;
+            reply(s, status, "Retry-After: 12\r\n", data).await
+        }
+    });
+    for expected in [
+        Error::Unauthorized,
+        Error::Expired,
+        Error::Forbidden,
+        Error::Server(503),
+        Error::Rate(12),
+    ] {
+        assert_eq!(a.me().await.err(), Some(expected))
+    }
+    job.await.unwrap();
+    assert!(matches!(a.clone().teams().await, Err(Error::Rate(_))));
+}
+#[tokio::test]
+async fn lost_confirmation_no_replay() {
+    let (l, a) = local().await;
+    let job = tokio::spawn(async move {
+        let (s, data) = request(&l, "POST", "posts").await;
+        assert!(data.contains("pending_post_id"));
+        drop(s);
+        assert!(
+            timeout(Duration::from_millis(450), l.accept())
+                .await
+                .is_err()
+        );
+    });
+    let e = a.send(CH, "hello", "pending-key", "").await.err().unwrap();
+    assert!(e.uncertain());
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn socket_gap_reconnect_and_revocation() {
+    let (l, a) = local().await;
+    let job = tokio::spawn(async move {
+        let (s, _) = request(&l, "POST", "users/login").await;
+        let profile = json!({"id":USER,"username":"sample"}).to_string();
+        reply(s, 200, "Token: fixture-token\r\n", &profile).await;
+        for mode in 0..2 {
+            let (s, headers) = request(&l, "GET", "users/me").await;
+            assert!(headers.contains("Bearer fixture-token"));
+            reply(s, 200, "", &profile).await;
+            let (s, _) = request(&l, "GET", "config/client?format=old").await;
+            reply(s, 200, "", "{}").await;
+            let (socket, _) = l.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert!(
+                v["data"]["token"] == "fixture-token" && v["action"] == "authentication_challenge"
+            );
+            ws.send(Message::text(r#"{"seq_reply":1,"status":"OK"}"#))
+                .await
+                .unwrap();
+            ws.send(Message::text(r#"{"event":"hello","seq":0}"#))
+                .await
+                .unwrap();
+            if mode == 0 {
+                ws.send(Message::text(r#"{"event":"typing","seq":3}"#))
+                    .await
+                    .unwrap();
+            } else {
+                ws.send(Message::Close(None)).await.unwrap();
+            }
+        }
+        let (s, _) = request(&l, "GET", "users/me").await;
+        reply(
+            s,
+            401,
+            "",
+            r#"{"id":"api.context.session_expired.app_error"}"#,
+        )
+        .await;
+    });
+    let (api, u) = a.login("sample", "p", "").await.unwrap();
+    let (tx, mut rx) = mpsc::channel(10);
+    let live = tokio::spawn(listen(api, u.id, tx, || {}));
+    timeout(Duration::from_secs(8), async {
+        assert!(matches!(rx.recv().await, Some(Event::Online)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Event::Offline(Error::Protocol, _))
+        ));
+        assert!(matches!(rx.recv().await, Some(Event::Online)));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Event::Offline(Error::Expired, _))
+        ));
+        live.await.unwrap();
+        job.await.unwrap();
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn public_login_pkce_on_subpath() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use sha2::{Digest, Sha256};
+    let (server, api) = local().await;
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = unused.local_addr().unwrap();
+    let redirect = format!("http://{addr}/complete");
+    drop(unused);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let provider = async {
+        let authorize = url::Url::parse(&rx.await.unwrap_or_else(|_| String::new())).unwrap();
+        assert_eq!(authorize.path(), "/work/chat/oauth/authorize");
+        let args = authorize
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(args["code_challenge_method"], "S256");
+        assert_eq!(args["redirect_uri"], redirect);
+        assert_eq!(args["client_id"], CH);
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        sock.write_all(
+            format!(
+                "GET /complete?state={}&code=abc HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+                args["state"]
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        sock.read_to_string(&mut out).await.unwrap();
+        assert!(out.starts_with("HTTP/1.1 200"));
+        let (sock, payload) = site_request(&server, "POST", "oauth/access_token").await;
+        let body = payload.split_once("\r\n\r\n").unwrap().1;
+        let fields = url::form_urlencoded::parse(body.as_bytes())
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(fields["code"], "abc");
+        assert!(!fields.contains_key("client_secret"));
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(fields["code_verifier"].as_bytes())),
+            args["code_challenge"]
+        );
+        reply(
+            sock,
+            200,
+            "",
+            r#"{"access_token":"lab-only","token_type":"Bearer"}"#,
+        )
+        .await;
+        for (route, body) in [
+            ("users/me", json!({"id":USER})),
+            ("config/client?format=old", json!({})),
+        ] {
+            let (sock, headers) = request(&server, "GET", route).await;
+            assert!(
+                headers
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer lab-only")
+            );
+            reply(sock, 200, "", &body.to_string()).await;
+        }
+    };
+    let login = api.public_login(CH, &redirect, move |url| tx.send(url).unwrap());
+    let (out, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(login, provider)
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.unwrap().1.id, USER);
+}
+#[tokio::test]
+async fn calls_on_demand_and_channel_isolation() {
+    let (server, api) = local().await;
+    let job = tokio::spawn(async move {
+        let base = "plugins/com.mattermost.calls";
+        let active = format!("{base}/calls/{CH}/active");
+        let channel = format!("{base}/{CH}");
+        for (url, status, data) in [
+            (&active, 200, json!({"active":false})),
+            (&active, 200, json!({"active":true})),
+            (
+                &channel,
+                200,
+                json!({"channel_id":CH,"call":{"id":USER,"thread_id":CH,"sessions":[{"user_id":USER,"video":true},{"user_id":USER,"video":false},{"user_id":CH,"video":false}],"screen_sharing_session_id":"sharing"}}),
+            ),
+            (&active, 200, json!({"active":true})),
+            (&channel, 200, json!({"channel_id":USER})),
+            (&active, 403, json!({"message":"denied"})),
+        ] {
+            let (sock, _) = site_request(&server, "GET", url).await;
+            reply(sock, status, "", &data.to_string()).await;
+        }
+    });
+    assert!(!api.call_snapshot(CH).await.unwrap().active);
+    let call = api.call_snapshot(CH).await.unwrap();
+    assert!(call.active);
+    assert_eq!(call.camera, Some(1));
+    assert_eq!(call.participants, Some(2));
+    assert_eq!(call.sharing, Some(true));
+    assert_eq!(call.thread.as_deref(), Some(CH));
+    assert!(matches!(api.call_snapshot(CH).await, Err(Error::Protocol)));
+    assert!(matches!(api.call_snapshot(CH).await, Err(Error::Forbidden)));
+    job.await.unwrap();
+}
+#[tokio::test]
+async fn scheduled_posts_follow_server_contract() {
+    use matterflow::model::WorkingPost;
+    let (l, a) = local().await;
+    let scheduled = json!({"id":USER,"channel_id":CH,"message":"QA","scheduled_at":1900000000000_i64,"props":{"test":true}});
+    let server = tokio::spawn(async move {
+        for (verb, path, response) in [
+            ("POST", "posts/schedule".into(), scheduled.clone()),
+            (
+                "GET",
+                format!("posts/scheduled/team/{USER}?includeDirectChannels=true"),
+                json!({USER:[scheduled.clone()],"directChannels":null}),
+            ),
+            ("PUT", format!("posts/schedule/{USER}"), scheduled),
+            (
+                "DELETE",
+                format!("posts/schedule/{USER}"),
+                json!({"status":"OK"}),
+            ),
+        ] {
+            let (socket, raw) = request(&l, verb, &path).await;
+            if verb == "PUT" {
+                assert!(raw.contains("\"test\":true"));
+            }
+            reply(socket, 200, "", &response.to_string()).await;
+        }
+    });
+    let p = WorkingPost {
+        message: "QA".into(),
+        channel_id: CH.into(),
+        scheduled_at: 1900000000000,
+        ..Default::default()
+    };
+    let saved = a.save_work(&p, true).await.unwrap();
+    let mut rows = a.working_posts(USER, true).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(saved.id, rows[0].id);
+    rows[0].scheduled_at += 60000;
+    a.save_work(&rows[0], true).await.unwrap();
+    a.remove_work(&saved, true).await.unwrap();
+    server.await.unwrap();
+}

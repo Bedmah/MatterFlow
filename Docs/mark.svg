@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72" role="img" aria-label="MatterFlow">
+  <defs><linearGradient id="sky" x2="0.28" y2="1"><stop stop-color="#36bbfd"/><stop offset="1" stop-color="#426ddd"/></linearGradient></defs>
+  <rect x="1" y="1" width="70" height="70" rx="19" fill="url(#sky)"/>
+  <path d="M36 45L48 25L56 48" stroke="#a2e8ff" fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M16 48L24 25L36 45" stroke="#fff" fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

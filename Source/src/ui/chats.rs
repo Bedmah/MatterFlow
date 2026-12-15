@@ -1,0 +1,1167 @@
+use super::*;
+pub(super) fn avatar(ui: &Ui, center: Pos2, r: f32, name: &str, id: &str) {
+    let palette = [
+        (68, 125, 175),
+        (69, 144, 139),
+        (136, 109, 184),
+        (176, 107, 117),
+        (56, 132, 164),
+        (180, 128, 73),
+    ];
+    let index = id
+        .bytes()
+        .fold(0usize, |x, b| x.wrapping_mul(37).wrapping_add(b as usize))
+        % palette.len();
+    let (a, b, c) = palette[index];
+    ui.painter()
+        .circle_filled(center, r, Color32::from_rgb(a, b, c));
+    let initials: String = name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|s| s.chars().next())
+        .collect::<String>()
+        .to_uppercase();
+    ui.painter().text(
+        center - vec2(0., 1.),
+        Align2::CENTER_CENTER,
+        initials,
+        semibold(r * 0.78),
+        Color32::WHITE,
+    );
+}
+pub(super) fn stamp(ms: i64, date: bool) -> String {
+    let Ok(t) = jiff::Timestamp::from_millisecond(ms) else {
+        return String::new();
+    };
+    let z = t.to_zoned(jiff::tz::TimeZone::system());
+    z.strftime(if date { planner::DATE } else { planner::TIME })
+        .to_string()
+}
+fn icon(ui: &mut Ui, kind: &str, hint: &str) -> bool {
+    tool(
+        ui,
+        match kind {
+            "search" => "search",
+            "reload" => "refresh-cw",
+            _ => "log-out",
+        },
+        hint,
+        34.,
+    )
+    .clicked()
+}
+impl App {
+    fn escape(&mut self) {
+        let s = &mut self.state;
+        let c = &mut s.chat;
+        if s.confirm_logout {
+            s.confirm_logout = false;
+            return;
+        }
+        if c.delete.take().is_some()
+            || c.extra.picker.take().is_some()
+            || c.extra.viewer.take().is_some()
+            || c.extra.category.take().is_some()
+            || c.extra.link.take().is_some()
+        {
+            return;
+        }
+        if c.edit.is_some() {
+            c.pending_edit = c.edit.take();
+            return;
+        }
+        if self.nav.drag.take().is_some() {
+            return;
+        }
+        if c.lookup.active {
+            s.close_lookup();
+            return;
+        }
+        if c.thread_ui.search {
+            c.thread_ui.search = false;
+            return;
+        }
+        if self.nav.clear_selection() || !std::mem::take(&mut c.filter).is_empty() {
+            return;
+        }
+        if !matches!(c.panel, Panel::Closed) {
+            s.dismiss();
+            return;
+        }
+        if c.desk.page != Shelf::Chat {
+            if c.desk.filter.is_empty() {
+                s.dismiss()
+            } else {
+                c.desk.filter.clear()
+            }
+            return;
+        }
+        if !c.parked_chat && !c.current.is_empty() {
+            c.parked_chat = true;
+            c.list_focus = true;
+            self.focus = false
+        }
+    }
+    pub(super) fn workspace(&mut self, ctx: &Context) {
+        let lang = self.lang;
+        let t = |a, b| lang.t(a, b);
+        let blocked = self.initial_choices()
+            || self.state.chat.extra.viewer.is_some()
+            || self.media.movie.as_ref().is_some_and(|v| v.expanded)
+            || self.nav.modal()
+            || self.state.chat.extra.form.is_some()
+            || self.state.chat.desk.dialog.is_some()
+            || self.state.chat.reminder.is_some()
+            || matches!(self.state.chat.panel, Panel::Settings)
+            || Popup::is_any_open(ctx);
+        if !blocked
+            && matches!(self.state.chat.panel, Panel::Thread(_))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F))
+        {
+            self.state.chat.thread_ui.search = true;
+            self.state.chat.thread_ui.focus = true;
+        } else if !blocked && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.escape();
+            ctx.request_repaint();
+        } else if !blocked
+            && let Some(channel) = ctx.input_mut(|i| {
+                if i.consume_key(Modifiers::CTRL, Key::F) {
+                    Some(true)
+                } else if !i.modifiers.alt && i.consume_key(Modifiers::CTRL, Key::K) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+        {
+            self.focus = false;
+            self.nav.clear_selection();
+            if matches!(self.state.chat.desk.page, Shelf::Scheduled | Shelf::Drafts) {
+                self.state.dismiss()
+            }
+            self.state.global(channel);
+        } else if !blocked
+            && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
+            && let Some(ch) = self.state.chat.desk.last_channels.pop()
+        {
+            self.state.open(ch);
+            self.state.chat.desk.last_channels.pop();
+        }
+        let w = ctx.content_rect().width();
+        let full = self.state.chat.desk.page != Shelf::Chat;
+        let panel = !full && !matches!(self.state.chat.panel, Panel::Closed | Panel::Settings);
+        if self.dock.cfg.classic_nav {
+            SidePanel::left("teams")
+                .exact_width(64.)
+                .resizable(false)
+                .frame(Frame::NONE.fill(rail_color()))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(13.);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(35.), Sense::hover());
+                        self.logo(ui, rect);
+                        ui.add_space(13.);
+                        let mut picked = None;
+                        ScrollArea::vertical()
+                            .max_height((ui.available_height() - 184.).max(40.))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    for team in &self.state.chat.teams {
+                                        let (rect, r) =
+                                            ui.allocate_exact_size(vec2(62., 48.), Sense::click());
+                                        let c = rect.center();
+                                        if team.id == self.state.chat.team {
+                                            ui.painter().rect_filled(
+                                                place(rect.left(), c.y - 14., 3., 28.),
+                                                2,
+                                                acc_color(),
+                                            );
+                                        }
+                                        if r.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect.shrink(2.),
+                                                12,
+                                                field_color(),
+                                            );
+                                        }
+                                        avatar(ui, c, 19., &team.display_name, &team.id);
+                                        if r.on_hover_text(&team.display_name)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            picked = Some(team.id.clone())
+                                        }
+                                    }
+                                });
+                            });
+                        if let Some(id) = picked {
+                            self.state.team(id)
+                        }
+                        if ui.add(button(t("EN", "RU"))).clicked() {
+                            self.lang.0 = !lang.0
+                        }
+                        let settings = tool(ui, "settings", t("Настройки", "Settings"), 36.);
+                        qa_rect(ui, &self.state, "qa_settings", settings.rect);
+                        if settings.on_hover_text(t("Настройки", "Settings")).clicked() {
+                            self.state.collection(Panel::Settings)
+                        }
+                        let (rect, r) = ui.allocate_exact_size(Vec2::splat(36.), Sense::click());
+                        let me = &self.state.chat.me;
+                        self.media.face(
+                            ui,
+                            rect.center(),
+                            18.,
+                            me,
+                            self.state.chat.extra.presence.get(&me.id),
+                        );
+                        let me_id = me.id.clone();
+                        let show = r.clicked();
+                        r.on_hover_text(format!(
+                            "@{}\n{}",
+                            me.username,
+                            self.state.api.as_ref().unwrap().base
+                        ));
+                        if show {
+                            self.state.profile(&me_id)
+                        }
+                        if icon(ui, "exit", t("Выйти", "Sign out")) {
+                            self.state.confirm_logout = true
+                        }
+                    });
+                });
+            if self.state.chat.desk.page != Shelf::Discussion
+                && (!panel || w > 1060. || self.state.chat.lookup.active)
+            {
+                self.sidebar(ctx, w);
+            }
+        } else {
+            self.navigation(ctx, w, panel);
+        }
+        if self.state.chat.desk.page == Shelf::Discussion {
+            self.discussions(ctx);
+            return;
+        }
+        if self.state.chat.desk.page != Shelf::Chat {
+            self.shelf_ui(ctx);
+            return;
+        }
+        if panel && matches!(self.state.chat.panel, Panel::Thread(_)) {
+            if self.discussion_side(ctx, w) {
+                return;
+            }
+        } else if panel {
+            self.panel(ctx, w)
+        }
+        if self.state.chat.parked_chat {
+            CentralPanel::default()
+                .frame(Frame::NONE.fill(bg_color()))
+                .show(ctx, |ui| {
+                    ui.add_space((ui.available_height() * 0.43).max(0.));
+                    kit::empty(
+                        ui,
+                        "messages-square",
+                        t(
+                            "Выберите чат или нажмите Ctrl+K",
+                            "Choose a chat or press Ctrl+K",
+                        ),
+                    );
+                });
+            self.dialogs(ctx);
+            return;
+        }
+        TopBottomPanel::top("chat-head")
+            .exact_height(65.)
+            .frame(
+                Frame::NONE
+                    .fill(surface_color())
+                    .inner_margin(Margin::symmetric(17, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let chat = &self.state.chat;
+                    let name = chat
+                        .active()
+                        .map(|c| c.title(&chat.me.id, &chat.users))
+                        .unwrap_or_else(|| "MatterFlow".into());
+                    let width = (ui.available_width() - 124.).max(1.);
+                    let contact = chat
+                        .active()
+                        .and_then(|ch| ch.peer(&chat.me.id))
+                        .and_then(|id| chat.users.get(id));
+                    let note = contact
+                        .filter(|_| matterflow::status::enabled(&chat.extra.cfg))
+                        .and_then(|u| matterflow::status::Status::read(u, jiff::Timestamp::now()))
+                        .map(|s| s.text.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty());
+                    let (r, head) = ui.allocate_exact_size(vec2(width, 47.), Sense::click());
+                    super::status::name(
+                        ui,
+                        &mut self.media,
+                        chat,
+                        contact,
+                        lang,
+                        r.left_top() + vec2(0., 12.),
+                        &name,
+                        semibold(17.),
+                        txt_color(),
+                        width,
+                    );
+                    let online = chat.online;
+                    let (status, color) = if let Some(peer) = chat
+                        .active()
+                        .and_then(|c| c.peer(&chat.me.id))
+                        .filter(|_| online)
+                    {
+                        if let Some(p) = chat.extra.presence.get(peer) {
+                            (
+                                super::panel::status(lang, p).to_string(),
+                                if p == "online" {
+                                    ok_color()
+                                } else {
+                                    dim_color()
+                                },
+                            )
+                        } else {
+                            (
+                                t("Статус неизвестен", "Presence unknown").to_string(),
+                                dim_color(),
+                            )
+                        }
+                    } else if online {
+                        (
+                            chat.active()
+                                .and_then(|c| {
+                                    if let Some(peer) = c.peer(&chat.me.id) {
+                                        chat.extra
+                                            .presence
+                                            .get(peer)
+                                            .map(|p| super::panel::status(lang, p).into())
+                                    } else if !c.header.is_empty() {
+                                        Some(c.header.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or_else(|| t("На связи", "Connected").into()),
+                            ok_color(),
+                        )
+                    } else if let Some((e, d)) = chat.ws_error {
+                        (
+                            format!(
+                                "{} · {} {d} {}",
+                                lang.error(e),
+                                t("Повтор через", "Retry in"),
+                                t("с", "s")
+                            ),
+                            bad_color(),
+                        )
+                    } else {
+                        (t("Подключение…", "Connecting…").into(), dim_color())
+                    };
+                    let (status, head) = if let Some(note) = note {
+                        let full = format!("{status}  ·  {note}");
+                        let text = if online && width < 215. {
+                            note
+                        } else {
+                            full.clone()
+                        };
+                        (text, head.on_hover_text(full))
+                    } else {
+                        (status, head)
+                    };
+                    ui.painter()
+                        .circle_filled(r.left_top() + vec2(4., 35.), 3.5, color);
+                    truncated(
+                        ui,
+                        r.left_top() + vec2(15., 34.),
+                        &status,
+                        font(13.),
+                        dim_color(),
+                        width - 15.,
+                    );
+                    if head.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                        && let Some(c) = chat.active()
+                    {
+                        if let Some(peer) = c.peer(&chat.me.id) {
+                            let id = peer.to_owned();
+                            self.state.profile(&id)
+                        } else {
+                            self.state.members(false)
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon(
+                            ui,
+                            "search",
+                            t("Поиск в чате · Ctrl+F", "Search chat · Ctrl+F"),
+                        ) {
+                            self.focus = false;
+                            self.state.global(true)
+                        }
+                        if !self.state.chat.desk.last_channels.is_empty()
+                            && tool(
+                                ui,
+                                "arrow-left",
+                                t("Предыдущий чат · Alt+←", "Previous chat · Alt+Left"),
+                                32.,
+                            )
+                            .clicked()
+                            && let Some(ch) = self.state.chat.desk.last_channels.pop()
+                        {
+                            self.state.open(ch);
+                            self.state.chat.desk.last_channels.pop();
+                        }
+                        if icon(ui, "reload", t("Обновить", "Refresh")) {
+                            self.state.error = None;
+                            self.state.teams();
+                            self.state.page(false)
+                        }
+                    });
+                });
+            });
+        if let Some(e) = self.state.error {
+            TopBottomPanel::top("error")
+                .frame(Frame::NONE.fill(field_color()).inner_margin(8))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(lang.error(e)).color(bad_color()));
+                        if ui.add(button(t("Закрыть", "Dismiss"))).clicked() {
+                            self.state.error = None
+                        }
+                    });
+                });
+        }
+        if self.state.chat.active().is_some() {
+            self.composer(ctx);
+        }
+        CentralPanel::default()
+            .frame(Frame::NONE.fill(bg_color()))
+            .show(ctx, |ui| {
+                if self.state.chat.active().is_none() {
+                    let busy = self.state.chat.listing || self.state.running("teams");
+                    ui.centered_and_justified(|ui| {
+                        if busy {
+                            ui.spinner();
+                        } else {
+                            ui.label(small(t(
+                                "Нет доступных чатов. Обновите список.",
+                                "No accessible chats. Refresh the list.",
+                            )));
+                        }
+                    });
+                } else {
+                    self.feed(ui)
+                }
+            });
+        self.dialogs(ctx);
+    }
+    fn sidebar(&mut self, ctx: &Context, w: f32) {
+        let l = self.lang;
+        let t = |a, b| l.t(a, b);
+        let s = &mut self.state;
+        list_panel("sidebar", self.dock.cfg.list_width, w, true)
+            .show_separator_line(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                divider(ui, &mut self.dock.cfg.list_width, w, true);
+                ui.horizontal(|ui| {
+                    let team = s
+                        .chat
+                        .teams
+                        .iter()
+                        .find(|t| t.id == s.chat.team)
+                        .map(|v| v.display_name.as_str())
+                        .unwrap_or("MatterFlow");
+                    let (rect, _) = ui
+                        .allocate_exact_size(vec2(ui.available_width() - 45., 28.), Sense::hover());
+                    truncated(
+                        ui,
+                        rect.left_center() + vec2(4., 0.),
+                        team,
+                        semibold(18.),
+                        txt_color(),
+                        rect.width() - 4.,
+                    );
+                    let add = tool(
+                        ui,
+                        "plus",
+                        t(
+                            "Новый чат, канал или категория",
+                            "New conversation, channel or category",
+                        ),
+                        30.,
+                    );
+                    Popup::menu(&add).show(|ui| {
+                        if ui
+                            .button(t("Личный или групповой чат", "New conversation"))
+                            .clicked()
+                        {
+                            s.collection(Panel::People);
+                            ui.close()
+                        }
+                        if ui
+                            .button(t("Найти или создать канал", "Find or create channel"))
+                            .clicked()
+                        {
+                            s.collection(Panel::Directory);
+                            ui.close()
+                        }
+                        if ui.button(t("Создать категорию", "New category")).clicked()
+                        {
+                            s.chat.extra.category = Some(Category::default());
+                            ui.close()
+                        }
+                        if ui.button(t("Настройки", "Settings")).clicked() {
+                            s.collection(Panel::Settings);
+                            ui.close()
+                        }
+                    });
+                });
+                lookup::field(ui, s, l, &mut self.focus);
+                if s.chat.lookup.active {
+                    lookup::results(ui, s, l, &mut self.media, self.dock.cfg.link_cards);
+                    return;
+                }
+
+                ui.add_space(2.);
+                ui.spacing_mut().item_spacing.y = 2.;
+                if s.chat.extra.crt {
+                    let res = icons::nav(
+                        ui,
+                        "messages-square",
+                        t("Обсуждения", "Threads"),
+                        s.chat.desk.page == Shelf::Discussion,
+                        s.chat.thread_unread(),
+                    );
+                    qa_rect(ui, s, "qa_discussions", res.rect);
+                    if res.clicked() {
+                        s.shelf(Shelf::Discussion)
+                    }
+                }
+                let drafts = icons::nav(
+                    ui,
+                    "square-pen",
+                    t("Черновики", "Drafts"),
+                    matches!(s.chat.desk.page, Shelf::Drafts | Shelf::Scheduled),
+                    s.chat.drafts.entries().count() as i64,
+                );
+                qa_rect(ui, s, "qa_drafts", drafts.rect);
+                if drafts.clicked() {
+                    s.shelf(Shelf::Drafts)
+                }
+                if icons::nav(
+                    ui,
+                    "bookmark",
+                    t("Сохранённые", "Saved"),
+                    matches!(s.chat.panel, Panel::Saved),
+                    0,
+                )
+                .clicked()
+                {
+                    s.collection(Panel::Saved)
+                }
+                if icons::nav(
+                    ui,
+                    "users-round",
+                    t("Сотрудники", "People"),
+                    matches!(s.chat.panel, Panel::People),
+                    0,
+                )
+                .clicked()
+                {
+                    s.collection(Panel::People);
+                    ctx.data_mut(|d| d.insert_temp(Id::new("search_focus"), true));
+                }
+                ui.add_space(6.);
+                ui.separator();
+                ui.add_space(4.);
+                let mut open = None;
+                let mut action = None;
+                let mut edit = None;
+                let mut profile = None;
+                let c = &s.chat;
+                let term = c.filter.to_lowercase();
+                let cats = &c.extra.categories;
+                let by: std::collections::HashMap<_, _> = c
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ch)| (ch.id.as_str(), i))
+                    .collect();
+                let mut used = std::collections::HashSet::new();
+                let mut rows = Vec::new();
+                let mut push = |cat: Option<usize>, list: Vec<usize>, collapsed: bool| {
+                    if let Some(k) = cat
+                        && term.is_empty()
+                    {
+                        rows.push((Some(k), None))
+                    }
+                    for idx in list {
+                        if !used.insert(idx) {
+                            continue;
+                        }
+                        let ch = &c.channels[idx];
+                        let dm = ch.peer(&c.me.id);
+                        let hidden = if let Some(u) = dm {
+                            c.extra.pref("direct_channel_show", u) == Some("false")
+                        } else {
+                            ch.kind == "G"
+                                && c.extra.pref("group_channel_show", &ch.id) == Some("false")
+                        };
+                        if term.is_empty()
+                            && (hidden || collapsed)
+                            && ch.id != c.current
+                            && !unread(c, ch)
+                        {
+                            continue;
+                        }
+                        if !term.is_empty()
+                            && !dm
+                                .and_then(|id| c.users.get(id))
+                                .is_some_and(|u| u.matches_local(&term))
+                            && !ch.title(&c.me.id, &c.users).to_lowercase().contains(&term)
+                            && !ch.name.contains(&term)
+                        {
+                            continue;
+                        }
+                        rows.push((cat, Some(idx)))
+                    }
+                };
+                for (k, cat) in cats.iter().enumerate() {
+                    let mut list: Vec<_> = cat
+                        .channel_ids
+                        .iter()
+                        .filter_map(|id| by.get(id.as_str()).copied())
+                        .collect();
+                    if cat.sorting == "recent"
+                        || cat.kind == "direct_messages" && cat.sorting.is_empty()
+                    {
+                        list.sort_by_key(|i| std::cmp::Reverse(c.channels[*i].last_post_at))
+                    } else if cat.sorting == "alpha" || cat.sorting.is_empty() {
+                        list.sort_by_cached_key(|i| {
+                            c.channels[*i].title(&c.me.id, &c.users).to_lowercase()
+                        })
+                    }
+                    if list.is_empty() && (cat.kind == "favorites" || self.dock.cfg.hide_empty) {
+                        continue;
+                    }
+                    push(Some(k), list, cat.collapsed)
+                }
+                push(None, (0..c.channels.len()).collect(), false);
+                let row = if self.dock.cfg.compact_rows { 32. } else { 38. };
+                ui.spacing_mut().item_spacing.y = 1.;
+                ScrollArea::vertical()
+                    .id_salt(("side", &c.team))
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row, rows.len(), |ui, range| {
+                        for i in range {
+                            let (k, entry) = rows[i];
+                            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row));
+                            let r = if let Some(idx) = entry {
+                                ui.interact(
+                                    rect,
+                                    ui.make_persistent_id(("channel", &c.channels[idx].id)),
+                                    Sense::click_and_drag(),
+                                )
+                            } else {
+                                ui.interact(
+                                    rect,
+                                    ui.make_persistent_id(("category", k.map(|idx| &cats[idx].id))),
+                                    Sense::click(),
+                                )
+                            };
+                            let mid = rect.center().y;
+                            let x = rect.left();
+                            let cat = k.map(|k| &cats[k]);
+                            if let Some(idx) = entry {
+                                let ch = &c.channels[idx];
+                                let active = !c.parked_chat
+                                    && ch.id == c.current
+                                    && c.desk.page == Shelf::Chat;
+                                let name = ch.title(&c.me.id, &c.users);
+                                let m = c.members.get(&ch.id);
+                                let mentions = m.map_or(0, |v| v.mention_count);
+                                let muted =
+                                    m.is_some_and(|m| m.notify_props["mark_unread"] == "mention");
+                                let new = unread(c, ch) && !active;
+                                if active || r.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        7,
+                                        if active {
+                                            selected_color()
+                                        } else {
+                                            field_color()
+                                        },
+                                    );
+                                }
+                                let center = pos2(x + 19., mid);
+                                let peer = ch.peer(&c.me.id);
+                                if peer.is_some() {
+                                    qa_rect(ui, s, "qa_dm", rect)
+                                }
+                                if s.isolated
+                                    && ui
+                                        .ctx()
+                                        .data(|d| d.get_temp::<String>(Id::new("qa_name")))
+                                        .as_ref()
+                                        == Some(&ch.name)
+                                {
+                                    qa_rect(ui, s, "qa_channel", rect)
+                                }
+                                if let Some(u) = peer.and_then(|id| c.users.get(id)) {
+                                    self.media.face(
+                                        ui,
+                                        center,
+                                        14.,
+                                        u,
+                                        c.extra.presence.get(&u.id),
+                                    );
+                                } else if ch.kind == "G" {
+                                    let people: Vec<_> = ch
+                                        .display_name
+                                        .split(", ")
+                                        .filter_map(|name| {
+                                            c.users.values().find(|u| u.username == name)
+                                        })
+                                        .take(2)
+                                        .collect();
+                                    if people.len() == 2 {
+                                        for (i, u) in people.iter().enumerate() {
+                                            self.media.face(
+                                                ui,
+                                                center + Vec2::splat(i as f32 * 9. - 4.5),
+                                                10.,
+                                                u,
+                                                None,
+                                            )
+                                        }
+                                    } else {
+                                        avatar(ui, center, 14., &name, &ch.id)
+                                    }
+                                } else {
+                                    mark(
+                                        ui,
+                                        center,
+                                        if ch.kind == "P" { "lock" } else { "hash" },
+                                        18.,
+                                        if active { acc_color() } else { dim_color() },
+                                    );
+                                }
+                                let fg = if muted && !active {
+                                    dim_color()
+                                } else {
+                                    txt_color()
+                                };
+                                super::status::name(
+                                    ui,
+                                    &mut self.media,
+                                    c,
+                                    peer.and_then(|id| c.users.get(id)),
+                                    l,
+                                    pos2(x + 41., mid),
+                                    &name,
+                                    if new || active {
+                                        semibold(15.)
+                                    } else {
+                                        font(15.)
+                                    },
+                                    fg,
+                                    rect.width() - 79.,
+                                );
+                                let end = pos2(rect.right() - 17., mid);
+                                if active {
+                                    ui.painter().rect_filled(
+                                        place(rect.left(), mid - 9., 3., 18.),
+                                        2,
+                                        acc_color(),
+                                    );
+                                }
+                                if mentions > 0 || new && peer.is_some() {
+                                    let count = if mentions > 0 {
+                                        mentions
+                                    } else {
+                                        c.unread_count(ch)
+                                    };
+                                    ui.painter().rect_filled(
+                                        Rect::from_center_size(end, vec2(25., 20.)),
+                                        9,
+                                        BLUE,
+                                    );
+                                    ui.painter().text(
+                                        end,
+                                        Align2::CENTER_CENTER,
+                                        count.min(99).to_string(),
+                                        semibold(12.),
+                                        Color32::WHITE,
+                                    );
+                                } else if c.drafts.has(&ch.id) {
+                                    mark(ui, end, "pencil", 16., bad_color());
+                                } else if new || muted {
+                                    ui.painter().circle_filled(
+                                        end,
+                                        if muted { 2. } else { 4. },
+                                        if muted { dim_color() } else { acc_color() },
+                                    );
+                                }
+                                if r.clicked() {
+                                    if let Some(uid) = peer
+                                        && r.interact_pointer_pos().is_some_and(|p| p.x < x + 36.)
+                                    {
+                                        profile = Some(uid.to_owned())
+                                    } else {
+                                        open = Some(ch.id.clone())
+                                    }
+                                }
+                                r.dnd_set_drag_payload(ch.id.clone());
+                                if r.dragged()
+                                    && let Some(pos) = ctx.pointer_interact_pos()
+                                {
+                                    ctx.debug_painter().text(
+                                        pos + vec2(12., 0.),
+                                        Align2::LEFT_CENTER,
+                                        name,
+                                        font(15.),
+                                        acc_color(),
+                                    );
+                                }
+                                r.context_menu(|ui| {
+                                    if let Some(fav) = cats.iter().find(|v| v.kind == "favorites") {
+                                        let yes = fav.channel_ids.contains(&ch.id);
+                                        let target = if yes {
+                                            cats.iter().find(|v| {
+                                                v.kind
+                                                    == if matches!(ch.kind.as_str(), "G" | "D") {
+                                                        "direct_messages"
+                                                    } else {
+                                                        "channels"
+                                                    }
+                                            })
+                                        } else {
+                                            Some(fav)
+                                        };
+                                        if let Some(target) = target
+                                            && ui
+                                                .button(if yes {
+                                                    t("Убрать из избранного", "Unfavorite")
+                                                } else {
+                                                    t("В избранное", "Favorite")
+                                                })
+                                                .clicked()
+                                        {
+                                            action = Some(c.extra.moved(&ch.id, &target.id, None));
+                                            ui.close()
+                                        }
+                                    }
+                                    ui.menu_button(t("Переместить", "Move to"), |ui| {
+                                        for cat in cats.iter().filter(|v| allowed(v, ch)) {
+                                            if ui.button(category_title(l, cat)).clicked() {
+                                                action = Some(c.extra.moved(&ch.id, &cat.id, None));
+                                                ui.close()
+                                            }
+                                        }
+                                    });
+                                    if ui
+                                        .button(if muted {
+                                            t("Включить уведомления", "Unmute")
+                                        } else {
+                                            t("Отключить уведомления", "Mute")
+                                        })
+                                        .clicked()
+                                    {
+                                        action = Some(Command::Mute(ch.id.clone(), !muted));
+                                        ui.close()
+                                    }
+                                    if matches!(ch.kind.as_str(), "D" | "G")
+                                        && ui.button(t("Скрыть диалог", "Hide chat")).clicked()
+                                    {
+                                        action = Some(Command::Preference(
+                                            if peer.is_some() {
+                                                "direct_channel_show"
+                                            } else {
+                                                "group_channel_show"
+                                            }
+                                            .into(),
+                                            peer.unwrap_or(&ch.id).to_owned(),
+                                            Some("false".into()),
+                                        ));
+                                        ui.close()
+                                    }
+                                });
+                            } else if let Some(cat) = cat {
+                                let k = k.unwrap();
+                                if r.hovered() {
+                                    ui.painter().rect_filled(rect, 6, field_color());
+                                }
+                                mark(
+                                    ui,
+                                    pos2(x + 12., mid),
+                                    if cat.collapsed {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    },
+                                    16.,
+                                    dim_color(),
+                                );
+                                truncated(
+                                    ui,
+                                    pos2(x + 26., mid),
+                                    &category_title(l, cat),
+                                    semibold(13.),
+                                    dim_color(),
+                                    rect.width() - 64.,
+                                );
+                                let count = cat
+                                    .channel_ids
+                                    .iter()
+                                    .filter_map(|id| by.get(id.as_str()))
+                                    .filter(|i| unread(c, &c.channels[**i]))
+                                    .count();
+                                if count > 0 {
+                                    ui.painter().text(
+                                        pos2(rect.right() - 12., mid),
+                                        Align2::RIGHT_CENTER,
+                                        count.to_string(),
+                                        semibold(12.),
+                                        acc_color(),
+                                    );
+                                }
+                                if r.clicked() && cat.kind != "managed" {
+                                    let mut v = cat.clone();
+                                    v.collapsed = !v.collapsed;
+                                    action = Some(Command::Category(v))
+                                }
+                                r.context_menu(|ui| {
+                                    if cat.kind == "custom"
+                                        && ui.button(t("Изменить…", "Edit…")).clicked()
+                                    {
+                                        edit = Some(cat.clone());
+                                        ui.close()
+                                    }
+                                    if cat.kind != "managed" {
+                                        for (val, name) in [
+                                            ("", t("По умолчанию", "Default")),
+                                            ("alpha", t("По имени", "Alphabetical")),
+                                            ("recent", t("По активности", "Recent")),
+                                            ("manual", t("Вручную", "Manual")),
+                                        ] {
+                                            if ui
+                                                .selectable_label(cat.sorting == val, name)
+                                                .clicked()
+                                            {
+                                                let mut v = cat.clone();
+                                                v.sorting = val.into();
+                                                action = Some(Command::Category(v));
+                                                ui.close()
+                                            }
+                                        }
+                                    }
+                                    ui.separator();
+                                    for (i, label) in [
+                                        (k.wrapping_sub(1), t("Выше", "Up")),
+                                        (k + 1, t("Ниже", "Down")),
+                                    ] {
+                                        if i < cats.len() && ui.button(label).clicked() {
+                                            let mut ids: Vec<_> =
+                                                cats.iter().map(|c| c.id.clone()).collect();
+                                            ids.swap(i, k);
+                                            action = Some(Command::Order(ids));
+                                            ui.close()
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(target) = cat
+                                && let Some(id) = r.dnd_hover_payload::<String>()
+                                && let Some(ch) = by.get(id.as_str()).map(|i| &c.channels[*i])
+                                && allowed(target, ch)
+                            {
+                                ui.painter().hline(
+                                    rect.x_range(),
+                                    rect.top(),
+                                    Stroke::new(2_f32, acc_color()),
+                                );
+                                if r.dnd_release_payload::<String>().is_some() {
+                                    action = Some(c.extra.moved(
+                                        &id,
+                                        &target.id,
+                                        entry.map(|i| c.channels[i].id.as_str()),
+                                    ))
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(id) = open {
+                    self.focus = true;
+                    s.open(id)
+                }
+                if let Some(id) = profile {
+                    s.profile(&id)
+                }
+                if let Some(cat) = edit {
+                    s.chat.extra.category = Some(cat)
+                }
+                if let Some(cmd) = action {
+                    s.command(cmd)
+                }
+            });
+    }
+}
+// Reserve the right edge for the divider: list items, DnD and the scroll
+// thumb must never compete for the same pointer press.
+pub(super) fn list_panel(id: &'static str, width: f32, window: f32, classic: bool) -> SidePanel {
+    let (min, default, max) = list_limits(window, classic);
+    let preferred = if width > 0. { width } else { default };
+    let margin = if classic {
+        Margin::same(12)
+    } else {
+        Margin {
+            right: 8,
+            ..Default::default()
+        }
+    };
+    SidePanel::left(id)
+        .exact_width(preferred.clamp(min, max))
+        .frame(Frame::NONE.fill(surface_color()).inner_margin(margin))
+}
+fn list_limits(window: f32, classic: bool) -> (f32, f32, f32) {
+    if classic {
+        (190., 272., (window * 0.36).clamp(204., 440.))
+    } else {
+        (210., 292., (window * 0.36).clamp(218., 450.))
+    }
+}
+pub(super) fn divider(ui: &mut Ui, width: &mut f32, window: f32, classic: bool) {
+    let area = ui.clip_rect();
+    let scale = ui.ctx().pixels_per_point();
+    let edge = (area.right() * scale).round() / scale;
+    let rect = place(area.right() - 8., area.top(), 8., area.height());
+    let id = ui.make_persistent_id("chat_divider");
+    let b = ui
+        .interact(rect, id, Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let dragging = b.dragged_by(PointerButton::Primary);
+    if b.double_clicked() {
+        *width = 0.;
+        ui.ctx().request_repaint();
+    } else if dragging {
+        // Absolute distance from the initial press avoids drift and a jump when
+        // pressing a few pixels away from the line on a fractional DPI display.
+        let start = id.with("initial_width");
+        if b.drag_started() {
+            ui.data_mut(|d| d.insert_temp(start, area.width()));
+        }
+        let initial = ui
+            .data(|d| d.get_temp::<f32>(start))
+            .unwrap_or(area.width());
+        let (min, _, max) = list_limits(window, classic);
+        let dx = ui.input(|i| {
+            i.pointer
+                .press_origin()
+                .zip(i.pointer.interact_pos())
+                .map_or(0., |(a, b)| b.x - a.x)
+        });
+        let next = ((initial + dx) * scale).round() / scale;
+        *width = next.clamp(min, max);
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        ui.ctx().request_repaint();
+    }
+    let hot = b.hovered() || dragging || b.is_pointer_button_down_on();
+    let glow = ui.ctx().animate_bool_with_time(id.with("grip"), hot, 0.10);
+    let px = scale.round().max(1.) / scale;
+    ui.painter().rect_filled(
+        place(edge - px, area.top(), px, area.height()),
+        0,
+        line_color(),
+    );
+    if glow > 0. {
+        let color = if dragging { acc_color() } else { dim_color() };
+        ui.painter().rect_filled(
+            place(edge - 6., area.center().y - 21., 3., 42.),
+            2,
+            color.gamma_multiply(glow),
+        );
+    }
+}
+pub(super) fn allowed(cat: &Category, ch: &Channel) -> bool {
+    match cat.kind.as_str() {
+        "managed" => false,
+        "direct_messages" => matches!(ch.kind.as_str(), "D" | "G"),
+        "channels" => matches!(ch.kind.as_str(), "O" | "P"),
+        _ => true,
+    }
+}
+pub(super) fn category_title(l: Lang, c: &Category) -> String {
+    match c.kind.as_str() {
+        "channels" => l.t("Каналы", "Channels").into(),
+        "favorites" => l.t("Избранное", "Favorites").into(),
+        "direct_messages" => l.t("Личные сообщения", "Direct messages").into(),
+        _ => c.display_name.clone(),
+    }
+}
+pub(super) fn unread(c: &crate::controller::Chat, ch: &Channel) -> bool {
+    c.unread_count(ch) > 0
+}
+
+#[test]
+fn stable_divider() {
+    for zoom in [1., 1.25, 1.5, 2.] {
+        for classic in [false, true] {
+            let ctx = Context::default();
+            let mut last_width = None;
+            let mut width = 0.;
+            let expected = if classic { 272. } else { 292. };
+            for i in 0..28 {
+                let x = expected - 1. - (i % 7) as f32;
+                let mut input = RawInput {
+                    screen_rect: Some(place(0., 0., 1100., 640.)),
+                    events: vec![Event::PointerMoved(pos2(x, 50. + 18. * i as f32))],
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(zoom);
+                let out = ctx.run(input, |ctx| {
+                    let panel = list_panel("test_list", width, 1100., classic)
+                        .show_separator_line(false)
+                        .resizable(false)
+                        .show(ctx, |ui| {
+                            divider(ui, &mut width, 1100., classic);
+                            ScrollArea::vertical()
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 46., 80, |ui, range| {
+                                    for n in range {
+                                        let (_, r) =
+                                            ui.allocate_space(vec2(ui.available_width(), 46.));
+                                        ui.interact(r, ui.id().with(n), Sense::click_and_drag());
+                                    }
+                                });
+                        });
+                    assert!(
+                        (panel.response.rect.width() - expected).abs() < 0.1,
+                        "{zoom} {classic} {i} {:?} expected {expected}",
+                        panel.response.rect
+                    );
+                    let pixels = panel.response.rect.width() * zoom;
+                    assert_eq!(*last_width.get_or_insert(pixels), pixels);
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.label("Chat");
+                    });
+                });
+                if i >= 2 {
+                    assert_eq!(
+                        out.platform_output.cursor_icon,
+                        CursorIcon::ResizeHorizontal,
+                        "scale {zoom}, classic {classic}, frame {i}"
+                    );
+                }
+                assert_eq!(width, 0.);
+            }
+        }
+    }
+}

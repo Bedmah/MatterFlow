@@ -1,0 +1,9 @@
+[graph]
+targets = ["x86_64-pc-windows-gnu"]
+
+[licenses]
+allow = [
+    "Apache-2.0", "MIT", "Zlib", "ISC", "BSL-1.0", "Unicode-3.0",
+    "OFL-1.1", "Ubuntu-font-1.0",
+]
+private = { ignore = true }

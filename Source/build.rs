@@ -1,0 +1,76 @@
+use std::{env, fs, path::PathBuf, process::Command};
+include!("assets/mark.rs");
+fn main() {
+    println!("cargo:rerun-if-changed=assets/mark.rs");
+    println!("cargo:rerun-if-changed=assets/app.rc");
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
+        return;
+    }
+    let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // The pinned sys crate already contains the SDK redistributable.
+    use sha2::{Digest, Sha256};
+    let cargo = env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("USERPROFILE").unwrap()).join(".cargo"));
+    let loader = fs::read_dir(cargo.join("registry/src"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            fs::read(
+                e.path()
+                    .join("webview2-com-sys-0.39.1/x64/WebView2Loader.dll"),
+            )
+            .ok()
+        })
+        .find(|b| {
+            format!("{:X}", Sha256::digest(b))
+                == "86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5"
+        })
+        .expect("Expected the pinned x64 WebView2 loader in the Cargo registry");
+    fs::write(dir.join("WebView2Loader.dll"), loader).unwrap();
+    let mut ico = vec![0, 0, 1, 0, 5, 0];
+    let mut payload = Vec::new();
+    for n in [16usize, 32, 48, 64, 128] {
+        let mut bitmap = Vec::new();
+        for v in [40, n as u32, 2 * n as u32, 0x200001, 0, 0, 0, 0, 0, 0] {
+            bitmap.extend(v.to_le_bytes())
+        }
+        for row in rgba(n).chunks_exact(n * 4).rev() {
+            for p in row.as_chunks::<4>().0 {
+                bitmap.extend([p[2], p[1], p[0], p[3]])
+            }
+        }
+        bitmap.resize(bitmap.len() + n.div_ceil(32) * 4 * n, 0);
+        ico.extend([n as u8, n as u8, 0, 0, 1, 0, 32, 0]);
+        ico.extend((bitmap.len() as u32).to_le_bytes());
+        ico.extend((86 + payload.len() as u32).to_le_bytes());
+        payload.extend(bitmap)
+    }
+    ico.extend(payload);
+    fs::write(dir.join("app.ico"), ico).unwrap();
+    let numeric = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
+    let rc = fs::read_to_string("assets/app.rc")
+        .unwrap()
+        .replace("@VERSION_NUMBER@", &numeric)
+        .replace("@VERSION_STRING@", env!("CARGO_PKG_VERSION"));
+    fs::write(dir.join("app.rc"), rc).unwrap();
+    let gnu = env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu";
+    let (exe, args, file) = if gnu {
+        (
+            "windres",
+            vec!["app.rc", "-O", "coff", "-o", "icon.o"],
+            "icon.o",
+        )
+    } else {
+        ("rc.exe", vec!["/nologo", "/foapp.res", "app.rc"], "app.res")
+    };
+    match Command::new(exe).current_dir(&dir).args(args).status() {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", dir.join(file).display()),
+        _ => panic!("Resource compiler {exe} failed"),
+    }
+}

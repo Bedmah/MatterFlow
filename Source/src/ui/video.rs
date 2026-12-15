@@ -1,0 +1,469 @@
+use super::playback::{Clip, Command, Shared};
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::Instant;
+
+pub(super) struct Movie {
+    pub id: String,
+    pub expanded: bool,
+    pub seen: bool,
+    pub preview: bool,
+    pub failed: bool,
+    started: Instant,
+    job: tokio::task::JoinHandle<()>,
+    tx: mpsc::Sender<Command>,
+    output: Shared,
+    progress: Arc<AtomicU64>,
+    texture: Option<TextureHandle>,
+    position: f64,
+    duration: f64,
+    playing: bool,
+    muted: bool,
+    ended: bool,
+}
+impl Drop for Movie {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+fn valid_container(path: &std::path::Path, ext: &str) -> bool {
+    use std::io::Read;
+    let mut b = [0; 12];
+    if std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_err()
+    {
+        return false;
+    }
+    match ext {
+        "mp4" | "mov" => matches!(&b[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free"),
+        "webm" | "mkv" => b.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]),
+        "avi" => b.starts_with(b"RIFF") && &b[8..] == b"AVI ",
+        _ => false,
+    }
+}
+fn clock(s: f64) -> String {
+    let n = s as u64;
+    format!("{}:{:02}", n / 60, n % 60)
+}
+fn triangle(ui: &Ui, at: Pos2, r: f32) {
+    ui.painter().add(Shape::convex_polygon(
+        vec![
+            at + vec2(-0.65, -1.) * r,
+            at + vec2(1., 0.) * r,
+            at + vec2(-0.65, 1.) * r,
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+}
+impl Movie {
+    pub fn open(
+        ctx: &Context,
+        api: matterflow::api::Api,
+        rt: &tokio::runtime::Handle,
+        f: &FileInfo,
+        preview: bool,
+    ) -> Option<Self> {
+        let (ext, mime) = f.video_format()?;
+        let clip = Clip(
+            std::env::temp_dir().join(format!("MatterFlow-{:032x}.{ext}", rand::random::<u128>())),
+        );
+        let (tx, rx) = mpsc::channel();
+        let output = Shared::default();
+        let state = output.clone();
+        let progress = Arc::new(AtomicU64::new(0));
+        let p = progress.clone();
+        let ctx = ctx.clone();
+        let info = f.clone();
+        let job = rt.spawn(async move {
+            let result = api
+                .download_path(&info, &clip.0, |n, total| {
+                    let now = 100 * n / total.max(1);
+                    if p.swap(now, Ordering::Relaxed) != now {
+                        ctx.request_repaint();
+                    }
+                })
+                .await;
+            if result.is_err() || !valid_container(&clip.0, ext) {
+                state.lock().unwrap().failed = true;
+                ctx.request_repaint();
+                return;
+            }
+            let err = state.clone();
+            let wake = ctx.clone();
+            if std::thread::Builder::new()
+                .name("video".into())
+                .spawn(move || {
+                    if playback::play(clip, mime, preview, rx, state.clone(), &ctx).is_err() {
+                        state.lock().unwrap().failed = true;
+                        ctx.request_repaint();
+                    }
+                })
+                .is_err()
+            {
+                err.lock().unwrap().failed = true;
+                wake.request_repaint();
+            }
+        });
+        Some(Self {
+            id: f.id.clone(),
+            expanded: false,
+            seen: true,
+            preview,
+            failed: false,
+            started: Instant::now(),
+            job,
+            tx,
+            output,
+            progress,
+            texture: None,
+            position: 0.,
+            duration: 0.,
+            playing: !preview,
+            muted: false,
+            ended: false,
+        })
+    }
+    fn toggle(&mut self) {
+        if self.ended {
+            self.seek(0.)
+        }
+        self.playing = !self.playing;
+        self.preview = false;
+        let _ = self.tx.send(Command::Play(self.playing));
+    }
+    fn seek(&mut self, v: f64) {
+        self.position = v.clamp(0., self.duration);
+        self.ended = false;
+        let _ = self.tx.send(Command::Seek(self.position));
+    }
+    fn draw(&mut self, ui: &Ui, r: Rect, l: Lang) -> bool {
+        let t = |a, b| l.t(a, b);
+        let mut state = self.output.lock().unwrap();
+        let frame = state.frame.take();
+        self.failed = state.failed;
+        if std::mem::take(&mut state.ended) {
+            self.playing = false;
+            self.ended = true;
+        }
+        if frame.is_some() {
+            self.position = state.position;
+            self.duration = state.duration.max(0.);
+        }
+        drop(state);
+        if let Some(frame) = frame {
+            match &mut self.texture {
+                Some(tex) => tex.set(frame, TextureOptions::LINEAR),
+                None => {
+                    self.texture = Some(ui.ctx().load_texture(
+                        "video",
+                        frame,
+                        TextureOptions::LINEAR,
+                    ))
+                }
+            }
+        }
+        let painter = ui.painter();
+        painter.rect_filled(r, 9, Color32::from_rgb(12, 18, 29));
+        if let Some(tex) = &self.texture {
+            let size = tex.size_vec2();
+            let scale = (r.width() / size.x).min(r.height() / size.y);
+            Image::new(tex)
+                .corner_radius(8)
+                .paint_at(ui, Rect::from_center_size(r.center(), size * scale));
+        }
+        if self.failed {
+            truncated(
+                ui,
+                r.left_center() + vec2(12., 0.),
+                t("Не удалось открыть видео", "Cannot play video"),
+                font(13.),
+                Color32::WHITE,
+                r.width() - 24.,
+            );
+        } else if self.texture.is_none() {
+            let n = self.progress.load(Ordering::Relaxed);
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                if n < 100 {
+                    format!("{}  {n}%", t("Загрузка", "Loading"))
+                } else {
+                    t("Открываем…", "Opening…").into()
+                },
+                font(14.),
+                Color32::WHITE,
+            );
+        }
+        let click = |rect: Rect, key: &str| {
+            ui.interact(rect, ui.id().with(("movie", key)), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+        };
+        let white = Color32::WHITE;
+        let full = self.expanded;
+        let ready = self.texture.is_some() && !self.failed;
+        let bar = if ready && !self.preview { 34. } else { 0. };
+        let body = click(
+            Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - bar)),
+            "body",
+        );
+        if ready && !self.playing {
+            painter.circle_filled(r.center(), 21., Color32::from_black_alpha(170));
+            triangle(ui, r.center(), 10.);
+        }
+        if ready && body.clicked() {
+            self.toggle()
+        }
+        if ready && bar > 0. {
+            let y = r.bottom() - 16.;
+            painter.rect_filled(
+                place(r.left(), y - 18., r.width(), 34.),
+                5,
+                Color32::from_black_alpha(192),
+            );
+            let x = r.left() + 15.;
+            let hit = |x: f32, key: &str| {
+                click(Rect::from_center_size(pos2(x, y), vec2(28., 30.)), key).clicked()
+            };
+            if self.playing {
+                for dx in [-4., 2.] {
+                    painter.rect_filled(place(x + dx, y - 6., 3., 12.), 1, white);
+                }
+            } else {
+                triangle(ui, pos2(x, y), 6.5);
+            }
+            if hit(x, "play") {
+                self.toggle()
+            }
+            let end = r.right() - 15.;
+            let time = if r.width() > 310. {
+                format!("{} / {}", clock(self.position), clock(self.duration))
+            } else {
+                String::new()
+            };
+            let tw = if time.is_empty() { 0. } else { 93. };
+            painter.text(
+                pos2(end - 47., y),
+                Align2::RIGHT_CENTER,
+                time,
+                font(12.),
+                white,
+            );
+            let line = place(x + 20., y - 2., (end - 49. - tw - x - 20.).max(8.), 4.);
+            painter.rect_filled(line, 2, Color32::from_white_alpha(95));
+            let mut active = line;
+            active.max.x = active.min.x
+                + active.width() * (self.position / self.duration.max(0.01)).clamp(0., 1.) as f32;
+            painter.rect_filled(active, 2, acc_color());
+            painter.circle_filled(active.right_center(), 4., white);
+            let seek = ui
+                .interact(
+                    line.expand2(vec2(3., 11.)),
+                    ui.id().with("seek"),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if (seek.dragged() || seek.clicked())
+                && let Some(at) = seek.interact_pointer_pos()
+            {
+                self.seek(((at.x - line.left()) / line.width()) as f64 * self.duration)
+            }
+            let vol = pos2(end - 29., y);
+            mark(ui, vol, "volume-2", 17., white);
+            if self.muted {
+                painter.line_segment(
+                    [vol - vec2(7., 7.), vol + vec2(7., 7.)],
+                    Stroke::new(2_f32, white),
+                );
+            }
+            if hit(end - 29., "mute") {
+                self.muted = !self.muted;
+                let _ = self.tx.send(Command::Mute(self.muted));
+            }
+            mark(
+                ui,
+                pos2(end, y),
+                if full {
+                    "chevron-down"
+                } else {
+                    "panels-top-left"
+                },
+                18.,
+                white,
+            );
+            if hit(end, "expand") {
+                self.expanded = !full
+            }
+            if full {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space)) {
+                    self.toggle()
+                }
+                for (key, dt) in [(Key::ArrowLeft, -5.), (Key::ArrowRight, 5.)] {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                        self.seek(self.position + dt)
+                    }
+                }
+            }
+        }
+        let close = Rect::from_center_size(r.right_top() + vec2(-17., 17.), Vec2::splat(28.));
+        painter.circle_filled(close.center(), 13., Color32::from_black_alpha(165));
+        mark(ui, close.center(), "x", 16., white);
+        click(close, "stop")
+            .on_hover_text(t("Закрыть", "Close"))
+            .clicked()
+    }
+}
+
+pub(super) fn card(ui: &Ui, m: &mut media::Media, f: &FileInfo, r: Rect, l: Lang) {
+    let t = |a, b| l.t(a, b);
+    let allowed = f.video_format().is_some() && (1..=512 << 20).contains(&f.size);
+    if let Some(player) = m.movie.as_mut().filter(|v| v.id == f.id) {
+        player.seen = true;
+        if !player.expanded {
+            if player.draw(ui, r, l) {
+                m.movie = None;
+            }
+            return;
+        }
+    }
+    let id = ui.id().with(("poster", &f.id));
+    let b = ui.interact(
+        r,
+        id,
+        if allowed {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let p = ui.painter();
+    p.rect_filled(r, 9, Color32::from_rgb(25, 40, 61));
+    for n in 1..=3 {
+        p.circle_stroke(
+            r.center(),
+            22. + n as f32 * 8.,
+            Stroke::new(1_f32, Color32::from_white_alpha(26 - n * 6)),
+        );
+    }
+    if allowed {
+        p.circle_filled(
+            r.center(),
+            22.,
+            if b.hovered() {
+                BLUE
+            } else {
+                Color32::from_rgb(48, 85, 125)
+            },
+        );
+        triangle(ui, r.center(), 10.);
+        let hover = b.hovered()
+            && ui.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|p| p.distance(r.center()) <= 44.)
+            })
+            && m.movie.as_ref().is_none_or(|v| v.preview)
+            && f.size <= 8 << 20;
+        let inside = ui.rect_contains_pointer(r);
+        let poster = ui.ctx().data_mut(|d| {
+            if !inside {
+                d.remove::<bool>(id.with("played"));
+            }
+            if !hover || d.get_temp::<bool>(id.with("played")).unwrap_or_default() {
+                d.remove::<Instant>(id);
+                return false;
+            }
+            d.get_temp_mut_or_insert_with(id, Instant::now).elapsed() >= Duration::from_millis(650)
+        });
+        if hover
+            && !poster
+            && !ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(id.with("played")).unwrap_or_default())
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(150))
+        }
+        if b.clicked() || poster {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id.with("played"), true));
+            m.start_clip(ui.ctx(), f, !b.clicked());
+        }
+        b.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if f.size <= 8 << 20 {
+                t(
+                    "Наведите на кнопку для предпросмотра · нажмите для просмотра",
+                    "Hover over play for a preview · click to watch",
+                )
+            } else {
+                t("Загрузить для просмотра в чате", "Load and play in chat")
+            });
+    } else {
+        truncated(
+            ui,
+            r.left_center() + vec2(12., 0.),
+            t("Скачайте для просмотра", "Download to watch"),
+            font(13.),
+            Color32::WHITE,
+            r.width() - 24.,
+        );
+    }
+}
+impl App {
+    pub(super) fn video_overlay(&mut self, ctx: &Context) {
+        let Some(movie) = &mut self.media.movie else {
+            return;
+        };
+        if !movie.seen || movie.preview && movie.started.elapsed().as_secs() > 45 {
+            self.media.movie = None;
+            return;
+        }
+        movie.seen = false;
+        if movie.expanded {
+            let modal = Modal::new(Id::new("cinema"))
+                .frame(Frame::NONE)
+                .backdrop_color(Color32::from_black_alpha(235))
+                .show(ctx, |ui| {
+                    let (r, _) = ui.allocate_exact_size(
+                        (ctx.content_rect().size() - Vec2::splat(28.)).max(vec2(180., 125.)),
+                        Sense::hover(),
+                    );
+                    movie.draw(ui, r, self.lang)
+                });
+            if modal.inner || modal.should_close() {
+                movie.expanded = false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn typed_containers_and_local_cleanup() {
+        let mut f = FileInfo {
+            name: "test.MP4".into(),
+            mime_type: "application/octet-stream".into(),
+            ..Default::default()
+        };
+        assert!(f.video() && !f.picture());
+        let (ext, _) = f.video_format().unwrap();
+        let path = std::env::temp_dir().join(format!("mf-{:032x}.test", rand::random::<u128>()));
+        let tmp = Clip(path.clone());
+        std::fs::write(&path, b"#EXTM3U\ninvalid playlist").unwrap();
+        assert!(!valid_container(&path, ext));
+        std::fs::write(&path, b"\0\0\0\x18ftypisom").unwrap();
+        assert!(valid_container(&path, ext));
+        assert!(!valid_container(&path, "webm"));
+        drop(tmp);
+        assert!(!path.exists());
+        f.name = "movie.mp4.exe".into();
+        assert!(!f.video());
+        assert_eq!(clock(123.4), "2:03");
+    }
+}
