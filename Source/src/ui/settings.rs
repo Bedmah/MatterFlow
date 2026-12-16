@@ -1,16 +1,16 @@
 use super::*;
 
 // The preview is local and never displays real names or messages.
-fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: Lang) {
+fn sample(ui: &mut Ui, l: Lang, classic: bool, flat: bool, quotes: bool) {
     let t = |a, b| l.t(a, b);
-    let mut flat = s.chat.inline_dm;
+
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 118.), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(r, 12, bg_color());
     let left = r.left() + 14.;
     let right = r.right() - 14.;
     let top = r.top() + 12.;
-    let classic = cfg.classic;
+
     let question = t("Во сколько встреча?", "What time is the meeting?");
     let answer = t("В 11:00. До встречи!", "At 11:00. See you there!");
     if !classic {
@@ -42,13 +42,21 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
             feed::outgoing(),
         );
     }
-    if flat {
+    if flat && quotes {
         painter.rect_filled(place(x + 10., y + 7., 3., 15.), 2, acc_color());
         text(
             ui,
             pos2(x + 19., y + 14.),
             question,
             semibold(12.),
+            acc_color(),
+        );
+    } else if !quotes {
+        text(
+            ui,
+            pos2(x + 10., y + 14.),
+            "…/pl/8f9c2e…",
+            font(12.),
             acc_color(),
         );
     } else {
@@ -68,19 +76,21 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
         );
     }
     text(ui, pos2(x + 10., y + 36.), answer, font(14.), txt_color());
-    ui.add_space(6.);
-    kit::toggle(
+    ui.add_space(4.);
+}
+fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: Lang) {
+    let t = |a, b| l.t(a, b);
+    let mut flat = s.chat.inline_dm;
+    kit::setting(
         ui,
-        &mut flat,
+        "messages-square",
+        t("Личные сообщения без обсуждений", "Inline replies in DMs"),
         t(
-            "Личные сообщения без обсуждений",
-            "Show replies inline in direct messages",
+            "Ответы остаются в личной переписке",
+            "Replies stay in the conversation",
         ),
+        &mut flat,
     );
-    ui.label(small(t(
-        "Показывать ответы прямо в личной переписке, с цитатой исходного сообщения",
-        "Show replies directly in one-to-one chats with a quote of the original post.",
-    )));
     if flat != s.chat.inline_dm {
         let key = s.chat.dm_scope.clone();
         if flat {
@@ -88,71 +98,374 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
         } else {
             cfg.flat_dms.remove(&key);
         }
-        s.set_inline_dm(flat);
+        s.set_inline_dm(flat)
     }
-    ui.add_space(4.);
-    kit::toggle(
+    kit::setting(
         ui,
-        &mut cfg.classic,
+        "layout-grid",
         t(
             "Классический вид без пузырьков",
             "Classic view without bubbles",
         ),
+        "",
+        &mut cfg.classic,
     );
-    ui.label(small(t(
-        "Все сообщения выровнены по левому краю.",
-        "All messages are aligned to the left.",
-    )));
+    kit::setting(
+        ui,
+        "quote",
+        t("Ссылки на сообщения как цитаты", "Message links as quotes"),
+        t(
+            "Нажмите на цитату, чтобы перейти к оригиналу",
+            "Click a quote to see the original",
+        ),
+        &mut cfg.link_cards,
+    );
+    sample(ui, l, cfg.classic, flat, cfg.link_cards);
+}
+use services::Page;
+pub(super) struct Setup {
+    stamp: Option<String>,
+    defer: bool,
+    request: bool,
+    draft: Option<Guide>,
+    resume: Option<Page>,
+}
+struct Guide {
+    page: Page,
+    identity: String,
+    scope: String,
+    step: usize,
+    folders_only: bool,
+    light: bool,
+    compact: bool,
+    classic: bool,
+    flat: bool,
+    quotes: bool,
+    flags: [bool; 5],
+    hide: bool,
+    level: u8,
+    sound: bool,
+    manual: bool,
+}
+impl Setup {
+    pub(super) fn load(restore: bool) -> Self {
+        let defer = std::env::args_os()
+            .skip(1)
+            .any(|s| s == "--autostart" || s == "--open-uri");
+        Self {
+            stamp: if restore && !defer {
+                protocol::install_stamp()
+            } else {
+                None
+            },
+            defer,
+            request: false,
+            draft: None,
+            resume: None,
+        }
+    }
+}
+fn account_key(v: &Controller) -> String {
+    if v.chat.dm_scope.is_empty() || v.chat.team.is_empty() {
+        String::new()
+    } else {
+        format!("{}-{}-{}", v.slot, v.chat.dm_scope, v.chat.team)
+    }
 }
 impl App {
     pub(super) fn initial_choices(&self) -> bool {
-        let s = &self.state;
-        !s.isolated
-            && !s.chat.dm_scope.is_empty()
-            && !self.dock.cfg.chat_setup.contains(&s.chat.dm_scope)
-            && matches!(s.chat.panel, Panel::Closed)
-            && s.chat.extra.viewer.is_none()
-            && s.chat.reminder.is_none()
-            && s.chat.desk.dialog.is_none()
-            && !self.nav.modal()
+        self.setup.draft.is_some() || self.setup.request
     }
-    pub(super) fn first_chat(&mut self, ctx: &Context) {
-        if !self.initial_choices() {
+    fn guide_seed(&mut self, page: Page, manual: bool, folders_only: bool) -> Guide {
+        let cfg = &self.dock.cfg;
+        let v = self.dock.controller(&self.state, page);
+        let scope = v.map_or_else(String::new, account_key);
+        let identity = v.map_or_else(String::new, |v| v.chat.dm_scope.clone());
+        let pref = self
+            .desktop
+            .folders()
+            .get(&scope)
+            .cloned()
+            .unwrap_or_default();
+        Guide {
+            page,
+            identity,
+            scope,
+            manual,
+            step: usize::from(folders_only),
+            folders_only,
+            light: self.light,
+            compact: cfg.strip == 2,
+            classic: cfg.classic,
+            flat: v.is_some_and(|v| v.chat.inline_dm),
+            quotes: cfg.link_cards,
+            flags: pref.guide_flags(),
+            hide: pref.hide_filed,
+            level: cfg.level(false),
+            sound: self.desktop.setup_audio(),
+        }
+    }
+    pub(super) fn setup_start(&mut self, ctx: &Context) {
+        if self.setup.draft.is_some() || self.desktop.hidden || self.pending_uri.is_some() {
             return;
         }
-        let l = self.lang;
-        let t = |a, b| l.t(a, b);
-        let mut done = false;
-        let modal = kit::modal("first_chat").show(ctx, |ui| {
-            kit::sheet(ctx, ui, 428.);
-            done = kit::heading(ui, l, t("Настройте чаты", "Set up chats"), false).1;
-            kit::scroll(ctx, "first_chat_choices", 156.).show(ui, |ui| {
-                chat_choices(ui, &mut self.state, &mut self.dock.cfg, l);
-                ui.add_space(6.);
-                ui.separator();
-                ui.label(small(t(
-                    "Изменить выбор можно в «Настройки → Удобства».",
-                    "You can change these options in Settings → Convenience.",
-                )));
-            });
-            ui.add_space(6.);
-            done |= ui
-                .add_sized([ui.available_width(), 40.], primary(t("Готово", "Done")))
-                .clicked();
+        let cfg = &self.dock.cfg;
+        let page = self.dock.page;
+        let queued = self
+            .setup
+            .stamp
+            .as_ref()
+            .is_some_and(|v| *v != cfg.setup_stamp);
+        let manual = self.setup.request;
+        let signed = self.dock.controller(&self.state, page).is_some_and(|s| {
+            !account_key(s).is_empty()
+                && !cfg.chat_setup.contains(&s.chat.dm_scope)
+                && matches!(s.chat.panel, Panel::Closed)
+                && s.chat.extra.viewer.is_none()
+                && s.chat.reminder.is_none()
+                && s.chat.desk.dialog.is_none()
         });
-        if done || modal.should_close() {
+        if !manual
+            && (self.setup.defer
+                || self.state.isolated
+                || self.state.form.busy
+                || self.nav.modal()
+                || choices::showing(ctx, &self.state.chat)
+                || (!queued && (!signed || cfg.setup_skip)))
+        {
+            return;
+        }
+        if page.web() {
+            self.setup.resume = Some(page);
+            self.dock.select(ctx, &mut self.state, Page::Settings);
+        }
+        let p = if page == Page::Settings {
             self.dock
                 .cfg
-                .chat_setup
-                .insert(self.state.chat.dm_scope.clone());
-            self.desktop.persist(&self.dock.cfg);
-            ctx.request_repaint();
-        }
+                .order
+                .iter()
+                .copied()
+                .find(|p| {
+                    self.dock
+                        .controller(&self.state, *p)
+                        .is_some_and(|s| s.api.is_some())
+                })
+                .or_else(|| {
+                    self.dock.cfg.order.iter().copied().find(|p| {
+                        p.web()
+                            && !self.dock.cfg.mm
+                            && self
+                                .dock
+                                .cfg
+                                .accounts
+                                .iter()
+                                .any(|a| a.enabled && a.id == *p)
+                    })
+                })
+                .unwrap_or(Page::Mattermost)
+        } else {
+            page
+        };
+        self.setup.draft = Some(self.guide_seed(
+            p,
+            manual,
+            !manual && !queued && self.dock.cfg.deferred_folders && signed,
+        ));
+        self.setup.request = false;
     }
-
+    pub(super) fn first_chat(&mut self, ctx: &Context) {
+        let Some(mut g) = self.setup.draft.take() else {
+            return;
+        };
+        let l = self.lang;
+        let t = |a, b| l.t(a, b);
+        let mut skip = false;
+        let mut commit = false;
+        let mut pick = None;
+        let v = self.dock.controller(&self.state, g.page);
+        if !g.scope.is_empty() && v.map_or_else(String::new, account_key) != g.scope {
+            self.setup.resume = None;
+            ctx.request_repaint();
+            return;
+        }
+        if v.map_or_else(String::new, account_key) != g.scope {
+            let tmp = self.guide_seed(g.page, g.manual, false);
+            g.identity = tmp.identity;
+            g.scope = tmp.scope;
+            g.flags = tmp.flags;
+            g.hide = tmp.hide;
+            g.flat = tmp.flat;
+        }
+        let web = g.page.web();
+        let active = !web && !g.scope.is_empty();
+        if web {
+            g.step = 0;
+            g.folders_only = false;
+        }
+        let count = if web {
+            1
+        } else if active {
+            3
+        } else {
+            2
+        };
+        let restore = !self.dock.cfg.chat_setup.is_empty()
+            || g.manual
+            || !self.dock.cfg.setup_stamp.is_empty();
+        let res=kit::modal("first_chat").show(ctx,|ui|{
+       kit::sheet(ctx,ui,480.);
+       let (back,x)=kit::heading(ui,l,t("Быстрая настройка","Quick setup"),false);skip=x||back;
+       if !g.folders_only{
+        let(r,_)=ui.allocate_exact_size(vec2(ui.available_width(),5.),Sense::hover());
+        let w=(r.width()-6.*(count-1) as f32)/count as f32;
+        for j in 0..count{ui.painter().rect_filled(place(r.left()+j as f32*(w+6.),r.top(),w,4.),2,if j<=g.step{acc_color()}else{field_color()});}
+       }
+       let h=[t("Рабочее пространство","Workspace"),t("Папки","Folders"),t("Уведомления и переписка","Notifications and chats")][g.step];
+       kit::section(ui,h);
+       kit::scroll(ctx,("quick-step",g.step),216.).show(ui,|ui|{
+       match g.step{
+        0=>{
+          ui.horizontal_wrapped(|ui|{
+            for &page in &self.dock.cfg.order{
+              let label=if let Some(v)=self.dock.controller(&self.state,page)&&v.api.is_some(){v.chat.me.title()}else{self.dock.label(page)};
+              let b=ui.selectable_label(page==g.page,label);qa_rect(ui,&self.state,if page.web(){"qa_guide_web"}else{"qa_guide_native"},b.rect);
+ if b.clicked(){pick=Some(page)}
+            }
+          });
+          if !web && !active{ui.label(small(t("Войти можно после настройки. Папки предложим при подключении Mattermost.","Sign in after setup. Choose folders when you connect Mattermost.")));}
+          ui.label(small(t("Общие настройки MatterFlow","Shared MatterFlow settings")));kit::setting(ui,"layout-grid",t("Светлая тема","Light theme"),"",&mut g.light);
+          kit::setting(ui,"panel-left",t("Компактная панель сервисов","Compact service bar"),"",&mut g.compact);
+          if !web{kit::setting(ui,"message-circle",t("Классический вид без пузырьков","Classic view without bubbles"),"",&mut g.classic);
+          let old=IS_LIGHT.replace(g.light);sample(ui,l,g.classic,g.flat,g.quotes);IS_LIGHT.set(old);}else{ui.label(small(t("Оформление переписки и уведомлений меняется в eXpress.","Manage chat appearance and notifications in eXpress.")));}
+        }
+        1=>{
+          for(i,(icon,label,hint))in [
+            ("inbox",t("Непрочитанные","Unread"),t("Чаты с новыми сообщениями","Chats with new messages")),
+            ("at-sign",t("Упоминания","Mentions"),t("Где вас упомянули","Where you were mentioned")),
+            ("message-circle",t("Личные","Direct"),t("Один на один","One-to-one chats")),
+            ("users-round",t("Группы","Groups"),t("Личные беседы с несколькими людьми","Group messages")),
+            ("hash",t("Каналы","Channels"),t("Открытые и закрытые","Public and private"))
+          ].into_iter().enumerate(){kit::setting(ui,icon,label,hint,&mut g.flags[i]);}
+          ui.separator();kit::setting(ui,"list-filter",t("Скрывать чаты из папок в «Все»","Hide filed chats in All"),"",&mut g.hide);
+        }
+        _=>{
+          for (i,name) in [t("Отправитель и сообщение","Sender and message"),t("Только отправитель","Sender only"),t("Скрывать содержимое","Hide content"),t("Отключить уведомления","Turn off notifications")].into_iter().enumerate(){
+           if kit::choice(ui,g.level==i as u8,name).clicked(){g.level=i as u8}
+          }
+          Frame::NONE.fill(field_color()).corner_radius(10).inner_margin(10).show(ui,|ui|{
+            ui.set_width(ui.available_width());ui.label(title(if g.level<2{t("Анна · Студия","Anna · Studio")}else if g.level==2{t("Новое сообщение","New message")}else{t("Показ выключен","Notifications off")},14.));
+            if g.level==0{ui.label(small(t("Встречаемся в 11:00","See you at 11:00")));}
+          });
+          kit::setting(ui,"volume-2",t("Звуки Mattermost","Mattermost sounds"),"",&mut g.sound);
+          if active{kit::setting(ui,"reply",t("Личные сообщения без обсуждений","Inline replies in DMs"),"",&mut g.flat);}
+          kit::setting(ui,"quote",t("Ссылки на сообщения как цитаты","Message links as quotes"),"",&mut g.quotes);
+          ui.label(small(t("Изменить выбор можно в «Настройки → Удобства».","You can revisit these choices in Settings → Convenience.")));
+        }
+       }});
+       ui.separator();
+       ui.horizontal_wrapped(|ui|{
+        if g.step!=0&&!g.folders_only{
+          let b=ui.add(button(t("Назад","Back")));qa_rect(ui,&self.state,"qa_guide_back",b.rect);
+          if b.clicked(){g.step=if active{g.step-1}else{0}}
+        }
+        let b=ui.add(button(if restore{t("Оставить как есть","Keep current")}else{t("Пропустить","Skip")}));qa_rect(ui,&self.state,"qa_guide_skip",b.rect);skip|=b.clicked();
+        let done=web||g.step==2||g.folders_only;
+        let b=ui.add(primary(if done{t("Готово","Done")}else{t("Далее","Next")}));qa_rect(ui,&self.state,"qa_guide_next",b.rect);
+        if b.clicked(){if done{commit=true}else{g.step=if active{g.step+1}else{2}}}
+       });
+    });
+        if let Some(page) = pick {
+            let tmp = self.guide_seed(page, g.manual, false);
+            g.page = page;
+            g.step = 0;
+            g.classic = tmp.classic;
+            g.quotes = tmp.quotes;
+            g.level = tmp.level;
+            g.sound = tmp.sound;
+            g.identity = tmp.identity;
+            g.scope = tmp.scope;
+            g.flags = tmp.flags;
+            g.hide = tmp.hide;
+            g.flat = tmp.flat;
+        }
+        if !skip && !commit && !res.should_close() {
+            self.setup.draft = Some(g);
+            return;
+        }
+        let apply = commit && !skip && !res.should_close();
+        if let Some(stamp) = self.setup.stamp.take() {
+            self.dock.cfg.setup_stamp = stamp;
+        }
+        if !g.manual && !web {
+            self.dock.cfg.deferred_folders = apply && !active;
+            self.dock.cfg.setup_skip = !active && !apply;
+        }
+        if active {
+            self.dock.cfg.chat_setup.insert(g.identity.clone());
+        }
+        if apply {
+            if active {
+                let pref = self.desktop.folders().entry(g.scope).or_default();
+                pref.apply_flags(g.flags);
+                pref.hide_filed = g.hide;
+                if !g.folders_only
+                    && let Some(s) = self.dock.controller_mut(&mut self.state, g.page)
+                    && s.chat.inline_dm != g.flat
+                {
+                    s.set_inline_dm(g.flat);
+                    if g.flat {
+                        self.dock.cfg.flat_dms.insert(g.identity);
+                    } else {
+                        self.dock.cfg.flat_dms.remove(&g.identity);
+                    }
+                }
+            }
+            if !g.folders_only {
+                let cfg = &mut self.dock.cfg;
+                self.light = g.light;
+                if g.compact != (cfg.strip == 2) {
+                    cfg.strip = if g.compact { 2 } else { 0 }
+                }
+                if !web {
+                    cfg.classic = g.classic;
+                    cfg.link_cards = g.quotes;
+                    if g.level != cfg.level(false) {
+                        cfg.preview_mode = Some(g.level);
+                        cfg.private = g.level >= 2
+                    }
+                }
+            }
+        }
+        let sound = if apply && !web && !g.folders_only {
+            g.sound
+        } else {
+            self.desktop.setup_audio()
+        };
+        self.desktop.finish_setup(&self.dock.cfg, self.light, sound);
+        let resume = self.setup.resume.take();
+        if let Some(p) = if apply
+            && (resume.is_some() || g.page != self.dock.page)
+            && self.dock.cfg.order.contains(&g.page)
+            && (!self.dock.welcome || active || g.page != Page::Mattermost)
+        {
+            Some(g.page)
+        } else {
+            resume
+        } {
+            self.dock.select(ctx, &mut self.state, p)
+        }
+        ctx.request_repaint();
+    }
     pub(super) fn preferences(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.state.chat.quick.setup) {
+            self.settings_page = 5;
+        }
+        if self.state.chat.extra.picker.as_deref() == Some("favorite/") {
+            return;
+        }
         if !matches!(self.state.chat.panel, Panel::Settings) {
             self.settings_page = 0;
+            self.wall.cancel();
             return;
         }
         let s = &mut self.state;
@@ -188,16 +501,35 @@ impl App {
         let cfg = &mut self.dock.cfg;
         let modal=kit::modal("preferences").show(ctx,|ui|{
   kit::sheet(ctx,ui,480.);
-  (back,close)=kit::heading(ui,l,if page==0{t("Настройки","Settings")}else{rows[page-1].1},page!=0);
+  (back,close)=kit::heading(ui,l,if page==0{t("Настройки","Settings")}else if page==13{t("Фон чата","Chat background")}else{rows[page-1].1},page!=0);
   kit::scroll(ctx,("settings",page),120.).show(ui,|ui|{
    let me=&s.chat.me;
    match page{
    0=>{
-    if kit::person(ui,&me.title(),t("Мой профиль и статус","My profile and status"),&me.id,true).clicked(){s.profile(&me.id.clone())}
+    let profile=s.chat.users.get(&me.id).unwrap_or(me);
+let presence=s.chat.extra.presence.get(&me.id);
+let custom=matterflow::status::enabled(&s.chat.extra.cfg).then(||matterflow::status::Status::read(profile,jiff::Timestamp::now())).flatten();
+let (r,b)=ui.allocate_exact_size(vec2(ui.available_width(),if custom.is_some(){110.}else{88.}),Sense::click());
+let p=ui.painter();p.rect_filled(r,14,if b.hovered(){selected_color()}else{field_color()});
+self.media.face(ui,r.left_center()+vec2(41.,0.),28.,profile,presence);
+let at=r.left_top()+vec2(84.,21.);let w=r.width()-117.;
+truncated(ui,at,&profile.title(),semibold(17.),txt_color(),w);
+truncated(ui,at+vec2(0.,22.),&format!("@{}",profile.username),font(14.),acc_color(),w);
+let state=presence.map_or(t("Статус неизвестен","Unknown status"),|v|super::panel::status(l,v));
+truncated(ui,at+vec2(0.,44.),state,font(13.),if presence.is_some_and(|p|p=="online"){ok_color()}else{dim_color()},w);
+if let Some(custom)=custom{
+ let pos=at+vec2(0.,66.);
+ popup::paint_emoji(ui,&mut self.media,&s.chat.extra.emoji,&custom.emoji,pos+vec2(9.,0.),18.,true);
+ let mut label=custom.text.clone();if let Some(end)=custom.end{let now=jiff::Timestamp::now();let secs=(end.as_second()-now.as_second()).clamp(1,60) as u64;ctx.request_repaint_after(Duration::from_secs(secs));if !label.is_empty(){label.push_str(" · ")} label.push_str(&matterflow::status::until(end,&jiff::Zoned::now(),l.0));}
+ truncated(ui,pos+vec2(24.,0.),&label,font(13.),txt_color(),w-24.);
+}
+mark(ui,r.right_center()-vec2(17.,0.),"chevron-right",15.,dim_color());
+if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone())}
     ui.add_space(6.);
     for (i,(icon,label)) in rows.iter().enumerate(){
     let b=kit::row(ui,icon,label,"");
-    if i==1{qa_rect(ui,s,"qa_appearance",b.rect)}
+    if i==4{qa_rect(ui,s,"qa_comfort",b.rect)}
+ if i==1{qa_rect(ui,s,"qa_appearance",b.rect)}
     if i==11{qa_rect(ui,s,"qa_about",b.rect)}
     if i==5{qa_rect(ui,s,"qa_alerts",b.rect)}
     if b.clicked(){if i==7{services=true}else{self.settings_page=i+1}}
@@ -209,12 +541,15 @@ impl App {
     ui.horizontal(|ui|{ui.selectable_value(&mut self.lang.0,false,"Русский");ui.selectable_value(&mut self.lang.0,true,"English");});
     kit::section(ui,t("При запуске и закрытии","Startup and closing"));
     self.desktop.general(ui,l,s.isolated);
-    kit::toggle(ui,&mut cfg.mm_auto,t("Запускать Mattermost","Start Mattermost"));
+    kit::toggle(ui,cfg.native.get_mut(&s.slot).map(|a| &mut a.auto).unwrap_or(&mut cfg.mm_auto),t("Запускать Mattermost","Start Mattermost"));
    }
+   13=>{if self.wall.settings(ui,s,cfg,self.light,l){self.settings_page=2;}}
    2=>{
     kit::section(ui,t("Тема","Theme"));
     let b=kit::toggle(ui,&mut self.light,t("Светлая тема","Light theme"));
     qa_rect(ui,s,"qa_light",b.rect);
+let wall=kit::row(ui,"image",t("Фон чата","Chat background"),"");
+qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();self.settings_page=13;}
     kit::toggle(ui,&mut cfg.compact_rows,t("Компактный список чатов","Compact chat list"));
     kit::section(ui,t("Размер сообщения","Message size"));
     ui.add(Slider::new(&mut cfg.text_size,13..=20));
@@ -223,7 +558,7 @@ impl App {
    3=>{
     kit::toggle(ui,&mut cfg.classic_nav,t("Классические категории","Classic categories"));
     if !cfg.classic_nav {
-     if kit::row(ui,"folder-open",t("Управление папками","Manage folders"),"").clicked(){self.nav.manage=true;close=true;}
+     if kit::row(ui,"folder-open",t("Управление папками","Manage folders"),"").clicked(){self.nav.show_folders(false,Some(page));close=true;}
      kit::toggle(ui,&mut cfg.narrow_folders,t("Папки без подписей","Folder icons only"));
      kit::toggle(ui,&mut cfg.avatars,t("Только аватары чатов","Chat avatars only"));
     }
@@ -241,12 +576,47 @@ impl App {
     ui.label(small(t("Только на этом устройстве. Сервер определяет видимость имён.","Only on this device. Name visibility depends on the server.")));
    }
    5=>{
-    chat_choices(ui,s,cfg,l);
-    ui.separator();
-    kit::section(ui,t("Входящие сообщения","Incoming messages"));
-    kit::toggle(ui,&mut cfg.link_cards,t("Показывать ссылки на сообщения как цитаты","Show message links as quotes"));
-    ui.label(small(t("Вместо ссылки в начале ответа вы увидите автора и текст. Нажмите на цитату, чтобы перейти к оригиналу.","See the author and text instead of a link at the start of a reply. Click the quote to jump to the original.")));
+let run=kit::row(ui,"sliders-horizontal",t("Пройти быструю настройку","Run quick setup"),"");
+qa_rect(ui,s,"qa_restart_setup",run.rect);
+if run.clicked(){self.setup.request=true;close=true;}
+kit::section(ui,t("Папки","Folders"));
+    if !cfg.classic_nav{
+ for (flag,name) in [(false,t("Управление папками","Manage folders")),(true,t("Рекомендуемые папки","Recommended folders"))]{
+ let entry=kit::row(ui,if flag{"list-filter"}else{"folder-open"},name,"");
+ qa_rect(ui,s,if flag{"qa_rec_link"}else{"qa_mine_link"},entry.rect);
+ if entry.clicked(){self.nav.show_folders(flag,Some(page));close=true;}
+ }
+}
+let scope=format!("{}-{}-{}",s.slot,s.chat.dm_scope,s.chat.team);nav::filed_switch(ui,self.desktop.folders().entry(scope).or_default(),l);
+kit::section(ui,t("Переписка","Conversations"));
+chat_choices(ui,s,cfg,l);
+kit::section(ui,&format!("{}   {} / 6",t("Быстрые реакции","Quick reactions"),s.chat.quick.favorites.len()));
+ui.label(small(t("До шести избранных. Перетащите для сортировки или нажмите, чтобы убрать.","Pick up to six. Drag to reorder, click to remove.")));
+let favorites=s.chat.quick.favorites.clone();
+let mut remove=None;let mut move_to=None;
+ui.horizontal_wrapped(|ui|{
+  let drag=ui.make_persistent_id(("quick-sort",s.slot,&s.chat.dm_scope));
+  for (i,key) in favorites.iter().enumerate(){
+    let (r,b)=ui.allocate_exact_size(Vec2::splat(35.),Sense::click_and_drag());
+    ui.painter().rect_filled(r,9,if b.hovered(){selected_color()}else{field_color()});
+    popup::glyph(ui,&mut self.media,&s.chat,key,r.center(),22.);
+    if b.drag_started(){ui.data_mut(|d|d.insert_temp(drag,i));}
+    if b.dragged() && let Some(at)=b.interact_pointer_pos(){ui.ctx().set_cursor_icon(CursorIcon::Grabbing);let n=ui.ctx().layer_painter(LayerId::new(Order::Tooltip,drag));n.circle_filled(at,18.,selected_color());n.text(at,Align2::CENTER_CENTER,rich::emoji(key).chars().take(3).collect::<String>(),font(16.),txt_color());}
+    if b.contains_pointer()&&let Some(from)=ui.data(|d|d.get_temp::<usize>(drag)){
+      ui.painter().rect_stroke(r,9,Stroke::new(1.5_f32,acc_color()),StrokeKind::Inside);
+      if ui.input(|v|v.pointer.primary_released()){move_to=Some((from,i))}
+    }
+    if b.on_hover_cursor(CursorIcon::Grab).on_hover_text(format!("{} :{key}:",t("Убрать","Remove"))).clicked(){remove=Some(key.clone());}
+  }
+  if !ui.input(|v|v.pointer.primary_down()){ui.data_mut(|d|d.remove::<usize>(drag));}
+  if favorites.len()<6 && ui.add(primary(t("+ Добавить","+ Add"))).clicked(){s.chat.extra.picker_query.clear();s.chat.extra.picker_group=0;s.chat.extra.picker=Some("favorite/".into());}
+});
+let q=&mut s.chat.quick;
+if let Some(n)=remove{q.toggle(n)}
+if let Some((from,to))=move_to&&from!=to&&from<q.favorites.len(){let n=q.favorites.remove(from);q.favorites.insert(to,n);q.dirty=true;}
+if ui.add_enabled(!q.history.is_empty()||!s.chat.extra.recent.is_empty(),button(t("Очистить историю частых реакций","Clear frequent reactions"))).clicked(){q.history.clear();s.chat.extra.recent.clear();q.dirty=true;}
    }
+
    6|9=>{
     self.desktop.alert_settings(ui,l,cfg,&self.dock.webs,s.chat.online,page==9);
     if page==6{
@@ -260,9 +630,7 @@ impl App {
    7=>{
     if kit::person(ui,&me.title(),&format!("@{}",me.username),&me.id,true).clicked(){s.profile(&me.id.clone());}
     ui.label(small(&s.api.as_ref().unwrap().base));
-    kit::section(ui,t("Сменить аккаунт","Switch account"));
-    ui.label(small(t("Смена аккаунта очищает черновики в памяти. Несохранённая сессия завершится.","Switching clears drafts and ends an unsaved session.")));
-    ui.horizontal_wrapped(|ui|{for slot in 0..8{if ui.selectable_label(s.slot==slot,(slot+1).to_string()).clicked()&&s.slot!=slot{s.switch(slot);break}}});
+    if kit::row(ui,"settings-2",t("Управление аккаунтами","Manage accounts"),"Mattermost").clicked(){services=true;}
     if ui.add(button(t("Выйти из аккаунта","Sign out"))).clicked(){s.confirm_logout=true;close=true;}
    }
    10=>{
@@ -284,15 +652,22 @@ contact(ui,l);}
         let exit = modal.should_close();
         if services {
             s.dismiss();
+            self.dock.native_settings(s.slot);
             self.dock.select(ctx, s, services::Page::Settings);
         } else if close || exit && page == 0 {
             s.leave_preferences()
         } else if back || exit {
-            self.settings_page = 0;
+            if page == 13 {
+                self.wall.cancel();
+                self.settings_page = 2;
+            } else {
+                self.settings_page = 0;
+            }
         }
     }
 }
 
+pub(super) const SUPPORT_URL: &str = "https://t.me/bebmah";
 pub(super) fn contact(ui: &mut Ui, l: Lang) -> (Rect, Rect) {
     let t = |a, b| l.t(a, b);
     ui.separator();
@@ -321,7 +696,7 @@ pub(super) fn contact(ui: &mut Ui, l: Lang) -> (Rect, Rect) {
                 "Разработчик · Telegram @bebmah",
                 "Developer · Telegram @bebmah",
             ),
-            "https://t.me/bebmah",
+            SUPPORT_URL,
         );
         let copy = tool(ui, "copy", t("Скопировать контакт", "Copy contact"), 30.);
         if copy.clicked() {
@@ -386,4 +761,32 @@ mod contact_tests {
             }
         }
     }
+}
+
+#[test]
+fn setup_only_on_interactive_install_and_reinstall() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, false);
+    app.state.isolated = false;
+    app.setup.stamp = Some("install".into());
+    app.setup.defer = true;
+    app.setup_start(&ctx);
+    assert!(!app.initial_choices());
+    app.setup.defer = false;
+    app.setup_start(&ctx);
+    assert!(app.initial_choices());
+    let draft = app.setup.draft.take().unwrap();
+    assert!(draft.scope.is_empty());
+    assert_eq!(draft.step, 0);
+    app.dock.cfg.setup_stamp = "install".into();
+    app.setup_start(&ctx);
+    assert!(!app.initial_choices());
+    app.setup.stamp = Some("reinstall".into());
+    app.dock.cfg.classic = true;
+    app.dock.cfg.preview_mode = Some(2);
+    app.setup_start(&ctx);
+    let guide = app.setup.draft.take().unwrap();
+    assert!(guide.classic);
+    assert_eq!(guide.level, 2);
+    app.state.isolated = true;
 }

@@ -1,4 +1,49 @@
 use super::*;
+use matterflow::api::CertificateIssue;
+
+fn trust_option(
+    ui: &mut Ui,
+    l: Lang,
+    enabled: &mut bool,
+    https: bool,
+    issue: Option<CertificateIssue>,
+) -> bool {
+    use CertificateIssue::*;
+    let t = |a, b| l.t(a, b);
+    let allowed = matterflow::policy::Policy::read().embedded_root;
+    let available = https && allowed;
+    let mut value = *enabled && available;
+    let verified = issue == Some(EmbeddedRoot) && available;
+    Frame::NONE.fill(surface_color()).corner_radius(12).inner_margin(Margin::symmetric(12,9)).show(ui,|ui|{
+        ui.set_width(ui.available_width());
+        if let Some(issue)=issue {
+            let (head,description)=match issue {
+                EmbeddedRoot if available=>(
+                    t("Не хватает корневого сертификата","Missing root certificate"),
+                    t("Сертификат сервера проверен с помощью встроенного корня Минцифры РФ.","The server certificate was verified with the embedded Russian root.")),
+                Untrusted|EmbeddedRoot=>(
+                    t("Нет доверенной цепочки","Untrusted certificate chain"),
+                    t("Проверить цепочку сервера не удалось. Уточните сертификаты у администратора.","Ask your administrator to check the server certificate chain.")),
+                Name=>(t("Имя сервера не совпадает","Server name mismatch"),
+                    t("Сертификат выдан для другого адреса. Проверьте адрес сервера и VPN.","The certificate belongs to a different address. Check the server and VPN.")),
+                Validity=>(t("Сертификат вне срока действия","Certificate outside its validity period"),
+                    t("Проверьте дату и время Windows. Если они верны, обратитесь к администратору.","Check the Windows clock. If it is correct, contact your administrator.")),
+                Blocked=>(t("Сертификат заблокирован","Certificate blocked"),
+                    t("Сертификат отозван или запрещён политикой доверия. Обратитесь к администратору.","The certificate was revoked or blocked by policy. Contact your administrator.")),
+            };
+            ui.label(title(head,16.).color(if verified{acc_color()}else{bad_color()}));
+            ui.label(RichText::new(description).size(14.).color(txt_color()));
+            ui.add_space(2.);
+            ui.separator();
+        }
+        let switch=ui.add_enabled_ui(available,|ui|kit::wrapped_toggle(ui,&mut value,t("Сертификат Минцифры РФ · Автоматически","Russian Trusted Root CA · Automatic"))).inner;
+        if switch.changed(){*enabled=value;}
+        ui.label(small(if !allowed {t("Функция отключена администратором.","Disabled by your administrator.")}
+            else if !https {t("Укажите адрес HTTPS.","Enter an HTTPS address.")}
+            else {t("Сначала Windows. При отсутствии корня — только для этого сервера и аккаунта.","Windows first. Only for this account and server if the root is missing.")}));
+    });
+    verified
+}
 fn field(
     ui: &mut Ui,
     label: &str,
@@ -242,26 +287,38 @@ impl App {
     fn auth_content(&mut self, ctx: &Context, ui: &mut Ui, l: Lang, login: bool, saved: bool) {
         let t = |a, b| l.t(a, b);
         let bounds = ui.max_rect();
-        let logo = place(bounds.left() + 24., bounds.top() + 21., 30., 30.);
-        self.logo(ui, logo);
-        text(
-            ui,
-            logo.right_center() + vec2(10., -1.),
-            "MatterFlow",
-            semibold(18.),
-            txt_color(),
-        );
-        if ui
-            .place(
-                place(bounds.right() - 85., bounds.top() + 19., 60., 32.),
-                button(t("EN", "RU")),
-            )
-            .clicked()
+        let compact = saved && self.state.form.recovery.is_some() && bounds.height() < 590.;
+        if !compact {
+            let logo = place(bounds.left() + 24., bounds.top() + 21., 30., 30.);
+            self.logo(ui, logo);
+            text(
+                ui,
+                logo.right_center() + vec2(10., -1.),
+                "MatterFlow",
+                semibold(18.),
+                txt_color(),
+            );
+        }
+        if (!compact || bounds.width() > 550.)
+            && ui
+                .place(
+                    place(bounds.right() - 85., bounds.top() + 19., 60., 32.),
+                    button(t("EN", "RU")),
+                )
+                .clicked()
         {
             self.lang.0 = !l.0
         }
         let h = if saved {
-            260.
+            if self.state.form.recovery.is_some() {
+                if self.state.form.certificate.is_some() {
+                    506.
+                } else {
+                    420.
+                }
+            } else {
+                260.
+            }
         } else if login {
             if self.state.form.mfa || self.state.form.oauth {
                 553.
@@ -269,18 +326,28 @@ impl App {
                 465.
             }
         } else {
-            354.
+            if self.state.form.certificate.is_some() {
+                510.
+            } else {
+                415.
+            }
         };
-        let top = (bounds.center().y - h * 0.5).max(bounds.top() + 62.);
+        let top = if compact {
+            (bounds.center().y - 187.).max(bounds.top() + 6.)
+        } else {
+            (bounds.center().y - h * 0.5).max(bounds.top() + 62.)
+        };
         let mut content = ui.new_child(UiBuilder::new().max_rect(place(
             bounds.center().x - 182.,
             top,
             364.,
-            (bounds.bottom() - top - 16.).max(60.),
+            (bounds.bottom() - top - if compact { 4. } else { 16. }).max(60.),
         )));
         ScrollArea::vertical()
             .id_salt(("form", login, saved))
-            .show(&mut content, |ui| self.form(ctx, ui, l, login, saved));
+            .show(&mut content, |ui| {
+                self.form(ctx, ui, l, login, saved, compact)
+            });
         if bounds.height() > 640. {
             ui.painter().text(
                 bounds.center_bottom() - vec2(0., 23.),
@@ -291,15 +358,25 @@ impl App {
             );
         }
     }
-    fn form(&mut self, ctx: &Context, ui: &mut Ui, l: Lang, login: bool, saved: bool) {
+    fn form(
+        &mut self,
+        ctx: &Context,
+        ui: &mut Ui,
+        l: Lang,
+        login: bool,
+        saved: bool,
+        compact: bool,
+    ) {
         let t = |a, b| l.t(a, b);
         ui.set_width(364.);
-        ui.spacing_mut().item_spacing.y = 6.;
+        ui.spacing_mut().item_spacing.y = if compact { 4. } else { 6. };
         ui.vertical_centered(|ui| {
-            let size = if login { 52. } else { 74. };
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-            self.logo(ui, rect);
-            ui.add_space(9.);
+            if !compact {
+                let size = if login { 52. } else { 74. };
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+                self.logo(ui, rect);
+                ui.add_space(9.);
+            }
             ui.label(title(
                 if saved {
                     t("Ваша сессия", "Your session")
@@ -308,7 +385,7 @@ impl App {
                 } else {
                     t("Подключить Mattermost", "Connect Mattermost")
                 },
-                25.,
+                if compact { 20. } else { 25. },
             ));
             if let Some(site) = &self.state.form.site {
                 let server = site.base.strip_prefix("https://").unwrap_or(&site.base);
@@ -318,6 +395,9 @@ impl App {
                     format!("{server}  ·  {}", site.version)
                 };
                 ui.add(Label::new(small(subtitle)).truncate());
+            } else if let Some(connection) = &self.state.form.recovery {
+                ui.add(Label::new(small(&connection.base)).truncate())
+                    .on_hover_text(&connection.base);
             } else if !saved {
                 ui.label(
                     RichText::new(t(
@@ -329,7 +409,7 @@ impl App {
                 );
             }
         });
-        ui.add_space(16.);
+        ui.add_space(if compact { 4. } else { 16. });
         let s = &mut self.state;
         let f = &mut s.form;
         let active = !f.busy;
@@ -342,13 +422,11 @@ impl App {
         ui.add_enabled_ui(active, |ui| {
             if saved {
                 if active {
-                    next = ui
-                        .add_sized(
-                            [364., 42.],
-                            primary(t("Повторить подключение", "Retry connection")),
-                        )
-                        .clicked();
-                    let forget = t("Забыть сохранённую сессию", "Forget saved session");
+        if let Some(connection)=&mut f.recovery && connection.base.starts_with("https://"){
+ trust_option(ui,l,&mut connection.enabled,true,f.certificate);ui.add_space(5.);
+ }
+ next=ui.add_sized([364.,42.],primary(t("Повторить подключение","Retry connection"))).clicked();
+ let forget = t("Забыть сохранённую сессию", "Forget saved session");
                     back = ui.add_sized([364., 32.], button(forget)).clicked();
                 }
             } else if let Some(site) = &f.site {
@@ -418,7 +496,7 @@ if f.oauth&&site.public_oauth&&!s.isolated{
                     .add_sized([364., 32.], button(t("Изменить адрес", "Change address")))
                     .clicked();
             } else {
-                let label = t("Адрес сервера", "Server address");
+                let before=f.address.clone();let label = t("Адрес сервера", "Server address");
                 next |= field(
                     ui,
                     label,
@@ -429,6 +507,12 @@ if f.oauth&&site.public_oauth&&!s.isolated{
                 );
                 ui.add_space(8.);
                 let can = !f.address.trim().is_empty();
+                if f.address != before { f.system_only_for = None; f.certificate = None; }
+                let origin = matterflow::api::normalize(&f.address).ok().filter(|v|v.starts_with("https://"));
+                let mut checked = f.system_only_for != origin;
+                trust_option(ui,l,&mut checked,origin.is_some(),f.certificate);
+                f.system_only_for=origin.filter(|_|!checked);
+                ui.add_space(5.);
                 let submit = primary(if s.error.is_some(){t("Повторить","Retry")}else{t("Подключить","Connect")});
                 next |= ui
                     .add_enabled_ui(can, |ui| ui.add_sized([364., 44.], submit).clicked())
@@ -459,37 +543,20 @@ if f.oauth&&site.public_oauth&&!s.isolated{
             return;
         }
         let f = &mut s.form;
-        if let Some(e) = s.error {
+        if let Some(e) = s.error
+            && !(e == Error::Network && f.certificate.is_some())
+        {
             ui.label(RichText::new(l.error(e)).color(bad_color()).size(14.));
         }
         if s.remote_logout_failed {
             ui.label(small(t("Локальный выход выполнен. Завершите сессию на сервере через настройки безопасности.","Signed out locally. Revoke the session in server security settings.")));
         }
-        if active && !s.isolated && !login {
-            let mut slot = s.slot;
-            ui.vertical_centered(|ui| {
-                egui::ComboBox::from_id_salt("slots")
-                    .selected_text(format!("{} {}", t("Аккаунт", "Account"), slot + 1))
-                    .show_ui(ui, |ui| {
-                        for i in 0..8 {
-                            ui.selectable_value(
-                                &mut slot,
-                                i,
-                                format!("{} {}", t("Аккаунт", "Account"), i + 1),
-                            );
-                        }
-                    });
-            });
-            if slot != s.slot {
-                s.switch(slot);
-                return;
-            }
-        }
         if active && !saved {
             let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             if login {
                 back |= escape
-            } else if !self.dock.cfg.accounts.iter().any(|a| a.enabled)
+            } else if self.dock.cfg.native.is_empty()
+                && !self.dock.cfg.accounts.iter().any(|a| a.enabled)
                 && (ui
                     .add_sized([364., 32.], button(t("Назад", "Back")))
                     .clicked()
@@ -503,7 +570,7 @@ if f.oauth&&site.public_oauth&&!s.isolated{
         }
         if active && next {
             if saved {
-                s.restore()
+                s.retry_restore()
             } else if login {
                 s.login()
             } else {

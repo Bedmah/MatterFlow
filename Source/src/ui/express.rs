@@ -564,7 +564,7 @@ impl Express {
             .map(PathBuf::from)
             .unwrap_or_default()
             .join(if cfg!(any(test, feature = "lab")) && lab {
-                r"MatterFlowDev\mf8\test-web"
+                r"MatterFlowLab\test-web"
             } else {
                 "MatterFlow"
             });

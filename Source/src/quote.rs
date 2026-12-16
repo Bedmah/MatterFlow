@@ -10,7 +10,7 @@ pub fn reminder_post(p: &Post) -> Option<&str> {
         .as_str()
         .filter(|id| valid(id) && *id != p.id)
 }
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     id.len() == 26
         && id
             .bytes()
@@ -44,6 +44,24 @@ fn unindent(raw: &str) -> Option<&str> {
 pub fn display<'a>(c: &Chat, base: &str, p: &'a Post, cards: bool) -> Option<(&'a str, &'a str)> {
     if !cards && p.user_id != c.me.id {
         return None;
+    }
+    // A structured desktop reply may include a Markdown fallback for clients
+    // without quote cards. Require matching metadata, ID and complete framing.
+    if let Some(id) = p.props["mattermost_qt_reply_to_post_id"]
+        .as_str()
+        .filter(|v| valid(v) && *v != p.id)
+        && let Some(prefix) = p.message.strip_prefix("> [Replying to ")
+        && let Some((head, rest)) = prefix.split_once("\n> ")
+        && let Some((author, target)) = head
+            .strip_suffix(')')
+            .and_then(|v| v.rsplit_once("](/_redirect/pl/"))
+        && !author.trim().is_empty()
+        && !author.contains(['\n', '\r'])
+        && target == id
+        && let Some((summary, body)) = rest.split_once("\n>\n\n")
+        && !summary.contains(['\n', '\r'])
+    {
+        return Some((target, body));
     }
     parse(c, base, &p.message).or_else(|| {
         if !cards || !p.kind.is_empty() || p.props["attachments"].is_array() {
@@ -265,6 +283,27 @@ mod tests {
         cache.removed(id);
         cache.finish(id.into(), State::Found(Box::default()));
         assert!(matches!(cache.lookup(id), Some(State::Gone)));
+    }
+    #[test]
+    fn structured_fallback_requires_the_same_link_and_property() {
+        let c = Chat::default();
+        let id = "abcdefghijklmnopqrstuvwxyz";
+        let mut p = Post {
+            user_id: "peer".into(),
+            message: format!("> [Replying to A](/_redirect/pl/{id})\n> first\n>\n\nReplying to A"),
+            ..Default::default()
+        };
+        assert!(display(&c, "", &p, true).is_none());
+        p.props = serde_json::json!({"mattermost_qt_reply_to_post_id":id});
+        assert_eq!(display(&c, "", &p, true), Some((id, "Replying to A")));
+        assert!(display(&c, "", &p, false).is_none());
+        p.message = p.message.replace("first", "first\nsecond");
+        assert!(display(&c, "", &p, true).is_none());
+        p.message = p
+            .message
+            .replace("first\nsecond", "first")
+            .replace(id, "bbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert!(display(&c, "", &p, true).is_none());
     }
     #[test]
     fn incoming_links_with_or_without_reply_text() {

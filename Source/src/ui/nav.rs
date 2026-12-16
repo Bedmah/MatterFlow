@@ -1,5 +1,5 @@
 //! Local views never change a channel's server category. Server order is authoritative.
-use super::chats::{allowed, category_title, stamp, unread};
+use super::chats::{allowed, category_title, stamp};
 use super::*;
 use crate::controller::Chat;
 use serde::{Deserialize, Serialize};
@@ -10,11 +10,14 @@ pub(super) type Folders = HashMap<String, Prefs>;
 pub(super) struct Prefs {
     #[serde(default = "legacy_folders")]
     legacy: bool,
+    pub(super) hide_filed: bool,
     enabled: HashSet<String>,
     active: String,
     hidden: HashSet<String>,
     pins: HashSet<String>,
     icons: HashMap<String, usize>,
+    sort_version: u8,
+    pin_order: Vec<String>,
     order: Vec<String>,
     sort: HashMap<String, String>,
     manual: HashMap<String, Vec<String>>,
@@ -25,12 +28,33 @@ fn legacy_folders() -> bool {
     true
 }
 impl Prefs {
+    pub(super) fn local_title(&self, k: &str) -> Option<String> {
+        self.smart
+            .iter()
+            .find(|v| v.id == k)
+            .map(|v| v.title.clone())
+    }
+    pub(super) fn remove_local(&mut self, k: &str) {
+        self.smart.retain(|v| v.id != k);
+        self.order.retain(|v| v != k);
+        self.hidden.remove(k);
+        self.enabled.remove(k);
+        self.sort.remove(k);
+        self.icons.remove(k);
+        self.manual.remove(k);
+        if self.active == k {
+            self.active = "all".into()
+        }
+    }
     fn visible(&self, f: &Folder, c: &Chat) -> bool {
         if f.key == "all" {
             return true;
         }
         if self.hidden.contains(&f.key) {
             return false;
+        }
+        if f.key == "unread" {
+            return true;
         }
         if self.legacy {
             return f.key != "muted" || self.enabled.contains(&f.key);
@@ -73,13 +97,18 @@ impl Smart {
     fn add(&mut self, ids: &[String]) {
         for id in ids {
             self.exclude.remove(id);
+
             self.include.insert(id.clone());
         }
     }
 }
 #[derive(Default)]
 pub(super) struct State {
+    list_position: Option<(Id, Vec<String>, usize)>,
+    list_drag: Option<String>,
     pub(super) drag: Option<(String, usize)>,
+    anchor: String,
+    hover: Option<(String, std::time::Instant)>,
     pending: Option<(Vec<String>, Vec<String>)>,
     scope: String,
     category: Option<Category>,
@@ -88,6 +117,8 @@ pub(super) struct State {
     editor: Option<Smart>,
     search: String,
     pub(super) manage: bool,
+    recommended: bool,
+    return_page: Option<usize>,
     from_list: bool,
     picker: Option<Picker>,
     icon: Option<usize>,
@@ -125,6 +156,20 @@ const ICONS: &[&str] = &[
 ];
 fn icon(ui: &Ui, m: &mut media::Media, c: &Chat, i: usize, p: Pos2, tint: Color32) {
     let name = ICONS.get(i).unwrap_or(&"folder-open");
+    if *name == "bell" {
+        let stroke = Stroke::new(1.55_f32, tint);
+        let r = Rect::from_center_size(p, vec2(18., 13.));
+        ui.painter().rect_stroke(r, 3, stroke, StrokeKind::Inside);
+        ui.painter().add(Shape::line(
+            vec![
+                r.left_top() + vec2(1., 2.),
+                p + vec2(0., 1.5),
+                r.right_top() + vec2(-1., 2.),
+            ],
+            stroke,
+        ));
+        return;
+    }
     if let Some(key) = name.strip_prefix(':') {
         popup::glyph(ui, m, c, key, p, 21.)
     } else {
@@ -144,7 +189,10 @@ fn labels(l: Lang) -> [&'static str; 8] {
     ]
 }
 fn bits(c: &Chat, ch: &Channel, fav: bool) -> u16 {
-    let m = c.members.get(&ch.id);
+    row_info(c, ch, fav).0
+}
+fn row_info(c: &Chat, ch: &Channel, fav: bool) -> (u16, i64) {
+    let (n, mentions, muted) = c.unread_summary(ch);
     let bot = ch
         .peer(&c.me.id)
         .and_then(|u| c.users.get(u))
@@ -160,10 +208,13 @@ fn bits(c: &Chat, ch: &Channel, fav: bool) -> u16 {
         "G" => 2,
         _ => 4,
     };
-    kind | (unread(c, ch) as u16) << 4
-        | (m.is_some_and(|v| v.mention_count > 0) as u16) << 5
-        | (m.is_some_and(|v| v.notify_props["mark_unread"] == "mention") as u16) << 6
-        | (fav as u16) << 7
+    (
+        kind | ((n > 0) as u16) << 4
+            | ((mentions > 0) as u16) << 5
+            | (muted as u16) << 6
+            | (fav as u16) << 7,
+        n,
+    )
 }
 pub(super) fn badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool) -> f32 {
     if n <= 0 && !mention {
@@ -250,7 +301,7 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
         Folder::new("bots", names[3], 6),
         Folder::new("muted", l.t("Без звука", "Muted"), 15),
     ];
-    let mut map = HashMap::new();
+    let mut map = HashMap::with_capacity(c.channels.len());
     for (i, cat) in c.extra.categories.iter().enumerate() {
         let mut f = Folder::new(&cat.id, &category_title(l, cat), 9);
         f.server = Some(i);
@@ -267,9 +318,10 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
             _ => {}
         }
         for id in &cat.channel_ids {
-            map.entry(id.as_str())
-                .or_insert_with(Vec::new)
-                .push(v.len())
+            let slots = map.entry(id.as_str()).or_insert_with(Vec::new);
+            if slots.last() != Some(&v.len()) {
+                slots.push(v.len())
+            }
         }
         v.push(f);
     }
@@ -277,19 +329,47 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
     for s in &p.smart {
         v.push(Folder::new(&s.id, &s.title, 14))
     }
+    let mut threads = HashSet::new();
+    if c.extra.crt {
+        for thread in c.extra.unread_topics() {
+            if let Some(root) = &thread.post
+                && !c.inline(&root.channel_id)
+                && (thread.unread_mentions > 0 || thread.unread_replies > 0)
+            {
+                threads.insert(root.channel_id.as_str());
+            }
+        }
+    }
+    let mut unique = HashSet::with_capacity(c.channels.len());
     for (i, ch) in c.channels.iter().enumerate() {
+        if !unique.insert(ch.id.as_str()) {
+            continue;
+        }
         let slots = map.get(ch.id.as_str()).map_or(&[][..], Vec::as_slice);
-        let b = bits(c, ch, slots.iter().any(|k| v[*k].icon == 7));
+        let (b, n) = row_info(c, ch, slots.iter().any(|k| v[*k].icon == 7));
         let hidden = match ch.peer(&c.me.id) {
             Some(u) => c.extra.pref("direct_channel_show", u) == Some("false"),
             None => ch.kind == "G" && c.extra.pref("group_channel_show", &ch.id) == Some("false"),
         };
-        if hidden && b & 16 == 0 && ch.id != c.current {
+        if hidden && b & 16 == 0 && !threads.contains(ch.id.as_str()) && ch.id != c.current {
             continue;
         }
-        let n = c.unread_count(ch);
+        let filed = p.hide_filed
+            && slots.iter().any(|k| {
+                v[*k]
+                    .server
+                    .is_some_and(|j| c.extra.categories[j].kind == "custom")
+            });
+        if filed {
+            v[0].mentioned |= b & 32 != 0;
+        }
         let mut add = |k: usize| v[k].push(i, n, b & 32 != 0);
-        add(0);
+        if !filed {
+            add(0);
+        }
+        if n == 0 && threads.contains(ch.id.as_str()) {
+            add(1);
+        }
         for (k, flag) in [16, 32, 1 | 8, 2, 4, 8, 64].into_iter().enumerate() {
             if b & flag != 0 {
                 add(k + 1)
@@ -304,6 +384,9 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
             }
         }
     }
+    v[1].unread = v[1].items.len() as i64;
+    v[0].unread = v[1].unread;
+    v[1].mentioned = false;
     if c.extra.crt {
         let mut f = Folder::new("threads", l.t("Обсуждения", "Threads"), 8);
         f.unread = c.thread_unread();
@@ -333,54 +416,377 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
         rank.insert(f.key.clone(), pos.unwrap_or(p.order.len() + i));
     }
     v.sort_by_key(|f| rank[&f.key]);
+    let filter = v.remove(v.iter().position(|f| f.key == "unread").unwrap());
+    let after = v.iter().position(|f| f.key == "all").unwrap() + 1;
+    v.insert(after, filter);
     v
 }
 #[derive(Clone)]
-struct Chats(Vec<String>);
-#[derive(Clone)]
-struct Tab(String);
+pub(super) struct Chats(Vec<String>, String, Option<Box<User>>, ViewportId);
+pub(super) fn scope(c: &Chat) -> String {
+    format!("{}-{}-{}-{}", c.dm_scope, c.me.id, c.team, c.drag_nonce)
+}
+impl Chats {
+    pub(super) fn begin(b: &Response, c: &Chat, ids: Vec<String>, user: Option<&User>) {
+        if b.drag_started_by(PointerButton::Primary) {
+            DragAndDrop::set_payload(
+                &b.ctx,
+                Self(
+                    ids,
+                    scope(c),
+                    user.cloned().map(Box::new),
+                    b.ctx.viewport_id(),
+                ),
+            );
+        }
+    }
+    pub(super) fn person(b: &Response, owner: &str, u: &User) {
+        if b.drag_started_by(PointerButton::Primary) {
+            DragAndDrop::set_payload(
+                &b.ctx,
+                Self(
+                    vec![],
+                    owner.into(),
+                    Some(Box::new(u.clone())),
+                    b.ctx.viewport_id(),
+                ),
+            );
+        }
+    }
+    pub(super) fn current(ctx: &Context, c: &Chat) -> Option<std::sync::Arc<Self>> {
+        DragAndDrop::payload::<Self>(ctx).filter(|v| v.1 == scope(c) && v.3 == ctx.viewport_id())
+    }
+    fn allowed(&self, a: &Category, c: &Chat) -> bool {
+        if self.2.is_some() {
+            matches!(a.kind.as_str(), "custom" | "favorites" | "direct_messages")
+        } else {
+            target(a, c, &self.0)
+        }
+    }
+}
+fn ghost(ctx: &Context, id: &str, mouse: Pos2, size: Vec2) -> (Ui, Rect) {
+    let view = ctx.content_rect().shrink(6.);
+    let size = size.min(view.size().max(Vec2::splat(1.)));
+    let corner = (mouse + vec2(13., -size.y * 0.68))
+        .max(view.min)
+        .min(view.max - size);
+    let r = Rect::from_min_size(corner, size);
+    let key = Id::new((id, ctx.viewport_id()));
+    let mut ui = Ui::new(
+        ctx.clone(),
+        key,
+        UiBuilder::new()
+            .layer_id(LayerId::new(Order::Tooltip, key))
+            .max_rect(r)
+            .sense(Sense::hover()),
+    );
+    ui.set_clip_rect(ctx.content_rect());
+    ui.painter()
+        .rect_filled(r.translate(vec2(1., 4.)), 11, Color32::from_black_alpha(60));
+    ui.painter()
+        .rect_filled(r, 11, surface_color().gamma_multiply(0.94));
+    ui.painter()
+        .rect_stroke(r, 11, Stroke::new(1_f32, acc_color()), StrokeKind::Inside);
+    (ui, r)
+}
+fn chip_preview(ctx: &Context, payload: &Chats, m: &mut media::Media, c: &Chat) {
+    let Some(mouse) = ctx.pointer_interact_pos() else {
+        return;
+    };
+    let ch = payload
+        .0
+        .first()
+        .and_then(|id| c.channels.iter().find(|ch| &ch.id == id));
+    let person = payload
+        .2
+        .as_deref()
+        .or_else(|| ch?.peer(&c.me.id).and_then(|id| c.users.get(id)));
+    let name = if let Some(c2) = ch {
+        c2.title(&c.me.id, &c.users)
+    } else if let Some(u) = person {
+        u.title()
+    } else {
+        return;
+    };
+    let (ui, r) = ghost(ctx, "chat-preview", mouse, vec2(226., 48.));
+    let at = r.left_center() + vec2(24., 0.);
+    if let Some(u) = person {
+        m.face(&ui, at, 16., u, None)
+    } else {
+        chats::avatar(&ui, at, 16., &name, &name)
+    }
+    let multi = payload.0.len() > 1;
+    truncated(
+        &ui,
+        at + vec2(24., 0.),
+        &name,
+        semibold(14.),
+        txt_color(),
+        r.width() - if multi { 93. } else { 60. },
+    );
+    if multi {
+        badge(
+            &ui,
+            r.right_center() - vec2(10., 0.),
+            payload.0.len() as i64,
+            false,
+            false,
+        );
+    }
+    ctx.set_cursor_icon(CursorIcon::Grabbing);
+}
+
+fn movable(k: &str) -> bool {
+    !matches!(k, "all" | "unread")
+}
+fn drop_slot(start: usize, at: usize, from: usize, n: usize) -> usize {
+    let slot = at.clamp(start.min(n), n);
+    slot.saturating_sub(usize::from(slot > from))
+}
 fn toggle(set: &mut HashSet<String>, key: &str) {
     if !set.remove(key) {
         set.insert(key.to_owned());
     }
 }
-fn sort(f: &Folder, c: &Chat, p: &Prefs, ids: &mut [usize]) {
-    let cat = f.server.map(|i| &c.extra.categories[i]);
-    let order = cat
-        .map(|a| a.sorting.as_str())
-        .or_else(|| p.sort.get(&f.key).map(String::as_str))
-        .unwrap_or("recent");
-    match order {
-        "manual" => {
-            if let Some(list) = cat.map(|v| &v.channel_ids).or_else(|| p.manual.get(&f.key)) {
-                let rank: HashMap<_, _> = list.iter().enumerate().map(|(i, k)| (k, i)).collect();
-                ids.sort_by_key(|i| rank.get(&c.channels[*i].id).copied().unwrap_or(usize::MAX))
+impl Prefs {
+    pub(super) fn migrate(&mut self, c: &Chat) {
+        if self.sort_version != 0 {
+            return;
+        }
+        // The old release wrote "manual" on drop only in local lists. Server
+        // folders only got an override from the menu. A saved local sequence
+        // could also have been generated by an unintended drop.
+        self.sort.retain(|key, mode| {
+            !fixed(key) && (mode == "alpha" || mode == "manual" && !self.manual.contains_key(key))
+        });
+        self.manual.remove("all");
+        self.manual.remove("unread");
+        let mut pins: Vec<_> = c
+            .channels
+            .iter()
+            .filter(|ch| self.pins.contains(&ch.id))
+            .collect();
+        pins.sort_by_cached_key(|ch| (std::cmp::Reverse(c.row_time(ch)), &ch.id));
+        self.pin_order = pins.iter().map(|ch| ch.id.clone()).collect();
+        let mut rest: Vec<_> = self
+            .pins
+            .iter()
+            .filter(|v| !self.pin_order.contains(v))
+            .cloned()
+            .collect();
+        rest.sort();
+        self.pin_order.extend(rest);
+        self.sort_version = 1;
+    }
+    fn mode(&self, key: &str) -> &'static str {
+        if !fixed(key) {
+            match self.sort.get(key).map(String::as_str) {
+                Some("alpha") => return "alpha",
+                Some("manual") => return "manual",
+                _ => {}
             }
         }
-        "recent" => ids.sort_by_key(|i| {
-            std::cmp::Reverse(
-                if c.channels[*i].last_post_at == 0 && c.channels[*i].id == c.current {
-                    i64::MAX
-                } else {
-                    c.channels[*i].last_post_at
-                },
+        "recent"
+    }
+    fn pin(&mut self, id: &str) {
+        self.pin_order.retain(|v| v != id);
+        if !self.pins.remove(id) {
+            self.pins.insert(id.into());
+            self.pin_order.push(id.into());
+        }
+    }
+    pub(super) fn can_move(&self, key: &str, group: &[String], to: &str) -> bool {
+        let pinned = self.pins.contains(to);
+        (pinned || self.mode(key) == "manual")
+            && !group.is_empty()
+            && group
+                .iter()
+                .all(|id| id != to && self.pins.contains(id) == pinned)
+    }
+    pub(super) fn move_rows(
+        &mut self,
+        key: &str,
+        c: &Chat,
+        ids: &[usize],
+        group: &[String],
+        to: &str,
+        below: bool,
+    ) {
+        if !self.can_move(key, group, to) {
+            return;
+        }
+        let pins = self.pins.contains(to);
+        let order = if pins {
+            &mut self.pin_order
+        } else {
+            self.manual.entry(key.into()).or_default()
+        };
+        for &i in ids {
+            let id = &c.channels[i].id;
+            if self.pins.contains(id) == pins && !order.contains(id) {
+                order.push(id.clone())
+            }
+        }
+        order.retain(|id| !group.contains(id));
+        if let Some(at) = order.iter().position(|v| v == to) {
+            order.splice(
+                at + usize::from(below)..at + usize::from(below),
+                group.iter().cloned(),
+            );
+        }
+    }
+}
+// Keep a neighbour in place when the first row itself moves to the top.
+fn nearest_anchor(c: &Chat, ids: &[usize], old: &[String], top: usize) -> Option<(usize, usize)> {
+    old.iter()
+        .enumerate()
+        .filter_map(|(k, id)| {
+            let at = top + k;
+            let new = if ids.get(at).is_some_and(|&i| c.channels[i].id == *id) {
+                at
+            } else {
+                ids.iter().position(|&i| c.channels[i].id == *id)?
+            };
+            Some((new, at))
+        })
+        .min_by_key(|(i, j)| i.abs_diff(*j))
+}
+fn fixed(key: &str) -> bool {
+    matches!(key, "all" | "unread")
+}
+pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, ids: &mut [usize]) {
+    match p.mode(key) {
+        "alpha" => ids.sort_by_cached_key(|&i| {
+            (
+                c.channels[i].title(&c.me.id, &c.users).to_lowercase(),
+                &c.channels[i].id,
             )
         }),
-        _ if order.is_empty() && cat.is_some_and(|v| v.kind == "direct_messages") => ids
-            .sort_by_key(|i| {
-                std::cmp::Reverse(
-                    if c.channels[*i].last_post_at == 0 && c.channels[*i].id == c.current {
-                        i64::MAX
-                    } else {
-                        c.channels[*i].last_post_at
-                    },
+        "manual" => {
+            let order = p
+                .manual
+                .get(key)
+                .or_else(|| server.map(|k| &c.extra.categories[k].channel_ids));
+            let ranks: HashMap<_, _> = order
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            ids.sort_by_key(|i| {
+                (
+                    ranks.get(&c.channels[*i].id).copied().unwrap_or(usize::MAX),
+                    &c.channels[*i].id,
                 )
-            }),
-        _ => ids.sort_by_cached_key(|i| c.channels[*i].title(&c.me.id, &c.users).to_lowercase()),
+            })
+        }
+        _ => ids.sort_by_cached_key(|&i| {
+            (
+                std::cmp::Reverse(c.row_time(&c.channels[i])),
+                &c.channels[i].id,
+            )
+        }),
     }
     if !p.pins.is_empty() {
-        ids.sort_by_key(|i| !p.pins.contains(&c.channels[*i].id))
+        let rank: HashMap<_, _> = p
+            .pin_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        ids.sort_by_cached_key(|i| {
+            let id = &c.channels[*i].id;
+            (
+                !p.pins.contains(id),
+                rank.get(id).copied().unwrap_or(usize::MAX),
+            )
+        })
     }
+}
+fn sort(f: &Folder, c: &Chat, p: &Prefs, ids: &mut [usize]) {
+    sort_key(&f.key, f.server, c, p, ids)
+}
+fn mode_name(l: Lang, k: &str) -> &'static str {
+    match k {
+        "alpha" => l.t("По алфавиту", "Alphabetical"),
+        "manual" => l.t("Вручную", "Manual"),
+        _ => l.t("По активности", "Recent activity"),
+    }
+}
+pub(super) fn sort_choices(
+    ui: &mut Ui,
+    l: Lang,
+    key: &str,
+    server: Option<usize>,
+    items: &[usize],
+    c: &Chat,
+    p: &mut Prefs,
+) {
+    ui.set_width(222.);
+    for (k, icon) in [
+        ("recent", "clock-3"),
+        ("alpha", "list"),
+        ("manual", "grip-vertical"),
+    ] {
+        let b = kit::command(ui, icon, mode_name(l, k), false, p.mode(key) == k);
+        #[cfg(feature = "lab")]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new(format!("qa_sort_{k}")), b.rect));
+        if b.clicked() {
+            if !fixed(key) {
+                if k == "manual" && !p.manual.contains_key(key) {
+                    let mut ids = items.to_vec();
+                    sort_key(key, server, c, p, &mut ids);
+                    p.manual.insert(
+                        key.into(),
+                        ids.iter().map(|&i| c.channels[i].id.clone()).collect(),
+                    );
+                }
+                p.sort.insert(key.into(), k.into());
+            }
+            ui.close()
+        }
+        if fixed(key) {
+            ui.separator();
+            ui.add(
+                Label::new(small(l.t(
+                    "Другие режимы доступны в папках",
+                    "Other modes are available in folders",
+                )))
+                .wrap(),
+            );
+            break;
+        }
+    }
+}
+pub(super) fn unfile(c: &Chat, ids: &[String]) -> Option<Command> {
+    let mut list = c.extra.categories.clone();
+    let mut changed = HashSet::new();
+    for id in ids {
+        let ch = c.channels.iter().find(|ch| &ch.id == id)?;
+        let dest = if matches!(ch.kind.as_str(), "G" | "D") {
+            "direct_messages"
+        } else {
+            "channels"
+        };
+        let mut found = false;
+        for cat in &mut list {
+            if matches!(cat.kind.as_str(), "custom" | "favorites") && cat.channel_ids.contains(id) {
+                cat.channel_ids.retain(|v| v != id);
+                changed.insert(cat.id.clone());
+                found = true
+            }
+        }
+        if found {
+            let cat = list.iter_mut().find(|cat| cat.kind == dest)?;
+            if !cat.channel_ids.contains(id) {
+                cat.channel_ids.push(id.clone());
+                changed.insert(cat.id.clone());
+            }
+        }
+    }
+    list.retain(|cat| changed.contains(&cat.id));
+    (!list.is_empty()).then_some(Command::Move(list))
 }
 fn target(cat: &Category, c: &Chat, ids: &[String]) -> bool {
     !ids.is_empty()
@@ -398,17 +804,40 @@ fn move_menu(
     p: &mut Prefs,
     ids: &[String],
     cmd: &mut Option<Command>,
+    new_folder: &mut Option<Category>,
 ) {
-    ui.menu_button(l.t("Переместить", "Move to"), |ui| {
-        ScrollArea::vertical().max_height(290.).show(ui, |ui| {
-            for a in c.extra.categories.iter().filter(|a| target(a, c, ids)) {
-                if ui.button(category_title(l, a)).clicked() {
-                    *cmd = Some(c.extra.moved_many(ids, &a.id, None));
-                    ui.close()
+    ui.menu_button(
+        l.t("Переместить в папку", "Move to folder"),
+        |ui| {
+            ScrollArea::vertical().max_height(290.).show(ui, |ui| {
+                for a in c.extra.categories.iter().filter(|a| target(a, c, ids)) {
+                    if ui.button(category_title(l, a)).clicked() {
+                        *cmd = Some(c.extra.moved_many(ids, &a.id, None));
+                        ui.close()
+                    }
                 }
-            }
+            });
+        },
+    );
+    if let Some(reset) = unfile(c, ids)
+        && ui
+            .button(l.t("Убрать из папки", "Remove from folder"))
+            .clicked()
+    {
+        *cmd = Some(reset);
+        ui.close();
+    }
+    if !ids.is_empty()
+        && ui
+            .button(l.t("Создать папку с выбранными…", "New folder with selection…"))
+            .clicked()
+    {
+        *new_folder = Some(Category {
+            channel_ids: ids.to_vec(),
+            ..Default::default()
         });
-    });
+        ui.close();
+    }
     if !p.smart.is_empty() {
         ui.menu_button(
             l.t("Добавить в фильтр", "Include in filter"),
@@ -426,11 +855,92 @@ fn move_menu(
     }
 }
 #[allow(clippy::too_many_arguments)]
+pub(super) const GUIDE_KEYS: [&str; 5] = ["unread", "mention", "dm", "groups", "channels"];
+impl Prefs {
+    pub(super) fn guide_flags(&self) -> [bool; 5] {
+        GUIDE_KEYS.map(|key| {
+            !self.hidden.contains(key)
+                && (key == "unread" || self.legacy || self.enabled.contains(key))
+        })
+    }
+    pub(super) fn apply_flags(&mut self, values: [bool; 5]) {
+        for ((k, v), old) in GUIDE_KEYS.into_iter().zip(values).zip(self.guide_flags()) {
+            if old == v {
+                continue;
+            }
+            if v {
+                self.hidden.remove(k);
+                self.enabled.insert(k.into());
+            } else {
+                self.hidden.insert(k.into());
+                self.enabled.remove(k);
+                if self.active == k {
+                    self.active = "all".into()
+                }
+            }
+        }
+    }
+}
+pub(super) fn filed_switch(ui: &mut Ui, p: &mut Prefs, l: Lang) {
+    kit::setting(
+        ui,
+        "list-filter",
+        l.t(
+            "Скрывать чаты из папок в разделе „Все“",
+            "Hide filed chats in All",
+        ),
+        "",
+        &mut p.hide_filed,
+    );
+}
+fn rail_menu(ui: &mut Ui, l: Lang, p: &mut Prefs, nav: &mut State) {
+    let t = |a, b| l.t(a, b);
+    ui.set_width(248.);
+    ui.spacing_mut().item_spacing.y = 2.;
+    for (i, label) in [
+        t("Создать папку", "New folder"),
+        t("Управление папками", "Manage folders"),
+        t("Рекомендуемые папки", "Recommended folders"),
+        t("Скрывать в «Все»", "Hide in All"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 3 {
+            ui.separator();
+        }
+        let mut b = kit::command(
+            ui,
+            ["plus", "settings-2", "star", "list-filter"][i],
+            label,
+            false,
+            i == 3 && p.hide_filed,
+        );
+        #[cfg(feature = "lab")]
+        if i == 0 {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new("qa_create_server"), b.rect))
+        }
+        if i == 3 {
+            b = b.on_hover_text(t(
+                "Скрывать в разделе „Все“ чаты, уже добавленные в папки",
+                "Hide chats already in folders from All",
+            ));
+        }
+        if b.clicked() {
+            match i {
+                0 => nav.category = Some(Category::default()),
+                1 | 2 => nav.show_folders(i == 2, None),
+                _ => p.hide_filed = !p.hide_filed,
+            }
+            ui.close();
+        }
+    }
+}
 fn folder_menu(
     ui: &mut Ui,
     l: Lang,
-    f: &Folder,
-    c: &Chat,
+    (f, c): (&Folder, &Chat),
     p: &mut Prefs,
     nav: &mut State,
     m: &mut media::Media,
@@ -439,53 +949,47 @@ fn folder_menu(
     let t = |a, b| l.t(a, b);
     let cat = f.server.map(|i| &c.extra.categories[i]);
     ui.set_max_width(260.);
-    ui.label(title(&f.title, 14.));
-    if !f.items.is_empty() && cat.is_none_or(|a| a.kind != "managed") {
-        if ui.button(t("Прочитать всё", "Mark all read")).clicked() {
-            *cmd = Some(Command::ReadChannels(
-                f.items.iter().map(|i| c.channels[*i].id.clone()).collect(),
-            ));
-            ui.close()
-        }
-        ui.menu_button(t("Сортировка", "Sort"), |ui| {
-            for (k, label) in [
-                ("recent", t("По активности", "Recent")),
-                ("alpha", t("По алфавиту", "Name")),
-                ("manual", t("Вручную", "Manual")),
-            ] {
-                if ui
-                    .selectable_label(
-                        cat.map(|a| &a.sorting)
-                            .or_else(|| p.sort.get(&f.key))
-                            .map_or("recent", String::as_str)
-                            == k,
-                        label,
-                    )
-                    .clicked()
-                {
-                    if let Some(a) = cat {
-                        let mut a = a.clone();
-                        a.sorting = k.into();
-                        *cmd = Some(Command::Category(a))
-                    } else {
-                        p.sort.insert(f.key.clone(), k.into());
-                    }
-                    ui.close()
-                }
-            }
+    ui.add(Label::new(title(&f.title, 14.)).truncate())
+        .on_hover_text(&f.title);
+    rail_menu(ui, l, p, nav);
+    ui.separator();
+    if !f.items.is_empty()
+        && cat.is_none_or(|a| a.kind != "managed")
+        && kit::command(
+            ui,
+            "check-check",
+            t("Прочитать всё", "Mark all read"),
+            false,
+            false,
+        )
+        .clicked()
+    {
+        *cmd = Some(Command::ReadChannels(
+            f.items.iter().map(|i| c.channels[*i].id.clone()).collect(),
+        ));
+        ui.close()
+    }
+    if f.key != "threads" {
+        kit::submenu(ui, "list", t("Сортировка", "Sort"), |ui| {
+            sort_choices(ui, l, &f.key, f.server, &f.items, c, p)
         });
     }
     if let Some(a) = cat
         && a.kind != "managed"
     {
         if a.kind != "direct_messages"
-            && ui
-                .button(if a.muted {
+            && kit::command(
+                ui,
+                if a.muted { "bell" } else { "bell-off" },
+                if a.muted {
                     t("Включить уведомления", "Unmute")
                 } else {
                     t("Выключить уведомления", "Mute folder")
-                })
-                .clicked()
+                },
+                false,
+                false,
+            )
+            .clicked()
         {
             let mut a = a.clone();
             a.muted = !a.muted;
@@ -493,21 +997,26 @@ fn folder_menu(
             ui.close()
         }
         if a.kind == "custom"
-            && ui
-                .button(t("Название и удаление", "Rename or delete"))
-                .clicked()
+            && kit::command(ui, "pencil", t("Переименовать", "Rename"), false, false).clicked()
         {
             nav.category = Some(a.clone());
             ui.close()
         }
     }
     if let Some(a) = p.smart.iter().find(|s| s.id == f.key)
-        && ui.button(t("Изменить фильтр", "Edit filter")).clicked()
+        && kit::command(
+            ui,
+            "list-filter",
+            t("Изменить фильтр", "Edit filter"),
+            false,
+            false,
+        )
+        .clicked()
     {
         nav.editor = Some(a.clone());
         ui.close()
     }
-    ui.menu_button(t("Значок", "Icon"), |ui| {
+    kit::submenu(ui, "layout-grid", t("Значок", "Icon"), |ui| {
         for row in 0..ICONS.len().div_ceil(7) {
             ui.horizontal(|ui| {
                 for i in row * 7..((row + 1) * 7).min(ICONS.len()) {
@@ -524,13 +1033,42 @@ fn folder_menu(
             });
         }
     });
-    if f.key != "all" && ui.button(t("Скрыть", "Hide")).clicked() {
+    let local = p.local_title(&f.key).is_some();
+    let own = local
+        || cat.is_some_and(|v| v.kind == "custom" && v.user_id == c.me.id && v.team_id == c.team);
+    if f.key != "all"
+        && kit::command(
+            ui,
+            "eye-off",
+            if own {
+                t("Скрыть", "Hide")
+            } else {
+                t("Убрать с панели", "Remove from sidebar")
+            },
+            false,
+            false,
+        )
+        .clicked()
+    {
         p.hidden.insert(f.key.clone());
         ui.close()
     }
-    if ui.button(t("Настроить папки", "Manage folders")).clicked() {
-        nav.manage = true;
-        ui.close()
+    if own {
+        ui.separator();
+        let b = kit::command(
+            ui,
+            "trash-2",
+            t("Удалить папку", "Delete folder"),
+            true,
+            false,
+        );
+        #[cfg(feature = "lab")]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("qa_remove_folder"), b.rect));
+        if b.clicked() {
+            nav.manage = false;
+            choices::remove(ui, c, &f.key, local)
+        }
     }
 }
 
@@ -542,13 +1080,16 @@ fn reorder(
     to: &str,
     cmd: &mut Option<Command>,
 ) {
+    if !movable(from) || !movable(to) || from == to {
+        return;
+    }
     let mut order: Vec<_> = views.iter().collect();
     if let (Some(a), Some(b)) = (
         order.iter().position(|v| v.key == from),
         order.iter().position(|v| v.key == to),
     ) {
         let item = order.remove(a);
-        order.insert(b, item);
+        order.insert(b.min(order.len()), item);
         let ids: Vec<_> = order
             .iter()
             .filter(|v| v.server.is_some())
@@ -831,6 +1372,7 @@ fn row(
     avatar: bool,
     cards: bool,
     h: f32,
+    unread_view: bool,
 ) -> Response {
     let c = &s.chat;
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), h));
@@ -856,7 +1398,7 @@ fn row(
         qa_rect(ui, s, "qa_channel", r)
     }
     let active = !c.parked_chat && ch.id == c.current;
-    let flags = bits(c, ch, false);
+    let (flags, mut n) = row_info(c, ch, false);
     let muted = flags & 64 != 0;
     if active || selected || b.hovered() {
         ui.painter().rect_filled(
@@ -906,7 +1448,15 @@ fn row(
             if active { acc_color() } else { dim_color() },
         );
     }
-    let n = c.unread_count(ch);
+
+    if unread_view && n == 0 {
+        n = c
+            .extra
+            .unread_topics()
+            .filter(|t| t.post.as_ref().is_some_and(|p| p.channel_id == ch.id))
+            .map(|t| t.unread_replies.max(t.unread_mentions))
+            .sum();
+    }
     if avatar {
         badge(
             ui,
@@ -920,7 +1470,7 @@ fn row(
     let x = r.left() + 62.;
     let end = r.right() - 14.;
     let y = mid - 10.;
-    let clock = time(ch.last_post_at);
+    let clock = time(c.row_time(ch));
     let clock_rect = ui.painter().text(
         pos2(end, y),
         Align2::RIGHT_CENTER,
@@ -932,6 +1482,13 @@ fn row(
             dim_color()
         },
     );
+    if b.hovered() && ui.rect_contains_pointer(clock_rect.expand(2.)) {
+        let ms = c.row_time(ch);
+        if ms > 0 {
+            b.clone()
+                .on_hover_text(format!("{} {}", stamp(ms, true), stamp(ms, false)));
+        }
+    }
     let mut right = clock_rect.left() - 7.;
     for (flag, key) in [(muted, "bell-off"), (p.pins.contains(&ch.id), "pin")] {
         if flag {
@@ -953,40 +1510,23 @@ fn row(
     );
     let w = badge(ui, pos2(end, mid + 11.), n, flags & 32 != 0, muted);
     let draft = c.drafts.get(&ch.id);
-    let cached = if active {
-        Some(&c.feed)
-    } else {
-        c.extra.cache.get(&ch.id)
-    }
-    .and_then(|v| v.posts.last())
-    .filter(|v| v.create_at >= ch.last_post_at || active && !c.extra.context && !c.loading);
-    let last = cached
-        .into_iter()
-        .chain(
-            c.extra
-                .snippets
-                .get(&ch.id)
-                .filter(|v| v.create_at >= ch.last_post_at),
-        )
-        .max_by_key(|v| v.create_at);
+    let last = c.preview_post(ch);
     let preview = if !draft.is_empty() {
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
     } else if let Some(post) = last {
         let value = post_snippet(s, post, l, cards);
-        if peer.is_some() || post.user_id.is_empty() {
-            value
+        if ch.kind != "D"
+            && let Some(u) = c.users.get(&post.user_id)
+            && !u.title().is_empty()
+        {
+            format!("{} · {value}", u.title())
         } else {
-            format!("{} · {value}", c.name(&post.user_id))
+            value
         }
-    } else if ch.kind == "D" {
-        peer.and_then(|u| c.users.get(u))
-            .map_or_else(String::new, |u| format!("@{}", u.username))
-    } else if !ch.header.is_empty() {
-        snippet(&ch.header)
-    } else if ch.kind == "G" {
-        l.t("Группа", "Group").into()
+    } else if c.preview_empty(ch) {
+        l.t("Нет сообщений", "No messages").into()
     } else {
-        format!("#{}", ch.name)
+        String::new()
     };
     truncated(
         ui,
@@ -1004,17 +1544,25 @@ fn row(
 }
 pub(super) fn post_snippet(s: &Controller, post: &Post, l: Lang, cards: bool) -> String {
     let c = &s.chat;
+    let _ = cards;
+    if post.props["is_sensitive"] == true
+        || post.props["is_burn_on_read"] == true
+        || post.kind.contains("burn_on_read")
+    {
+        return l.t("Сообщение", "Message").into();
+    }
     let message = s
         .api
         .as_ref()
-        .and_then(|a| crate::controller::quote::display(c, &a.base, post, cards))
-        .map_or(post.message.as_str(), |(_, body)| body);
+        .and_then(|a| crate::controller::quote::display(c, &a.base, post, true))
+        .map_or(post.message.as_str(), |(_, body)| body)
+        .trim();
     if message.is_empty() && post.files().is_empty() && !post.message.is_empty() {
         l.t("Цитата", "Quote").into()
     } else if message.is_empty() {
         let files = post.files();
         if files.is_empty() {
-            return l.t("Вложение", "Attachment").into();
+            return l.t("Файл", "File").into();
         }
         let kind = if files.iter().all(FileInfo::picture) {
             l.t("Фото", "Photo")
@@ -1067,14 +1615,46 @@ impl App {
         let cfg = &mut self.dock.cfg;
         let m = &mut self.media;
         let nav = &mut self.nav;
-        let scope = format!("{}-{}", s.chat.me.id, s.chat.team);
+        let legacy = format!("{}-{}", s.chat.me.id, s.chat.team);
+        let scope = format!("{}-{}-{}", s.slot, s.chat.dm_scope, s.chat.team);
+        let folders = self.desktop.folders();
+        if !folders.contains_key(&scope)
+            && let Some(old) = folders.remove(&legacy)
+        {
+            folders.insert(scope.clone(), old);
+        }
+        let mut visible_chats = Vec::new();
+        let mut unread_root = None;
+        let mut transfer = None;
+        let mut new_folder = None;
+        let mut new_person = None;
+        let focused = ctx.input(|i| i.focused);
+        if !focused && Chats::current(ctx, &s.chat).is_some() {
+            DragAndDrop::clear_payload(ctx);
+        }
+        let payload = Chats::current(ctx, &s.chat);
+        if !focused || nav.list_drag.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            nav.drag = None;
+            nav.list_drag = None;
+            nav.hover = None;
+        }
+        let mut over = false;
         if nav.scope != scope {
             *nav = State {
                 scope: scope.clone(),
                 ..State::default()
             }
         }
-        let p = self.desktop.folders().entry(scope).or_default();
+        let p = folders.entry(scope).or_default();
+        p.migrate(&s.chat);
+        if let Some((key, id)) = s.chat.folder_ack.take()
+            && let Some(smart) = p.smart.iter_mut().find(|f| f.id == key)
+        {
+            smart.add(&[id]);
+        }
+        if payload.is_none() {
+            nav.hover = None
+        }
         #[cfg(feature = "lab")]
         if s.isolated && ctx.data_mut(|d| d.remove_temp::<bool>(Id::new("qa_many"))) == Some(true) {
             for i in 1..=35 {
@@ -1105,14 +1685,25 @@ impl App {
         }
         p.hidden.remove("all");
         if !s.running("command")
+            && !s.running("categories")
             && let Some((ids, order)) = nav.pending.take()
+            && s.chat
+                .extra
+                .categories
+                .iter()
+                .map(|cat| &cat.id)
+                .eq(ids.iter())
             && s.chat.order_ack.take() == Some(ids)
         {
             p.order = order;
         }
         let before = p.order.clone();
         let views = views(&s.chat, l, p);
-        if p.hidden.contains(&p.active) {
+        if p.hidden.contains(&p.active)
+            || (!s.running("categories")
+                && !s.chat.extra.categories.is_empty()
+                && !views.iter().any(|f| f.key == p.active))
+        {
             p.active = "all".into()
         }
         nav.selected
@@ -1124,7 +1715,16 @@ impl App {
                     && (!cfg.hide_empty
                         || p.enabled.contains(&f.key)
                         || f.server.is_none()
+                        || f.server
+                            .is_some_and(|k| s.chat.extra.categories[k].kind == "custom")
                         || !f.items.is_empty()
+                        || payload.is_some()
+                            && f.server.is_some_and(|k| {
+                                matches!(
+                                    s.chat.extra.categories[k].kind.as_str(),
+                                    "favorites" | "custom"
+                                )
+                            })
                         || f.key == p.active)
             })
             .collect();
@@ -1216,8 +1816,80 @@ impl App {
                 let h = if narrow { 46. } else { 58. };
                 let height = (ui.available_height() - 176.).max(60.);
                 let start = ui.cursor().min;
-                let pos = ctx.pointer_latest_pos();
-                let clip = place(start.x, start.y, width, height);
+                let pos = ctx.input(|i| i.pointer.hover_pos());
+                let clip = place(start.x, start.y, width, height.min(h * list.len() as f32));
+                let target_rect = place(start.x + 3., start.y + height - 53., width - 6., 50.);
+                let over_new = payload.is_some() && pos.is_some_and(|p| target_rect.contains(p));
+                if let Some(g) = payload.as_ref() {
+                    let p = ctx
+                        .layer_painter(LayerId::new(Order::Tooltip, Id::new("folder-new-target")));
+                    let mix =
+                        ctx.animate_bool_with_time(Id::new("folder-create-glow"), over_new, 0.12);
+                    p.rect_filled(target_rect, 10, field_color());
+                    p.rect_filled(
+                        target_rect,
+                        10,
+                        acc_color().gamma_multiply(0.13 + 0.25 * mix),
+                    );
+                    p.rect_stroke(
+                        target_rect,
+                        10,
+                        Stroke::new(1. + mix, acc_color()),
+                        StrokeKind::Inside,
+                    );
+                    let at = target_rect.center_top() + vec2(0., 11.);
+                    p.hline(
+                        at.x - 5.0..=at.x + 5.,
+                        at.y,
+                        Stroke::new(1.7_f32, acc_color()),
+                    );
+                    p.vline(
+                        at.x,
+                        at.y - 5.0..=at.y + 5.,
+                        Stroke::new(1.7_f32, acc_color()),
+                    );
+                    p.text(
+                        target_rect.center() + vec2(0., 7.),
+                        Align2::CENTER_CENTER,
+                        t("Создать\nпапку", "New\nfolder"),
+                        semibold(if narrow { 10. } else { 11. }),
+                        txt_color(),
+                    );
+                    qa_rect(ui, s, "qa_new_folder", target_rect);
+                    if over_new {
+                        over = true;
+                        nav.hover = None;
+                        if focused
+                            && !s.running("command")
+                            && ctx.input(|i| {
+                                i.pointer.button_released(PointerButton::Primary)
+                                    && !i.key_pressed(Key::Escape)
+                            })
+                        {
+                            new_person = g.2.clone();
+                            new_folder = Some(Category {
+                                channel_ids: g.0.clone(),
+                                ..Default::default()
+                            });
+                            DragAndDrop::clear_payload(ctx);
+                        }
+                    }
+                }
+                if clip.bottom() < start.y + height - 1. {
+                    ui.interact(
+                        place(
+                            start.x,
+                            clip.bottom(),
+                            width,
+                            start.y + height - clip.bottom(),
+                        ),
+                        ui.id().with("free-rail"),
+                        Sense::click(),
+                    )
+                    .context_menu(|ui| {
+                        rail_menu(ui, l, p, nav);
+                    });
+                }
                 let mut rail = ScrollArea::vertical()
                     .id_salt(("rail", &c.team))
                     .scroll_source(egui::scroll_area::ScrollSource {
@@ -1225,14 +1897,15 @@ impl App {
                         ..Default::default()
                     });
                 let rail_id = ui.make_persistent_id(("rail", &c.team));
-                if (nav.drag.is_some() || DragAndDrop::has_payload_of_type::<Chats>(ctx))
+                if !over_new
+                    && (nav.drag.is_some() || DragAndDrop::has_payload_of_type::<Chats>(ctx))
                     && let Some(mouse) = pos
                     && mouse.x >= start.x - 22.
                     && mouse.x < start.x + width + 28.
                 {
                     let dy = if mouse.y < start.y + 26. {
                         -1.
-                    } else if mouse.y > clip.bottom() - 26. {
+                    } else if mouse.y > clip.bottom() - 26. && !over_new {
                         1.
                     } else {
                         0.
@@ -1256,11 +1929,20 @@ impl App {
                     .auto_shrink([false, false])
                     .show_rows(ui, h, list.len(), |ui, range| {
                         let base = ui.cursor().min.y - range.start as f32 * h;
-                        if let Some((_, target)) = &mut nav.drag
+                        if let Some((source, target)) = &mut nav.drag
                             && let Some(mouse) = pos
                         {
-                            *target = (((mouse.y - base) / h).floor().max(0.) as usize)
-                                .min(list.len() - 1);
+                            let boundary =
+                                (((mouse.y - base) / h).round().max(0.) as usize).min(list.len());
+                            let start = list.iter().position(|f| movable(&f.key)).unwrap_or(0);
+                            *target = drop_slot(
+                                start,
+                                boundary,
+                                list.iter()
+                                    .position(|f| f.key == *source)
+                                    .unwrap_or(*target),
+                                list.len(),
+                            );
                         }
                         let movement = nav.drag.as_ref().and_then(|(key, to)| {
                             list.iter()
@@ -1277,24 +1959,21 @@ impl App {
                                     Sense::click_and_drag(),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
-                            if b.drag_started() {
+                            if b.drag_started_by(PointerButton::Primary)
+                                && focused
+                                && movable(&f.key)
+                                && !s.running("command")
+                            {
                                 nav.drag = Some((f.key.clone(), i))
                             }
-                            let shift = match movement {
-                                Some((from, _)) if i == from => continue,
-                                Some((from, to)) if i > from && i <= to => -h,
-                                Some((from, to)) if i < from && i >= to => h,
-                                _ => 0.,
-                            };
-                            let dy = ctx.animate_value_with_time(
-                                b.id.with("slide"),
-                                shift,
-                                if movement.is_some() { 0.12 } else { 0. },
-                            );
-                            let r = r.translate(vec2(0., dy));
+                            if nav.drag.as_ref().is_some_and(|(key, _)| *key == f.key) {
+                                ui.painter().rect_filled(r.shrink(5.), 8, field_color());
+                                continue;
+                            }
                             let active = index == i
                                 && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion);
-                            let hover = nav.drag.is_none() && b.contains_pointer();
+                            let hover =
+                                nav.drag.is_none() && payload.is_none() && b.contains_pointer();
                             let fg = if active {
                                 acc_color()
                             } else if hover {
@@ -1340,6 +2019,11 @@ impl App {
                             if f.key == "all" {
                                 qa_rect(ui, s, "qa_all", r)
                             }
+                            if f.server
+                                .is_some_and(|j| c.extra.categories[j].kind == "custom")
+                            {
+                                qa_rect(ui, s, "qa_folder_rail", r);
+                            }
                             if f.key == "local-1" {
                                 qa_rect(ui, s, "qa_smart", r)
                             }
@@ -1349,32 +2033,59 @@ impl App {
                             if b.clicked() {
                                 choose = Some(f.key.clone())
                             }
-                            if let Some(ids) = b.dnd_hover_payload::<Chats>() {
-                                let server = f
-                                    .server
-                                    .map(|i| &c.extra.categories[i])
-                                    .filter(|a| target(a, c, &ids.0));
-                                if server.is_some() || p.smart.iter().any(|a| a.id == f.key) {
-                                    ui.painter().rect_stroke(
-                                        r.shrink(2.),
-                                        7,
-                                        Stroke::new(1.5_f32, acc_color()),
-                                        StrokeKind::Inside,
-                                    );
-                                    if b.dnd_release_payload::<Chats>().is_some() {
-                                        if let Some(a) = server {
-                                            cmd = Some(c.extra.moved_many(&ids.0, &a.id, None))
-                                        } else if let Some(a) =
-                                            p.smart.iter_mut().find(|a| a.id == f.key)
-                                        {
-                                            a.add(&ids.0);
-                                            nav.selected.clear()
-                                        }
+                            let can_drop = payload.as_ref().is_some_and(|g| {
+                                f.server
+                                    .is_some_and(|k| g.allowed(&c.extra.categories[k], c))
+                                    || p.smart.iter().any(|a| a.id == f.key)
+                            });
+                            let here = can_drop
+                                && b.contains_pointer()
+                                && pos.is_some_and(|v| clip.contains(v));
+                            let glow = ctx.animate_bool_with_time(b.id.with("drop"), here, 0.12);
+                            if glow > 0. {
+                                ui.painter().rect_filled(
+                                    r.shrink(3.),
+                                    9,
+                                    acc_color().gamma_multiply(glow * 0.15),
+                                );
+                                ui.painter().rect_stroke(
+                                    r.shrink(3.),
+                                    9,
+                                    Stroke::new(1.5_f32, acc_color().gamma_multiply(glow)),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if here && let Some(ids) = &payload {
+                                over = true;
+                                if nav.hover.as_ref().is_none_or(|(last, _)| last != &f.key) {
+                                    nav.hover = Some((f.key.clone(), std::time::Instant::now()));
+                                    ctx.request_repaint_after(Duration::from_millis(460));
+                                }
+                                if ctx.input(|i| i.pointer.button_released(PointerButton::Primary))
+                                    && focused
+                                    && !s.running("command")
+                                {
+                                    let local = f.server.is_none();
+                                    if let Some(person) = &ids.2 {
+                                        transfer = Some(((**person).clone(), f.key.clone(), local));
+                                    } else if let Some(k) = f.server {
+                                        cmd = Some(c.extra.moved_many(
+                                            &ids.0,
+                                            &c.extra.categories[k].id,
+                                            None,
+                                        ));
+                                    } else if let Some(a) =
+                                        p.smart.iter_mut().find(|a| a.id == f.key)
+                                    {
+                                        a.add(&ids.0);
+                                        nav.selected.clear();
                                     }
+                                    DragAndDrop::clear_payload(ctx);
+                                    nav.hover = None;
                                 }
                             }
-                            b.context_menu(|ui| folder_menu(ui, l, f, c, p, nav, m, &mut cmd));
-                            if nav.drag.is_none() {
+                            b.context_menu(|ui| folder_menu(ui, l, (f, c), p, nav, m, &mut cmd));
+                            if nav.drag.is_none() && payload.is_none() {
                                 b.on_hover_text(if f.key == "threads" {
                                     t("Обсуждения", "Threads")
                                 } else {
@@ -1382,54 +2093,46 @@ impl App {
                                 });
                             }
                         }
-                        if let Some((_, to)) = movement {
-                            let y = base + h * to as f32;
+                        if let Some((from, to)) = movement
+                            && from != to
+                            && pos.is_some_and(|mouse| clip.contains(mouse))
+                        {
+                            let y = (base + h * (to + usize::from(to > from)) as f32)
+                                .clamp(clip.top() + 1., clip.bottom() - 1.);
                             ui.painter().rect_filled(
-                                place(start.x + 4., y + 2., width - 9., h - 4.),
-                                10,
-                                selected_color(),
-                            );
-                            ui.painter().rect_filled(
-                                place(start.x + 5., y + 1., width - 11., 2.),
+                                place(start.x + 5., y - 1., width - 11., 2.),
                                 1,
                                 acc_color(),
                             );
                         }
                     });
+
                 if let Some((key, to)) = nav.drag.clone() {
-                    if let Some(mouse) = pos
+                    if ctx.input(|i| i.pointer.primary_down())
+                        && let Some(mouse) = pos
                         && let Some(f) = list.iter().find(|f| f.key == key)
                     {
-                        let layer = LayerId::new(Order::Tooltip, Id::new("folder-ghost"));
-                        let ghost = Rect::from_center_size(
-                            mouse + vec2(width * 0.37, -h * 0.42),
-                            vec2(width - 14., h - 10.),
-                        );
-                        let floating =
-                            ui.new_child(UiBuilder::new().layer_id(layer).max_rect(ghost));
-                        floating.painter().rect_filled(
-                            ghost.translate(vec2(1., 4.)),
-                            12,
-                            Color32::from_black_alpha(65),
-                        );
-                        floating.painter().rect_filled(ghost, 12, surface_color());
-                        floating.painter().rect_stroke(
-                            ghost,
-                            12,
-                            Stroke::new(1_f32, acc_color()),
-                            StrokeKind::Inside,
+                        let (floating, card) = ghost(
+                            ctx,
+                            "folder-ghost",
+                            mouse,
+                            vec2((width - 14.).max(40.), h - 10.),
                         );
                         icon(
                             &floating,
                             m,
                             c,
                             *p.icons.get(&key).unwrap_or(&f.icon),
-                            mouse,
+                            card.center(),
                             acc_color(),
                         );
+                        qa_rect(ui, s, "qa_drag_preview", card);
+                        ctx.set_cursor_icon(CursorIcon::Grabbing);
                     }
                     if !ctx.input(|i| i.pointer.primary_down()) {
-                        if pos.is_some_and(|mouse| clip.expand(12.).contains(mouse))
+                        if focused
+                            && ctx.input(|i| i.pointer.button_released(PointerButton::Primary))
+                            && pos.is_some_and(|mouse| clip.contains(mouse))
                             && let Some(f) = list.get(to)
                             && f.key != key
                         {
@@ -1544,7 +2247,7 @@ impl App {
                     );
                     qa_rect(ui, s, "qa_manage", manage.rect);
                     if manage.clicked() {
-                        nav.manage = true
+                        nav.show_folders(false, None);
                     }
                     let d = tool(
                         ui,
@@ -1568,16 +2271,73 @@ impl App {
             s.confirm_logout = true;
         }
         if nav.manage {
+            let escape_drag = nav.list_drag.is_some()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            if escape_drag {
+                nav.list_drag = None;
+            }
             let mut close = false;
             let modal = kit::modal("manage-folders").show(ctx, |ui| {
                 kit::sheet(ctx, ui, 462.);
-                close = kit::heading(
-                    ui,
-                    l,
-                    t("Папки и навигация", "Folders and navigation"),
-                    false,
-                )
-                .1;
+let (back,x)=kit::heading(ui,l,t("Папки и навигация","Folders and navigation"),nav.return_page.is_some());
+close=x||back;
+if back && let Some(n)=nav.return_page.take(){panel_to=Some(Panel::Settings);self.settings_page=n;}
+ui.horizontal(|ui|{
+ let width=(ui.available_width()-ui.spacing().item_spacing.x)/2.;
+ for (n,title) in [(false,t("Мои папки","My folders")),(true,t("Рекомендуемые","Recommended"))]{
+ let b=ui.add_sized([width,32.],Button::new(title).selected(nav.recommended==n));
+ if n{qa_rect(ui,s,"qa_recommend",b.rect)}
+ if b.clicked(){nav.recommended=n}
+ }
+});
+ui.separator();
+if nav.recommended {
+ ui.label(small(t("Фильтры видны на этом устройстве. Категории синхронизируются с Mattermost.","Filters stay on this device. Categories sync with Mattermost.")));
+ kit::scroll(ctx,"recommended-folders",224.).show(ui,|ui|{
+ for f in &views{
+ if f.key=="all" || f.key.starts_with("local-") || f.server.is_some_and(|i|s.chat.extra.categories[i].kind=="custom"){continue}
+ let tip = match f.key.as_str() {
+                                        "threads" => t("Отслеживаемые треды", "Followed threads"),
+                                        "mention" => {
+                                            t("Чаты, где вас упомянули", "Chats mentioning you")
+                                        }
+                                        "unread" => t(
+                                            "Чаты с новыми сообщениями",
+                                            "Chats with new messages",
+                                        ),
+                                        "bots" => t("Диалоги с ботами", "Bot conversations"),
+                                        "muted" => t(
+                                            "Чаты с отключёнными уведомлениями",
+                                            "Chats with muted alerts",
+                                        ),
+                                        "dm" => t("Личные переписки", "One-to-one conversations"),
+                                        "groups" => t("Групповые переписки", "Group conversations"),
+                                        "channels" => t(
+                                            "Открытые и закрытые каналы",
+                                            "Public and private channels",
+                                        ),
+                                        _ => t("Категория Mattermost", "Mattermost category"),
+                                    };
+
+ let active=p.visible(f,&s.chat);
+ let (r,b)=kit::line(ui,56.);
+ let at=r.left_center();icon(ui,m,&s.chat,f.icon,at+vec2(19.,0.),acc_color());
+ let narrow=r.width()<363.;let reserve=if narrow{38.}else{122.};
+ let max=(r.width()-reserve-53.).max(40.);
+ truncated(ui,at+vec2(41.,-10.),&f.title,semibold(15.),txt_color(),max);
+ truncated(ui,at+vec2(41.,11.),tip,font(13.),dim_color(),max);
+ let caption=if active{t("Добавлено ✓","Added ✓")}else{t("Добавить","Add")};
+ let badge=Rect::from_center_size(r.right_center()-vec2(reserve/2.+4.,0.),vec2(reserve-5.,30.));
+ ui.painter().rect_filled(badge,9,if active{field_color()}else{selected_color()});
+ ui.painter().text(badge.center(),Align2::CENTER_CENTER,if narrow{if active{"✓"}else{"+"}}else{caption},semibold(13.),acc_color());
+ if f.key=="mention"{qa_rect(ui,s,"qa_rec_mention",r);}
+ if b.on_hover_text(format!("{tip} · {}",if active{t("Убрать с панели","Remove from sidebar")}else{caption})).clicked(){
+ if active{p.hidden.insert(f.key.clone());p.enabled.remove(&f.key);}else{p.hidden.remove(&f.key);p.enabled.insert(f.key.clone());}
+ }
+ }
+ });
+ return
+}
                 let add = kit::row(ui, "plus", t("Добавить папку", "Add folder"), "");
                 qa_rect(ui, s, "qa_add", add.rect);
                 Popup::menu(&add).show(|ui| {
@@ -1601,89 +2361,7 @@ impl App {
                     }
                 });
                 ui.separator();
-                let recommendations = ui.collapsing(
-                    t("Рекомендуемые папки", "Recommended folders"),
-                    |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("recommend")
-                            .max_height(153.)
-                            .show(ui, |ui| {
-                                for f in &views {
-                                    if f.key == "all"
-                                        || f.key.starts_with("local-")
-                                        || p.visible(f, &s.chat)
-                                        || f.server.is_some_and(|i| {
-                                            s.chat.extra.categories[i].kind == "custom"
-                                        })
-                                    {
-                                        continue;
-                                    }
-                                    let tip = match f.key.as_str() {
-                                        "threads" => t("Отслеживаемые треды", "Followed threads"),
-                                        "mention" => {
-                                            t("Чаты, где вас упомянули", "Chats mentioning you")
-                                        }
-                                        "unread" => t(
-                                            "Чаты с новыми сообщениями",
-                                            "Chats with new messages",
-                                        ),
-                                        "bots" => t("Диалоги с ботами", "Bot conversations"),
-                                        "muted" => t(
-                                            "Чаты с отключёнными уведомлениями",
-                                            "Chats with muted alerts",
-                                        ),
-                                        "dm" => t("Личные переписки", "One-to-one conversations"),
-                                        "groups" => t("Групповые переписки", "Group conversations"),
-                                        "channels" => t(
-                                            "Открытые и закрытые каналы",
-                                            "Public and private channels",
-                                        ),
-                                        _ => t("Категория Mattermost", "Mattermost category"),
-                                    };
-                                    let (r, b) = kit::line(ui, 48.);
-                                    icon(
-                                        ui,
-                                        m,
-                                        &s.chat,
-                                        f.icon,
-                                        r.left_center() + vec2(17., 0.),
-                                        acc_color(),
-                                    );
-                                    truncated(
-                                        ui,
-                                        r.min + vec2(40., 14.),
-                                        &f.title,
-                                        semibold(14.),
-                                        txt_color(),
-                                        r.width() - 82.,
-                                    );
-                                    truncated(
-                                        ui,
-                                        r.min + vec2(40., 33.),
-                                        tip,
-                                        font(12.),
-                                        dim_color(),
-                                        r.width() - 82.,
-                                    );
-                                    mark(
-                                        ui,
-                                        r.right_center() - vec2(18., 0.),
-                                        "plus",
-                                        18.,
-                                        acc_color(),
-                                    );
-                                    if f.key == "threads" {
-                                        qa_rect(ui, s, "qa_recommend_thread", r)
-                                    }
-                                    if b.on_hover_text(t("Добавить", "Add")).clicked() {
-                                        p.hidden.remove(&f.key);
-                                        p.enabled.insert(f.key.clone());
-                                    }
-                                }
-                            });
-                    },
-                );
-                qa_rect(ui, s, "qa_recommend", recommendations.header_response.rect);
+
                 let mine = ui.link(t("Оставить только мои папки", "Keep only my folders"));
                 qa_rect(ui, s, "qa_mine", mine.rect);
                 Popup::menu(&mine).show(|ui|{
@@ -1706,46 +2384,42 @@ impl App {
                 kit::scroll(
                     ctx,
                     "folders",
-                    if recommendations.fully_open() {
-                        467.
-                    } else {
-                        298.
-                    },
+300.,
                 )
-                .show_rows(ui, 40., shown.len(), |ui, range| {
+.scroll_source(egui::scroll_area::ScrollSource{drag:false,..Default::default()})
+                .show_rows(ui,40.,shown.len(),|ui,range|{
+                    let clip=ui.clip_rect().intersect(ui.max_rect());
+                    let pos=ctx.input(|i|i.pointer.interact_pos());
+                    let gap=ui.spacing().item_spacing.y;
+                    let top=ui.cursor().min.y-range.start as f32*(40.+gap);
                     for i in range {
                         let f = shown[i];
                         ui.push_id(&f.key, |ui| {
                             ui.horizontal(|ui| {
-                                let (r, drag) = ui.allocate_exact_size(
-                                    vec2(ui.available_width() - 92., 40.),
-                                    Sense::click_and_drag(),
-                                );
-                                if drag.hovered() || drag.dnd_hover_payload::<Tab>().is_some() {
-                                    ui.painter().rect_filled(r, 8, field_color());
-                                }
-                                mark(
-                                    ui,
-                                    r.left_center() + vec2(8., 0.),
-                                    "grip-vertical",
-                                    16.,
-                                    dim_color(),
-                                );
+let yes=movable(&f.key)&&!s.running("command")&&!s.running("categories");
+                            let (grip,h)=ui.allocate_exact_size(vec2(32.,40.),if yes{Sense::drag()}else{Sense::hover()});
+                            if yes{
+                                mark(ui,grip.center(),"grip-vertical",18.,if h.hovered(){acc_color()}else{dim_color()});
+                                if h.drag_started_by(PointerButton::Primary){nav.list_drag=Some(f.key.clone())}
+                                h.on_hover_cursor(CursorIcon::Grab);
+                            }
+                            let(r,drag)=ui.allocate_exact_size(vec2((ui.available_width()-92.).max(40.),40.),Sense::click());
+                            if drag.hovered()||nav.list_drag.as_ref()==Some(&f.key){ui.painter().rect_filled(r,8,field_color());}
                                 icon(
                                     ui,
                                     m,
                                     &s.chat,
                                     *p.icons.get(&f.key).unwrap_or(&f.icon),
-                                    r.left_center() + vec2(38., 0.),
+                                    r.left_center() + vec2(13., 0.),
                                     acc_color(),
                                 );
                                 truncated(
                                     ui,
-                                    r.left_center() + vec2(60., 0.),
+                                    r.left_center() + vec2(35., 0.),
                                     &f.title,
                                     font(15.),
                                     txt_color(),
-                                    r.width() - 106.,
+                                    (r.width()-71.).max(1.),
                                 );
                                 let n = if f.key == "threads" {
                                     s.chat.extra.tracked.len()
@@ -1759,17 +2433,14 @@ impl App {
                                     font(13.),
                                     dim_color(),
                                 );
-                                drag.dnd_set_drag_payload(Tab(f.key.clone()));
-                                if let Some(from) = drag.dnd_release_payload::<Tab>() {
-                                    reorder(&views, &s.chat, p, &from.0, &f.key, &mut cmd);
-                                }
+
                                 if drag.clicked()
                                     && let Some(smart) = p.smart.iter().find(|a| a.id == f.key)
                                 {
                                     nav.editor = Some(smart.clone());
                                 }
                                 drag.context_menu(|ui| {
-                                    folder_menu(ui, l, f, &s.chat, p, nav, m, &mut cmd)
+                                    folder_menu(ui, l, (f, &s.chat), p, nav, m, &mut cmd)
                                 });
                                 drag.on_hover_text(&f.title);
                                 if ui
@@ -1789,10 +2460,34 @@ impl App {
                                     }
                                 }
                                 let menu = tool(ui, "ellipsis", t("Ещё", "More"), 30.);
+                            if f.server.is_some_and(|j|s.chat.extra.categories[j].kind=="custom"){qa_rect(ui,s,"qa_folder_menu",menu.rect);qa_rect(ui,s,"qa_folder_grip",grip);}
+                            if i==2{qa_rect(ui,s,"qa_drop_top",grip);}
                                 Popup::menu(&menu)
-                                    .show(|ui| folder_menu(ui, l, f, &s.chat, p, nav, m, &mut cmd));
+                                    .show(|ui| folder_menu(ui, l, (f, &s.chat), p, nav, m, &mut cmd));
                             });
                         });
+                    }
+if !focused{nav.list_drag=None;}
+ if let Some(key)=nav.list_drag.clone(){
+                        let down=ctx.input(|i|i.pointer.primary_down());
+                        if let Some(mouse)=pos && let Some(from)=shown.iter().position(|f|f.key==key){
+                            let start=shown.iter().position(|f|movable(&f.key)).unwrap_or(0);
+                            let at=(((mouse.y-top)/(40.+gap)).round().max(0.) as usize).clamp(start,shown.len());
+                            if clip.contains(mouse){
+                                let y=(top+at as f32*(40.+gap)-gap*0.5).clamp(clip.top()+1.,clip.bottom().max(clip.top()+2.)-1.);
+                                ui.painter().line_segment([pos2(clip.left()+6.,y),pos2(clip.right()-6.,y)],Stroke::new(2_f32,acc_color()));
+                                if down && (mouse.y<clip.top()+24.||mouse.y>clip.bottom()-24.){ui.scroll_with_delta(vec2(0.,if mouse.y<clip.top()+24.{9.}else{-9.}));ctx.request_repaint();}
+                                if !down && focused && ctx.input(|i|i.pointer.primary_released()){
+                                    let to=drop_slot(start,at,from,shown.len());
+                                    if let Some(dst)=shown.get(to){reorder(&views,&s.chat,p,&key,&dst.key,&mut cmd)}
+                                }
+                            }
+                            if down{let (layer,card)=ghost(ctx,"list-folder",mouse,vec2(210.,40.));let f=shown[from];
+                                icon(&layer,m,&s.chat,*p.icons.get(&key).unwrap_or(&f.icon),card.left_center()+vec2(21.,0.),acc_color());
+                                truncated(&layer,card.left_center()+vec2(42.,0.),&f.title,semibold(14.),txt_color(),card.width()-53.);
+                                ctx.set_cursor_icon(CursorIcon::Grabbing);}
+                        }
+                        if !down{nav.list_drag=None;}
                     }
                 });
                 ui.separator();
@@ -1820,8 +2515,9 @@ impl App {
                 || modal.should_close()
                 || nav.category.is_some()
                 || nav.editor.is_some()
-                || cmd.is_some()
+                || (cmd.is_some() && !matches!(&cmd, Some(Command::Order(_))))
             {
+                nav.list_drag = None;
                 nav.manage = false
             }
         } else {
@@ -1849,10 +2545,27 @@ impl App {
             s.team(id);
             return;
         }
-        if s.chat.desk.page == Shelf::Chat && (!panel || w > 1060. || s.chat.lookup.active) {
+        if s.chat.desk.page == Shelf::Chat
+            && (!panel
+                || w > 1060.
+                || s.chat.lookup.active
+                || payload.is_some()
+                    && nav
+                        .hover
+                        .as_ref()
+                        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(450)))
+        {
+            if !over {
+                nav.hover = None;
+            }
+            let preview = nav
+                .hover
+                .as_ref()
+                .filter(|(_, t)| t.elapsed() >= Duration::from_millis(450))
+                .map(|(key, _)| key.clone());
             let f = list
                 .iter()
-                .find(|f| f.key == p.active)
+                .find(|f| &f.key == preview.as_ref().unwrap_or(&p.active))
                 .copied()
                 .unwrap_or_else(|| list.iter().find(|f| f.key == "all").copied().unwrap());
             let avatar = cfg.avatars && !s.chat.lookup.active;
@@ -1898,8 +2611,20 @@ impl App {
                             txt_color(),
                             r.width(),
                         );
-                        b.context_menu(|ui| folder_menu(ui, l, f, &s.chat, p, nav, m, &mut cmd));
+                        if f.key == "all" && p.hide_filed {
+                            mark(
+                                ui,
+                                r.right_center() - vec2(12., 0.),
+                                "list-filter",
+                                16.,
+                                acc_color(),
+                            );
+                            b.clone()
+                                .on_hover_text(t("Чаты из папок скрыты", "Filed chats hidden"));
+                        }
+                        b.context_menu(|ui| folder_menu(ui, l, (f, &s.chat), p, nav, m, &mut cmd));
                         let plus = tool(ui, "plus", t("Создать", "New"), 32.);
+                        qa_rect(ui, s, "qa_nav_plus", plus.rect);
                         Popup::menu(&plus).show(|ui| {
                             for (label, k) in [
                                 (t("Новый диалог", "New conversation"), Panel::People),
@@ -1914,8 +2639,9 @@ impl App {
                                     ui.close()
                                 }
                             }
-                            if ui.button(t("Создать категорию", "New category")).clicked()
-                            {
+                            let cat_btn = ui.button(t("Создать категорию", "New category"));
+                            qa_rect(ui, s, "qa_plus_cat", cat_btn.rect);
+                            if cat_btn.clicked() {
                                 nav.category = Some(Category::default());
                                 ui.close()
                             }
@@ -1933,7 +2659,33 @@ impl App {
                             Frame::NONE
                                 .inner_margin(Margin::symmetric(10, 4))
                                 .show(ui, |ui| {
-                                    lookup::field(ui, s, l, &mut self.focus);
+                                    ui.horizontal(|ui| {
+                                        let width = (ui.available_width()
+                                            - ui.spacing().item_spacing.x
+                                            - 34.)
+                                            .max(40.);
+                                        ui.allocate_ui_with_layout(
+                                            vec2(width, 36.),
+                                            Layout::top_down(Align::Min),
+                                            |ui| lookup::field(ui, s, l, &mut self.focus),
+                                        );
+                                        let b = tool(
+                                            ui,
+                                            "list-filter",
+                                            &format!(
+                                                "{} · {}",
+                                                t("Сортировка", "Sort"),
+                                                mode_name(l, p.mode(&f.key))
+                                            ),
+                                            34.,
+                                        );
+                                        qa_rect(ui, s, "qa_sort", b.rect);
+                                        Popup::menu(&b).show(|ui| {
+                                            sort_choices(
+                                                ui, l, &f.key, f.server, &f.items, &s.chat, p,
+                                            )
+                                        });
+                                    });
                                 });
                         } else {
                             ui.horizontal(|ui| {
@@ -1946,7 +2698,9 @@ impl App {
                                     .filter(|ch| nav.selected.contains(&ch.id))
                                     .map(|ch| ch.id.clone())
                                     .collect();
-                                move_menu(ui, l, &s.chat, p, &ids, &mut cmd);
+                                ui.menu_button(t("Действия", "Actions"), |ui| {
+                                    move_menu(ui, l, &s.chat, p, &ids, &mut cmd, &mut new_folder)
+                                });
                                 if tool(ui, "x", t("Отмена", "Cancel"), 26.).clicked() {
                                     nav.selected.clear()
                                 }
@@ -1954,12 +2708,16 @@ impl App {
                         }
                     }
                     ui.add_space(4.);
-                    if s.chat.lookup.active {
+                    if s.chat.lookup.active && preview.is_none() {
                         lookup::results(ui, s, l, m, cfg.link_cards);
                         return;
                     }
                     let c = &s.chat;
-                    let q = c.filter.trim().to_lowercase();
+                    let q = if preview.is_some() {
+                        String::new()
+                    } else {
+                        c.filter.trim().to_lowercase()
+                    };
                     let mut ids = if q.is_empty() {
                         f.items.clone()
                     } else {
@@ -1981,6 +2739,8 @@ impl App {
                         nav.held.clear()
                     }
                     if q.is_empty()
+                        && f.key != "all"
+                        && f.key != "unread"
                         && !nav.held.is_empty()
                         && let Some(i) = c.channels.iter().position(|ch| ch.id == nav.held)
                         && !ids.contains(&i)
@@ -1991,7 +2751,9 @@ impl App {
                     if ids.is_empty() && !avatar {
                         ui.vertical_centered(|ui| {
                             ui.add_space(28.);
-                            ui.label(small(if q.is_empty() {
+                            ui.label(small(if q.is_empty() && f.key == "unread" {
+                                t("Все сообщения прочитаны", "All messages read")
+                            } else if q.is_empty() {
                                 t("В папке пока нет чатов", "This folder is empty")
                             } else {
                                 t("Ничего не найдено", "No matches")
@@ -2000,23 +2762,101 @@ impl App {
                     }
                     let h = if cfg.compact_rows { 50. } else { 60. };
                     ui.spacing_mut().item_spacing.y = 0.;
-                    ScrollArea::vertical()
-                        .id_salt(("chat-rows", &c.team, &f.key, q.is_empty()))
-                        .auto_shrink([false, false])
-                        .show_rows(ui, h, ids.len(), |ui, range| {
+                    let anchor_id = ui.id().with((
+                        "chat-rows",
+                        &nav.scope,
+                        &f.key,
+                        q.is_empty(),
+                        p.mode(&f.key),
+                        h as i32,
+                    ));
+                    let mut area = ScrollArea::vertical().id_salt(anchor_id);
+                    if let Some((id, old, j)) = &nav.list_position
+                        && *id == anchor_id
+                        && q.is_empty()
+                        && payload.is_none()
+                        && let Some(mut state) = egui::scroll_area::State::load(
+                            ctx,
+                            ui.make_persistent_id(Id::new(anchor_id)),
+                        )
+                        && state.offset.y > 0.
+                        && let Some((i, j)) = nearest_anchor(c, &ids, old, *j)
+                        && i != j
+                    {
+                        state.offset.y = (state.offset.y + (i as f32 - j as f32) * h).max(0.);
+                        area = area.vertical_scroll_offset(state.offset.y);
+                    }
+                    let laid_out = area.auto_shrink([false, false]).show_rows(
+                        ui,
+                        h,
+                        ids.len(),
+                        |ui, range| {
                             for j in range {
                                 let ch = &c.channels[ids[j]];
+                                if !avatar {
+                                    visible_chats.push(ch.id.clone());
+                                }
                                 let selected = nav.selected.contains(&ch.id);
-                                let b =
-                                    row(ui, m, s, l, ch, p, selected, avatar, cfg.link_cards, h);
-                                if b.clicked() {
-                                    if ui.input(|i| i.modifiers.ctrl) || !nav.selected.is_empty() {
+                                let b = row(
+                                    ui,
+                                    m,
+                                    s,
+                                    l,
+                                    ch,
+                                    p,
+                                    selected,
+                                    avatar,
+                                    cfg.link_cards,
+                                    h,
+                                    f.key == "unread",
+                                );
+                                if b.clicked() && payload.is_none() && nav.drag.is_none() {
+                                    if ui.input(|i| i.modifiers.shift) {
+                                        let at = ids
+                                            .iter()
+                                            .position(|k| c.channels[*k].id == nav.anchor)
+                                            .or_else(|| {
+                                                ids.iter()
+                                                    .position(|k| c.channels[*k].id == c.current)
+                                            })
+                                            .unwrap_or(j);
+                                        if !ui.input(|i| i.modifiers.ctrl) {
+                                            nav.selected.clear();
+                                        }
+                                        nav.selected.extend(
+                                            ids[at.min(j)..=at.max(j)]
+                                                .iter()
+                                                .map(|k| c.channels[*k].id.clone()),
+                                        );
+                                        cfg.avatars = false;
+                                    } else if ui.input(|i| i.modifiers.ctrl)
+                                        || !nav.selected.is_empty()
+                                    {
+                                        nav.anchor = ch.id.clone();
                                         toggle(&mut nav.selected, &ch.id);
                                         cfg.avatars = false;
                                     } else {
+                                        nav.anchor = ch.id.clone();
                                         open = Some(ch.id.clone());
+                                        if f.key == "unread"
+                                            && q.is_empty()
+                                            && c.unread_count(ch) == 0
+                                        {
+                                            unread_root = c
+                                                .extra
+                                                .unread_topics()
+                                                .filter(|v| {
+                                                    v.post
+                                                        .as_ref()
+                                                        .is_some_and(|p| p.channel_id == ch.id)
+                                                })
+                                                .min_by_key(|v| {
+                                                    (v.unread_mentions == 0, v.last_reply_at)
+                                                })
+                                                .map(|v| v.id.clone());
+                                        }
                                         if q.is_empty()
-                                            && (matches!(f.key.as_str(), "unread" | "mention")
+                                            && (matches!(f.key.as_str(), "mention")
                                                 || f.key.starts_with("local-"))
                                         {
                                             nav.held = ch.id.clone()
@@ -2032,51 +2872,43 @@ impl App {
                                 } else {
                                     vec![ch.id.clone()]
                                 };
-                                b.dnd_set_drag_payload(Chats(group.clone()));
-                                if let Some(g) = b.dnd_hover_payload::<Chats>()
-                                    && !g.0.contains(&ch.id)
+                                Chats::begin(&b, c, group.clone(), None);
+                                if let Some(g) = payload.as_ref().filter(|g| {
+                                    g.2.is_none() && preview.is_none() && b.contains_pointer()
+                                }) && !g.0.contains(&ch.id)
                                     && q.is_empty()
-                                    && f.server
-                                        .is_none_or(|k| target(&c.extra.categories[k], c, &g.0))
+                                    && p.can_move(&f.key, &g.0, &ch.id)
                                 {
+                                    let below = ui
+                                        .ctx()
+                                        .pointer_interact_pos()
+                                        .is_some_and(|at| at.y > b.rect.center().y);
                                     ui.painter().hline(
                                         b.rect.x_range(),
-                                        b.rect.top(),
+                                        if below { b.rect.bottom() } else { b.rect.top() },
                                         Stroke::new(2_f32, acc_color()),
                                     );
                                     if b.dnd_release_payload::<Chats>().is_some() {
-                                        if let Some(k) = f.server {
-                                            cmd = Some(c.extra.moved_many(
-                                                &g.0,
-                                                &c.extra.categories[k].id,
-                                                Some(&ch.id),
-                                            ))
-                                        } else {
-                                            let mut order: Vec<_> = ids
-                                                .iter()
-                                                .map(|i| c.channels[*i].id.clone())
-                                                .filter(|v| !g.0.contains(v))
-                                                .collect();
-                                            let at = order
-                                                .iter()
-                                                .position(|v| v == &ch.id)
-                                                .unwrap_or(order.len());
-                                            order.splice(at..at, g.0.clone());
-                                            p.sort.insert(f.key.clone(), "manual".into());
-                                            p.manual.insert(f.key.clone(), order);
-                                        }
+                                        p.move_rows(&f.key, c, &ids, &g.0, &ch.id, below)
                                     }
                                 }
                                 b.context_menu(|ui| {
-                                    if ui
-                                        .button(if p.pins.contains(&ch.id) {
+                                    let pin = kit::command(
+                                        ui,
+                                        "pin",
+                                        if p.pins.contains(&ch.id) {
                                             t("Открепить", "Unpin")
                                         } else {
                                             t("Закрепить", "Pin")
-                                        })
-                                        .clicked()
-                                    {
-                                        toggle(&mut p.pins, &ch.id);
+                                        },
+                                        false,
+                                        false,
+                                    );
+                                    #[cfg(feature = "lab")]
+                                    ui.ctx()
+                                        .data_mut(|d| d.insert_temp(Id::new("qa_pin"), pin.rect));
+                                    if pin.clicked() {
+                                        p.pin(&ch.id);
                                         ui.close()
                                     }
                                     if ui
@@ -2113,52 +2945,64 @@ impl App {
                                             ui.close()
                                         }
                                     }
-                                    move_menu(ui, l, c, p, &group, &mut cmd);
-                                    let muted = bits(c, ch, false) & 64 != 0;
-                                    if ui
-                                        .button(if muted {
-                                            t("Включить уведомления", "Unmute")
-                                        } else {
-                                            t("Отключить уведомления", "Mute")
-                                        })
-                                        .clicked()
+                                    move_menu(ui, l, c, p, &group, &mut cmd, &mut new_folder);
+                                    if let Some(smart) = p.smart.iter_mut().find(|a| a.id == f.key)
+                                        && ui
+                                            .button(t(
+                                                "Исключить из фильтра",
+                                                "Exclude from filter",
+                                            ))
+                                            .clicked()
                                     {
-                                        cmd = Some(Command::Mute(ch.id.clone(), !muted));
-                                        ui.close()
+                                        for id in &group {
+                                            smart.include.remove(id);
+                                            smart.exclude.insert(id.clone());
+                                        }
+                                        ui.close();
                                     }
+
                                     if let Some(u) = ch.peer(&c.me.id)
                                         && ui.button(t("Профиль", "Profile")).clicked()
                                     {
                                         profile = Some(u.to_string());
                                         ui.close()
                                     }
-                                    if matches!(ch.kind.as_str(), "D" | "G")
-                                        && ui.button(t("Скрыть диалог", "Hide chat")).clicked()
-                                    {
-                                        let peer = ch.peer(&c.me.id);
-                                        cmd = Some(Command::Preference(
-                                            if peer.is_some() {
-                                                "direct_channel_show"
-                                            } else {
-                                                "group_channel_show"
-                                            }
-                                            .into(),
-                                            peer.unwrap_or(&ch.id).into(),
-                                            Some("false".into()),
-                                        ));
-                                        ui.close()
+                                    if let Some(a) = super::chats::leave_menu(ui, c, ch, l) {
+                                        cmd = Some(a)
                                     }
                                 });
                             }
-                        });
+                        },
+                    );
+                    let top = (laid_out.state.offset.y / h) as usize;
+                    nav.list_position = (laid_out.state.offset.y > 0.
+                        && top < ids.len()
+                        && q.is_empty())
+                    .then(|| {
+                        (
+                            anchor_id,
+                            ids[top..]
+                                .iter()
+                                .take(3)
+                                .map(|&i| c.channels[i].id.clone())
+                                .collect(),
+                            top,
+                        )
+                    });
                 });
+            s.fetch_previews(&visible_chats);
             if let Some(id) = open {
                 s.dismiss();
-                if id != s.chat.current || s.chat.parked_chat {
+                if id != s.chat.current || s.chat.parked_chat || s.chat.extra.context {
                     s.open(id)
+                } else {
+                    s.began_reading();
                 }
                 self.focus = true;
             }
+        }
+        if let Some(root) = unread_root {
+            s.thread(root);
         }
         if let Some(id) = profile {
             s.profile(&id)
@@ -2166,8 +3010,20 @@ impl App {
         if let Some(a) = panel_to {
             s.collection(a)
         }
-        if let Some(cat) = nav.category.take() {
-            s.chat.extra.category = Some(cat)
+        if let Some((person, key, local)) = transfer {
+            s.place_person(person, key, local)
+        }
+        if let Some(g) = Chats::current(ctx, &s.chat)
+            && ctx.input(|i| i.pointer.primary_down())
+        {
+            chip_preview(ctx, &g, m, &s.chat);
+        }
+        if let Some(cat) = new_folder.or_else(|| nav.category.take()) {
+            s.chat.extra.folder_person = new_person;
+            s.chat.extra.folder_partial = false;
+            s.chat.extra.folder_focus = true;
+            s.chat.extra.category = Some(cat);
+            s.error = None;
         }
         if let Some(Command::Order(ids)) = &cmd {
             let order = std::mem::replace(&mut p.order, before);
@@ -2188,6 +3044,11 @@ impl State {
     pub(super) fn clear_selection(&mut self) -> bool {
         !std::mem::take(&mut self.selected).is_empty()
     }
+    pub(super) fn show_folders(&mut self, recommended: bool, from: Option<usize>) {
+        self.manage = true;
+        self.recommended = recommended;
+        self.return_page = from;
+    }
     pub(super) fn modal(&self) -> bool {
         self.manage || self.editor.is_some()
     }
@@ -2195,6 +3056,41 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sidebar_quote_attachment_and_mention_text() {
+        let mut s = Controller::new(Default::default(), false);
+        s.isolated = true;
+        s.api = Some(matterflow::api::Api::new("https://chat.example.invalid").unwrap());
+        let mut post = Post {
+            message: "> https://chat.example.invalid/pl/aaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ..Default::default()
+        };
+        assert_eq!(post_snippet(&s, &post, Lang(false), true), "Цитата");
+        post.message.push_str("\n**hello**");
+        assert_eq!(post_snippet(&s, &post, Lang(true), true), "hello");
+        post.message = "@team_member".into();
+        assert_eq!(post_snippet(&s, &post, Lang(true), true), "@team_member");
+        post.message.clear();
+        for (mime, label) in [
+            ("audio/ogg", "Аудио"),
+            ("video/mp4", "Видео"),
+            ("image/png", "Фото"),
+            ("application/pdf", "Файл"),
+        ] {
+            post.metadata = Some(matterflow::model::Metadata {
+                files: Some(vec![FileInfo {
+                    mime_type: mime.into(),
+                    name: "file".into(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            });
+            assert_eq!(
+                post_snippet(&s, &post, Lang(false), true),
+                format!("{label} · file")
+            );
+        }
+    }
     fn chat() -> Chat {
         let mut c = Chat::default();
         for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
@@ -2240,7 +3136,7 @@ mod tests {
                 .map(|f| f.key)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(visible(&Prefs::default()), ["all", "x", "y"]);
+        assert_eq!(visible(&Prefs::default()), ["all", "unread", "x", "y"]);
         let mut p: Prefs = serde_json::from_str(
             r#"{"order":["all","","local-1",""],"icons":{"local-1":8},"hidden":["groups"]}"#,
         )
@@ -2255,10 +3151,64 @@ mod tests {
         assert!(!visible(&p).contains(&"groups".into()));
         p.mine(&c);
         let p: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
-        assert_eq!(visible(&p), ["all", "x", "local-1", "y"]);
+        assert_eq!(visible(&p), ["all", "unread", "x", "local-1", "y"]);
         assert_eq!(p.icons["local-1"], 8);
         assert_eq!(p.smart[0].any, 16);
         assert_eq!(p.smart[0].title, "Local");
+    }
+    #[test]
+    fn unread_and_filed_are_independent() {
+        let mut c = chat();
+        c.channels[1].last_post_at = 555;
+        let mut p: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(!p.hide_filed);
+        c.current = "b".into();
+        p.smart.push(Smart {
+            id: "local-1".into(),
+            any: 16,
+            ..Default::default()
+        });
+        assert_eq!(views(&c, Lang(false), &p)[0].items, [0, 1, 2]);
+        p.hide_filed = true;
+        let p: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert!(p.hide_filed);
+        let v = views(&c, Lang(false), &p);
+        assert!(v[0].items.is_empty());
+        assert_eq!(v[0].unread, 3);
+        assert_eq!(v[1].items, [0, 1, 2]);
+        assert_eq!(v[1].unread, 3);
+        c.extra.categories[1].channel_ids.push("b".into());
+        c.extra.categories[0].display_name = "Changed".into();
+        assert!(views(&c, Lang(false), &p)[0].items.is_empty());
+        c.extra.categories.remove(0);
+        assert_eq!(c.current, "b");
+        assert_eq!(views(&c, Lang(false), &p)[1].items, [0, 1, 2]);
+        assert_eq!(views(&c, Lang(false), &p)[0].items, [0]);
+        c.extra.categories[0].kind = "favorites".into();
+        assert_eq!(views(&c, Lang(false), &p)[0].items, [0, 1, 2]);
+        c.extra.crt = true;
+        c.members.values_mut().for_each(|m| m.mention_count = 0);
+        let root = Post {
+            channel_id: "a".into(),
+            ..Default::default()
+        };
+        for id in ["one", "two"] {
+            c.extra.tracked.push(matterflow::model::Thread {
+                id: id.into(),
+                post: Some(root.clone()),
+                participants: None,
+                last_reply_at: 123,
+                unread_replies: 5,
+                unread_mentions: 1,
+                reply_count: 5,
+            });
+        }
+        let v = views(&c, Lang(false), &p);
+        assert_eq!(v[1].unread, 1);
+        assert_eq!(v[0].unread, 1);
+        assert_eq!(v[1].items, [0]);
+        c.extra.tracked.clear();
+        assert!(views(&c, Lang(false), &p)[1].items.is_empty());
     }
     #[test]
     fn rule_priority_badges_and_roundtrip() {
@@ -2282,8 +3232,8 @@ mod tests {
         assert_eq!(get("local-1").items, [0]);
         assert_eq!(get("x").items, [0, 1]);
         assert_eq!(get("mention").items, [0]);
-        assert_eq!(get("all").unread, 6);
-        assert_eq!(get("unread").unread, 6);
+        assert_eq!(get("all").unread, 3);
+        assert_eq!(get("unread").unread, 3);
         assert!(get("all").mentioned);
     }
     #[test]
@@ -2302,6 +3252,136 @@ mod tests {
         assert!(matches!(c.extra.moved_many(&ids,"gone",None),Command::Move(x) if x.is_empty()));
     }
     #[test]
+    fn folder_boundaries_keep_hidden_categories_and_filters() {
+        let c = chat();
+        let mut p = Prefs::default();
+        let mut out = None;
+        p.apply_flags([true, true, false, true, false]);
+        assert_eq!(p.guide_flags(), [true, true, false, true, false]);
+        let folders = views(&c, Lang(false), &p);
+        assert_eq!(drop_slot(2, 0, 4, 5), 2);
+        assert_eq!(drop_slot(2, 5, 2, 5), 4);
+        reorder(&folders, &c, &mut p, "unread", "x", &mut out);
+        assert!(out.is_none());
+        reorder(&folders, &c, &mut p, "y", "x", &mut out);
+        let Some(Command::Order(ids)) = out else {
+            panic!()
+        };
+        assert_eq!(ids, ["y", "x"]);
+        assert_eq!(c.extra.categories[0].id, "x");
+        let p: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(p.guide_flags(), [true, true, false, true, false]);
+    }
+    #[test]
+    fn scroll_anchor_stays_with_neighbours_of_a_promoted_row() {
+        let c = chat();
+        let ids = ["b".to_string(), "c".to_string()];
+        assert_eq!(nearest_anchor(&c, &[1, 0, 2], &ids, 1), Some((2, 2)));
+        assert_eq!(nearest_anchor(&c, &[1, 2], &ids, 1), Some((0, 1)));
+        assert_eq!(nearest_anchor(&c, &[0], &ids, 1), None);
+    }
+    #[test]
+    fn explicit_sort_and_pin_migration() {
+        let mut c = chat();
+        for (i, ch) in c.channels.iter_mut().enumerate() {
+            ch.last_root_post_at = (i as i64 + 1) * 100
+        }
+        let mut p:Prefs=serde_json::from_str(r#"{"sort":{"all":"alpha","unread":"manual","x":"manual","local-1":"manual","y":"alpha"},"manual":{"local-1":["a","c","b"]},"pins":["a","b"]}"#).unwrap();
+        p.migrate(&c);
+        assert_eq!(p.mode("all"), "recent");
+        assert_eq!(p.mode("unread"), "recent");
+        assert_eq!(p.mode("local-1"), "recent");
+        assert_eq!(p.mode("x"), "manual");
+        assert_eq!(p.mode("y"), "alpha");
+        assert!(!p.can_move("all", &["a".into()], "c"));
+        let mut ids = [0, 1, 2];
+        sort_key("all", None, &c, &p, &mut ids);
+        assert_eq!(ids, [1, 0, 2]);
+        p.move_rows("all", &c, &ids, &["a".into()], "b", false);
+        sort_key("all", None, &c, &p, &mut ids);
+        assert_eq!(ids, [0, 1, 2]);
+        p.pin("a");
+        p.pin("b");
+        let pair = ["a".to_owned(), "b".into()];
+        p.move_rows("local-1", &c, &ids, &pair, "c", false);
+        assert_eq!(p.manual["local-1"], ["a", "c", "b"]);
+        p.sort.insert("local-1".into(), "manual".into());
+        p.move_rows("local-1", &c, &ids, &pair, "c", true);
+        let mut p: Prefs = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        p.migrate(&c);
+        sort_key("local-1", None, &c, &p, &mut ids);
+        assert_eq!(ids, [2, 0, 1]);
+        sort_key("all", None, &c, &p, &mut ids);
+        assert_eq!(ids, [2, 1, 0]);
+    }
+    #[test]
+    fn distinct_dialog_badges_follow_partial_and_remote_reads() {
+        let mut c = chat();
+        c.channels.clear();
+        c.members.clear();
+        for (i, n) in [2, 1, 1, 3, 2, 2].into_iter().enumerate() {
+            let id = i.to_string();
+            c.channels.push(Channel {
+                id: id.clone(),
+                total_msg_count: n,
+                kind: ["O", "G", "P", "D"][i % 4].into(),
+                ..Default::default()
+            });
+            c.members.insert(id, Membership::default());
+        }
+        c.channels.push(c.channels[0].clone());
+        c.filter = "no matches".into();
+        let check = |c: &Chat, n| {
+            let v = views(c, Lang(false), &Prefs::default());
+            assert_eq!(
+                (v[0].unread, v[1].unread, v[1].items.len()),
+                (n, n, n as usize)
+            );
+        };
+        check(&c, 6);
+        c.members.get_mut("0").unwrap().msg_count = 1;
+        check(&c, 6);
+        c.members.get_mut("0").unwrap().msg_count = 2;
+        check(&c, 5);
+        for m in c.members.values_mut() {
+            m.msg_count = 3
+        }
+        check(&c, 0);
+    }
+    #[test]
+    fn root_time_and_pin_order_survive_threads() {
+        let mut c = chat();
+        c.channels[0].last_root_post_at = 40;
+        c.channels[0].last_post_at = 999;
+        c.channels[1].last_root_post_at = 45;
+        c.channels[2].last_root_post_at = 52;
+        let mut p = Prefs::default();
+        let f = views(&c, Lang(false), &p);
+        for folder in f
+            .iter()
+            .filter(|v| matches!(v.key.as_str(), "all" | "unread" | "x"))
+        {
+            let mut ids = folder.items.clone();
+            sort(folder, &c, &p, &mut ids);
+            if folder.key == "x" {
+                assert_eq!(ids, [1, 0])
+            } else {
+                assert_eq!(ids, [2, 1, 0])
+            }
+        }
+        p.pins.insert("a".into());
+        let mut x = f[0].items.clone();
+        sort(&f[0], &c, &p, &mut x);
+        assert_eq!(x, [0, 2, 1]);
+        c.me.id = "self".into();
+        c.channels[0].name = "self__other".into();
+        c.channels[0].kind = "D".into();
+        for on in [true, false] {
+            c.inline_dm = on;
+            assert_eq!(c.row_time(&c.channels[0]), 999)
+        }
+    }
+    #[test]
     fn remote_reorder_survives_local_slots() {
         let mut c = chat();
         let p = Prefs {
@@ -2312,7 +3392,7 @@ mod tests {
         let f = views(&c, Lang(false), &p);
         assert_eq!(
             f.iter().take(3).map(|a| a.key.as_str()).collect::<Vec<_>>(),
-            ["y", "all", "x"]
+            ["y", "all", "unread"]
         );
     }
 }

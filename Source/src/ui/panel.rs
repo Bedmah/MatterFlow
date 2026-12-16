@@ -7,7 +7,150 @@ pub(super) fn status(l: Lang, key: &str) -> &'static str {
         "away" => l.t("Отошёл", "Away"),
         "offline" => l.t("Не в сети", "Offline"),
         "dnd" => l.t("Не беспокоить", "Do not disturb"),
+        "ooo" => l.t("Вне офиса", "Out of office"),
         _ => "",
+    }
+}
+fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
+    let raw = raw.trim();
+    let value = if login {
+        raw.trim_start_matches('@')
+    } else {
+        raw
+    };
+    if value.is_empty()
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+        || (!login && (!value.contains('@') || value.contains('*')))
+    {
+        return;
+    }
+    let label = if login {
+        format!("@{value}")
+    } else {
+        value.to_string()
+    };
+    let tip = if login {
+        l.t("Скопировать логин", "Copy username")
+    } else {
+        l.t("Скопировать почту", "Copy email")
+    };
+    let painter = ui.painter().clone();
+    let bg = painter.add(Shape::Noop);
+    let b = ui
+        .add(
+            Label::new(
+                RichText::new(&label)
+                    .size(if login { 13. } else { 14. })
+                    .color(acc_color()),
+            )
+            .wrap()
+            .selectable(true)
+            .sense(Sense::click_and_drag()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let id = b.id.with("copied");
+    if b.hovered() {
+        painter.set(
+            bg,
+            Shape::rect_filled(b.rect.expand(2.), 4, acc_color().gamma_multiply(0.13)),
+        );
+    }
+    if cfg!(feature = "lab") {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                Id::new(if login {
+                    "qa_login_value"
+                } else {
+                    "qa_email_value"
+                }),
+                b.rect,
+            )
+        });
+    }
+    let mut copy = b.clicked_by(PointerButton::Primary).then_some(value);
+    b.context_menu(|ui| {
+        if ui.button(tip).clicked() {
+            copy = Some(value);
+            ui.close();
+        }
+        if login {
+            let a = ui.button(l.t("Скопировать с @", "Copy with @"));
+            if cfg!(feature = "lab") {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("qa_with_at"), a.rect));
+            }
+            if a.clicked() {
+                copy = Some(label.as_str());
+                ui.close();
+            }
+        }
+    });
+    let now = ui.input(|i| i.time);
+    if let Some(v) = copy {
+        let ok = arboard::Clipboard::new()
+            .and_then(|mut c| c.set_text(v.to_owned()))
+            .is_ok();
+        ui.data_mut(|d| d.insert_temp(id, (now + 1.5, ok)));
+        ui.ctx().request_repaint();
+    }
+    if let Some((until, ok)) = ui
+        .data(|d| d.get_temp::<(f64, bool)>(id))
+        .filter(|v| v.0 > now)
+    {
+        let light = IS_LIGHT.get();
+        let (bg, fg) = match (ok, light) {
+            (true, true) => (
+                Color32::from_rgb(194, 244, 218),
+                Color32::from_rgb(9, 83, 56),
+            ),
+            (true, false) => (
+                Color32::from_rgb(16, 81, 59),
+                Color32::from_rgb(162, 248, 203),
+            ),
+            (false, _) => (bad_color(), Color32::WHITE),
+        };
+        let window = ui.ctx().content_rect().shrink(4.);
+        let width = if ok { 129. } else { 170. };
+        let at = b.rect.right_center() + vec2(width / 2. + 9., 0.);
+        let at = if at.x + width / 2. > ui.clip_rect().right() {
+            pos2(
+                (ui.clip_rect().right() - width / 2.).max(window.left() + width / 2.),
+                b.rect.top() - 16.,
+            )
+        } else {
+            at
+        };
+        let badge = Rect::from_center_size(
+            pos2(
+                at.x.clamp(window.left() + width / 2., window.right() - width / 2.),
+                at.y.max(window.top() + 14.),
+            ),
+            vec2(width, 28.),
+        );
+        let p = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, id));
+        p.rect_filled(badge, 9, bg);
+        if ok {
+            let a = badge.left_center() + vec2(12., 0.);
+            p.add(Shape::line(
+                vec![a, a + vec2(4., 4.), a + vec2(12., -4.)],
+                Stroke::new(1.9_f32, fg),
+            ));
+        }
+        p.text(
+            badge.center() + vec2(if ok { 10. } else { 0. }, 0.),
+            Align2::CENTER_CENTER,
+            if ok {
+                l.t("Скопировано", "Copied")
+            } else {
+                l.t("Ошибка копирования", "Could not copy")
+            },
+            semibold(13.),
+            fg,
+        );
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(until - now));
+    } else {
+        b.on_hover_text(tip);
     }
 }
 fn contact(ui: &mut Ui, label: &str, value: &str, l: Lang) {
@@ -38,7 +181,8 @@ impl App {
         let mut book = None;
         let mut check_call = false;
         let mut channel = None;
-        let draw_panel = |ui: &mut Ui| {
+        let mut chosen_width = self.dock.cfg.details_width;
+        let mut draw_panel = |ui: &mut Ui| {
             let caption = match &panel {
                 Panel::Search => t("Поиск", "Search"),
                 Panel::Thread(_) => t("Тред", "Thread"),
@@ -460,6 +604,13 @@ impl App {
                     Panel::Settings => {}
                     Panel::Profile(id) => {
                         if let Some(u) = c.users.get(id) {
+                            if let Some(ch) = c
+                                .channels
+                                .iter()
+                                .find(|v| v.kind == "D" && v.peer(&c.me.id) == Some(id.as_str()))
+                            {
+                                choices::notifications(ui, c, ch, l, false)
+                            }
                             ui.add_space(9.);
                             ui.vertical_centered(|ui| {
                                 let (rect, _) =
@@ -500,18 +651,13 @@ impl App {
                                 if let Some(raw) = u.original_spelling() {
                                     ui.label(small(raw));
                                 }
-                                ui.add(
-                                    Label::new(small(format!("@{}", u.username))).selectable(true),
-                                );
+                                copy_field(ui, l, &u.username, true);
                                 if let Some(key) = c.extra.presence.get(id) {
-                                    ui.colored_label(
-                                        if key == "online" {
-                                            ok_color()
-                                        } else {
-                                            acc_color()
-                                        },
-                                        status(l, key),
-                                    );
+                                    let (caption, exact) = super::status::line(c, u, l);
+                                    let r = ui.colored_label(super::status::color(key), caption);
+                                    if let Some(stamp) = exact {
+                                        r.on_hover_text(stamp);
+                                    }
                                 }
                                 if id != &c.me.id && {
                                     let b = ui.add(primary(t("Написать", "Message")));
@@ -526,7 +672,14 @@ impl App {
                                 }
                             });
                             contact(ui, t("Должность", "Position"), &u.position, l);
-                            contact(ui, "Email", &u.email, l);
+                            if !u.email.trim().is_empty()
+                                && u.email.contains('@')
+                                && !u.email.contains('*')
+                            {
+                                ui.add_space(5.);
+                                ui.label(small("Email"));
+                                copy_field(ui, l, &u.email, false);
+                            }
                             contact(ui, t("Никнейм", "Nickname"), &u.nickname, l);
                             let key = if u.timezone["useAutomaticTimezone"] == "true" {
                                 "automaticTimezone"
@@ -539,10 +692,14 @@ impl App {
                                 u.timezone[key].as_str().unwrap_or_default(),
                                 l,
                             );
-                            if ui
-                                .add(button(t("Копировать контакт", "Copy contact")))
-                                .clicked()
-                            {
+                            let contact_button =
+                                ui.add(button(t("Копировать контакт", "Copy contact")));
+                            if cfg!(feature = "lab") {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(Id::new("qa_contact"), contact_button.rect)
+                                });
+                            }
+                            if contact_button.clicked() {
                                 ctx.copy_text(format!(
                                     "{}  @{}  {}",
                                     u.title(),
@@ -651,6 +808,7 @@ impl App {
                     Panel::People | Panel::Info => {
                         let info = matches!(panel, Panel::Info);
                         if info && let Some(ch) = c.active() {
+                            choices::notifications(ui, c, ch, l, false);
                             ui.label(title(ch.title(&c.me.id, &c.users), 16.));
                             ui.label(&ch.header);
                             ui.label(small(&ch.purpose));
@@ -751,6 +909,7 @@ impl App {
                             action = Some(Action::Call(Command::Group(c.extra.group.clone())))
                         }
                         let current = c.active().cloned();
+                        let owner = nav::scope(c);
                         for (idx, u) in c.found.iter().enumerate() {
                             let selected = !info && idx == c.desk.people_cursor;
                             if selected {
@@ -772,6 +931,10 @@ impl App {
                             }
                             ui.push_id(&u.id, |ui| {
                                 let (r, row) = kit::line(ui, 48.);
+                                let row = row.interact(Sense::click_and_drag());
+                                if u.id != c.me.id {
+                                    nav::Chats::person(&row, &owner, u);
+                                }
                                 self.media.face(
                                     ui,
                                     r.left_center() + vec2(20., 0.),
@@ -992,7 +1155,9 @@ impl App {
                                             .sense(Sense::click_and_drag()),
                                     );
                                     rich::paint(ui, &r, &b, &mut self.media, &c.extra.emoji);
-                                    r.context_menu(|ui| feed::menu(ui, c, base, p, l, &mut action));
+                                    r.context_menu(|ui| {
+                                        feed::menu(ui, c, base, p, l, &mut action, &mut self.media)
+                                    });
                                     if let Some(url) = rich::link_at(ui, &r, &b) {
                                         action = Some(Action::Link(url))
                                     }
@@ -1032,12 +1197,25 @@ impl App {
             };
             scroll.show(ui, draw_rows);
         };
+        let max = (w * 0.39)
+            .clamp(245., 490.)
+            .min((ctx.available_rect().width() - 270.).max(235.));
+        let width = &mut chosen_width;
+        let size = if *width <= 0. {
+            (w * 0.285).clamp(298., 422.)
+        } else {
+            *width
+        };
         SidePanel::right("details")
-            .resizable(true)
-            .default_width((w * 0.285).clamp(298., 422.))
-            .width_range(235.0..=(w * 0.39).clamp(245., 490.))
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_width(size.clamp(235., max))
             .frame(Frame::NONE.fill(surface_color()).inner_margin(14))
-            .show(ctx, draw_panel);
+            .show(ctx, |ui| {
+                chats::grip(ui, width, 235., max, 0., true);
+                draw_panel(ui);
+            });
+        self.dock.cfg.details_width = chosen_width;
         if check_call {
             s.check_call()
         }
@@ -1078,7 +1256,20 @@ impl App {
             });
         } else if let Some(id) = s.chat.delete.clone() {
             kit::modal("delete").show(ctx, |ui| {
+                kit::sheet(ctx, ui, 380.);
                 ui.label(title(t("Удалить сообщение?", "Delete message?"), 18.));
+                if let Some(post) = s
+                    .chat
+                    .feed
+                    .posts
+                    .iter()
+                    .chain(&s.chat.results)
+                    .find(|p| p.id == id && !p.message.is_empty())
+                {
+                    kit::scroll(ctx, "delete_preview", 136.).show(ui, |ui| {
+                        rich::preview(ui, &post.message, &mut self.media, &s.chat.extra.emoji)
+                    });
+                }
                 ui.horizontal(|ui| {
                     if ui.add(button(t("Отмена", "Cancel"))).clicked() {
                         s.chat.delete = None
@@ -1128,7 +1319,7 @@ impl App {
                     images: false,
                     submit: Some(true),
                 }
-                .show(ui, body);
+                .show(ui, body, &mut self.media, &s.chat.extra.emoji);
                 if s.isolated {
                     ctx.data_mut(|d| d.insert_temp(Id::new("qa_edit_field"), out.response.rect));
                 }

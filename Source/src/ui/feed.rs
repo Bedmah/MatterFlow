@@ -94,9 +94,9 @@ pub(super) fn author_color(id: &str) -> Color32 {
 }
 pub(super) fn outgoing() -> Color32 {
     if IS_LIGHT.get() {
-        Color32::from_rgb(214, 234, 255)
+        Color32::from_rgb(202, 228, 255)
     } else {
-        Color32::from_rgb(32, 64, 100)
+        Color32::from_rgb(34, 69, 108)
     }
 }
 pub(super) fn membership(kind: &str) -> bool {
@@ -252,6 +252,8 @@ fn signature(p: &Post) -> (String, i64, u64) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     p.message.hash(&mut h);
+    p.reply_count.hash(&mut h);
+    p.root_id.hash(&mut h);
     p.props["attachments"].hash(&mut h);
     p.kind.hash(&mut h);
     for f in p.files() {
@@ -421,6 +423,7 @@ impl LayoutCache {
             && self.key.text == key.text
             && self.key.scope == key.scope
             && self.key.link_cards == key.link_cards
+            && self.key.inline_dm == key.inline_dm
         {
             std::mem::take(&mut self.rows)
                 .into_iter()
@@ -524,21 +527,21 @@ impl LayoutCache {
                 && files.iter().all(FileInfo::picture)
                 && text_size.y == 0.;
             let time = format!(
-                "{}{}{}",
+                "{}{}",
                 if p.edit_at > 0 {
-                    l.t("изм.  ", "edited  ")
+                    l.t("изм. ", "edited ")
                 } else {
                     ""
                 },
-                stamp(p.create_at, false),
-                if own && !p.id.is_empty() { "  ✓" } else { "" }
+                stamp(p.create_at, false)
             );
             let mw = ui
                 .painter()
                 .layout_no_wrap(time.clone(), font(META), dim_color())
                 .size()
                 .x
-                .ceil();
+                .ceil()
+                + if own && !p.id.is_empty() { 19. } else { 0. };
             let inline = files.is_empty() && text_size.y > 0. && last_line + mw + 10. <= cap;
             let base_width = text_size
                 .x
@@ -722,6 +725,9 @@ pub(super) fn quote_card(
     )
 }
 pub(super) enum Action {
+    Mention(String, bool),
+    GroupInfo(String),
+    HoverName(String),
     Photo,
     Remind(String, Option<i64>),
     Tracked(String, String),
@@ -735,6 +741,8 @@ pub(super) enum Action {
     Delete(String),
     React(String, String, bool),
     Pick(String),
+    QuickSettings,
+    Pin(String),
     Profile(String),
     View(Vec<FileInfo>, usize),
     Call(Command),
@@ -746,6 +754,9 @@ pub(super) enum Action {
 pub(super) fn handle(s: &mut Controller, a: Action) {
     match a {
         Action::Photo => s.photo(),
+        Action::Mention(name, direct) => s.follow_name(name, direct),
+        Action::GroupInfo(name) => s.show_group(name, false),
+        Action::HoverName(name) => s.hover_name(name),
         Action::Remind(post, when) => {
             if !s.running("reminder") {
                 s.chat.reminder_error = None;
@@ -782,7 +793,19 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
         Action::Open(id) => s.open(id),
         Action::Download(f) => s.download(f),
         Action::Reveal(id) => s.reveal(&id),
-        Action::Thread(id) => s.thread(id),
+        Action::Thread(id) => {
+            if let Some(ch) = s
+                .chat
+                .results
+                .iter()
+                .find(|p| p.id == id || p.root_id == id)
+                .map(|p| p.channel_id.clone())
+                .filter(|ch| ch != &s.chat.current)
+            {
+                s.open(ch);
+            }
+            s.thread(id)
+        }
         Action::Edit(id, text) => {
             s.chat.edit = if s.chat.pending_edit.as_ref().is_some_and(|p| p.0 == id) {
                 s.chat.pending_edit.take()
@@ -808,15 +831,14 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
         Action::Quoted(id) => s.quote_jump(id),
         Action::Jump(id) => s.jump(id),
         Action::Link(url) => {
-            let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
-            if url.strip_prefix(base).is_some_and(|s| s.starts_with('/'))
-                && let Some((_, pid)) = url.rsplit_once("/pl/")
-                && pid.len() == 26
-            {
-                s.jump(pid.into())
-            } else if rich::safe(&url) {
-                s.chat.extra.link = Some(url)
+            if rich::safe(&url) {
+                s.open_link(url)
             }
+        }
+        Action::Pin(name) => s.chat.quick.toggle(name),
+        Action::QuickSettings => {
+            s.collection(Panel::Settings);
+            s.chat.quick.setup = true;
         }
     }
 }
@@ -827,8 +849,155 @@ pub(super) fn menu(
     p: &Post,
     l: Lang,
     action: &mut Option<Action>,
+    m: &mut media::Media,
 ) {
     let t = |a, b| l.t(a, b);
+    let picks = c.quick.top(jiff::Timestamp::now().as_second());
+    let size = ((ui.ctx().content_rect().width() - 36.) / 8.).clamp(23., 34.);
+    let cols = if c.quick.favorites.len() > 5 { 8 } else { 7 };
+    let mut emit = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0., 3.);
+        let width = size * cols as f32;
+        ui.set_min_width(width);
+        let top = ui.cursor().min;
+        for (row, items) in [&picks, &c.quick.favorites].into_iter().enumerate() {
+            if row != 0 {
+                ui.separator();
+            }
+            let (line, _) = ui.allocate_exact_size(vec2(width, size), Sense::hover());
+            for index in 0..cols {
+                let empty = row == 1 && items.is_empty() && index == 1;
+                let right = index + 1 == cols;
+                if !right && index > items.len() && !empty {
+                    continue;
+                }
+                let rect = Rect::from_min_size(
+                    line.min + vec2(index as f32 * size, 0.),
+                    vec2(if empty { width - 2. * size } else { size }, size),
+                );
+                let b = ui.interact(
+                    rect,
+                    ui.id().with(("react-cell", &p.id, row, index)),
+                    Sense::click(),
+                );
+                let center = rect.center();
+                if empty || index == 0 || right {
+                    let label = if empty {
+                        t("Добавить в избранное", "Add favorites")
+                    } else if index == 0 {
+                        if row == 0 {
+                            t("Частые реакции", "Frequent reactions")
+                        } else {
+                            t("Избранные реакции", "Favorite reactions")
+                        }
+                    } else if row == 0 {
+                        t("Все реакции", "All reactions")
+                    } else {
+                        t("Настроить избранное", "Manage favorites")
+                    };
+                    if b.hovered() {
+                        ui.painter().rect_filled(rect.shrink(1.), 9, field_color());
+                    }
+                    if empty {
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            label,
+                            font(13.),
+                            acc_color(),
+                        );
+                    } else {
+                        let icon = if index == 0 {
+                            if row == 0 { "clock-3" } else { "star" }
+                        } else if row == 0 {
+                            "plus"
+                        } else {
+                            "sliders-horizontal"
+                        };
+                        let tint = if index == 0 && row == 1 {
+                            Color32::from_rgb(233, 169, 46)
+                        } else if b.hovered() || right && row == 0 {
+                            acc_color()
+                        } else {
+                            dim_color()
+                        };
+                        mark(ui, center, icon, 18., tint);
+                        if b.hovered() {
+                            let anchor = Rect::from_min_size(top, vec2(width, size * 2. + 15.));
+                            Tooltip::always_open(
+                                ui.ctx().clone(),
+                                ui.layer_id(),
+                                b.id.with("legend"),
+                                anchor,
+                            )
+                            .show(|ui| {
+                                ui.label(label);
+                            });
+                        }
+                    }
+                    if right && cfg!(feature = "lab") {
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                Id::new(if row == 0 { "qa_plus" } else { "qa_star" }),
+                                rect,
+                            )
+                        });
+                    }
+                    if index == 0 && row == 0 {
+                        continue;
+                    }
+                    if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        emit = Some(if row == 0 {
+                            Action::Pick(p.id.clone())
+                        } else if empty {
+                            Action::Pick("favorite/".into())
+                        } else {
+                            Action::QuickSettings
+                        });
+                    }
+                } else if let Some(name) = items.get(index - 1) {
+                    let own = p
+                        .reactions()
+                        .iter()
+                        .any(|r| r.user_id == c.me.id && r.emoji_name == *name);
+                    if own || b.hovered() {
+                        ui.painter().rect_filled(
+                            rect.shrink(1.),
+                            9,
+                            if own { selected_color() } else { field_color() },
+                        );
+                    }
+                    popup::glyph(ui, m, c, name, center, 21.);
+                    if own {
+                        ui.painter().circle_filled(
+                            rect.center_bottom() - vec2(0., 3.),
+                            1.8,
+                            acc_color(),
+                        );
+                    }
+                    if cfg!(feature = "lab") && index == 1 && row == 0 {
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(Id::new("qa_first"), rect));
+                    }
+                    if popup::pin_menu(&b, c, name, l) {
+                        emit = Some(Action::Pin(name.clone()));
+                    }
+                    if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        emit = Some(Action::React(p.id.clone(), name.clone(), own));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(choice) = emit {
+        if !matches!(choice, Action::Pin(_)) {
+            ui.close();
+        }
+        *action = Some(choice);
+    }
+
+    ui.separator();
     let mut item = |title: &str, choice: Action| {
         let b = ui.button(title);
         #[cfg(feature = "lab")]
@@ -860,10 +1029,7 @@ pub(super) fn menu(
             Action::Thread(root(p)),
         );
     }
-    item(
-        t("Добавить реакцию", "Add reaction"),
-        Action::Pick(p.id.clone()),
-    );
+
     item(
         if inline {
             t("Ответить", "Reply")
@@ -1687,6 +1853,7 @@ impl App {
         self.feed_view(ui, false)
     }
     pub(super) fn feed_view(&mut self, ui: &mut Ui, thread: bool) {
+        self.wall.feed(ui, &self.state, &self.dock.cfg, self.light);
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
@@ -1764,9 +1931,9 @@ impl App {
             })
         };
         let jump = if thread {
-            s.chat.thread_ui.jump.take()
+            s.chat.thread_ui.jump.clone()
         } else {
-            s.chat.extra.jump.take()
+            s.chat.extra.jump.clone()
         };
         if let Some(row) = jump
             .as_ref()
@@ -1774,6 +1941,13 @@ impl App {
         {
             let top = row.y + row.h - row.inner_h - row.footer_h;
             let target = top - (height - row.inner_h).max(0.) * 0.5;
+            if height > 1. && width > 1. {
+                if thread {
+                    s.chat.thread_ui.jump = None;
+                } else {
+                    s.chat.extra.jump = None;
+                }
+            }
             area = area
                 .stick_to_bottom(false)
                 .vertical_scroll_offset(target.clamp(0., (layout.height - height).max(0.)));
@@ -1795,7 +1969,9 @@ impl App {
             s.chat.go_end = false;
         }
         let mut latest = false;
+        let mut navigate = None;
         let mut visible = None;
+        let mut in_view = Vec::new();
         let mut action = None;
         let mut older = false;
         let wheel_up = ui.input(|i| i.smooth_scroll_delta.y > 0.);
@@ -1831,6 +2007,7 @@ impl App {
                 .map(|r| (r.signature.0.clone(), v.min.y - r.y));
             for row in layout.rows.iter().skip(first).take_while(|r| r.y < v.max.y) {
                 let p = &posts[row.index];
+                let mut on_name = false;
                 let top = origin.y + row.y;
                 let id = Id::new(("feed", base, &s.chat.me.id, thread, &p.channel_id, &p.id));
                 let mut lane = ui.new_child(UiBuilder::new().id(id).max_rect(place(
@@ -1883,9 +2060,12 @@ impl App {
                     let g = ui.fonts_mut(|f| f.layout_job(job));
                     let rect = Rect::from_center_size(pos2(mid, y + row.inner_h * 0.5), g.size());
                     ui.painter().galley(rect.min, g, dim_color());
-                    ui.interact(rect, id.with("event"), Sense::click())
-                        .on_hover_text(&p.message)
-                        .context_menu(|ui| menu(ui, &s.chat, base, p, l, &mut action));
+                    Popup::context_menu(
+                        &ui.interact(rect, id.with("event"), Sense::click())
+                            .on_hover_text(&p.message),
+                    )
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
                     continue;
                 }
                 let own = row.own && !classic;
@@ -1928,6 +2108,9 @@ impl App {
                     left + GUTTER + pulse * 8.
                 };
                 let bubble = place(x, y, w, row.inner_h);
+                if ui.clip_rect().intersect(bubble).height() >= (row.inner_h * 0.5).min(42.) {
+                    in_view.push(row.index);
+                }
                 let hit = place(left, y, right - left, row.inner_h);
                 let hot = ui.rect_contains_pointer(hit);
                 let mut corners = CornerRadius::same(RADIUS);
@@ -1947,7 +2130,7 @@ impl App {
                 } else if IS_LIGHT.get() {
                     surface_color()
                 } else {
-                    Color32::from_rgb(31, 42, 59)
+                    Color32::from_rgb(34, 46, 63)
                 };
                 if !row.bare && (!classic || hot) {
                     ui.painter().rect_filled(
@@ -1959,6 +2142,19 @@ impl App {
                         },
                         if classic { surface_color() } else { accent },
                     );
+                    if !classic {
+                        let edge = if IS_LIGHT.get() {
+                            Color32::from_black_alpha(20)
+                        } else {
+                            Color32::from_white_alpha(16)
+                        };
+                        ui.painter().rect_stroke(
+                            bubble,
+                            corners,
+                            Stroke::new(1.0 / ui.ctx().pixels_per_point(), edge),
+                            StrokeKind::Inside,
+                        );
+                    }
                 }
                 if let Some((alpha, glow)) = highlight {
                     let tint = if IS_LIGHT.get() { BLUE } else { acc_color() };
@@ -2107,6 +2303,18 @@ impl App {
                     // Use precisely the same wrap width for measurement, selection, links and icons.
                     // Acquire this frame's galley so an atlas rebuild cannot leave stale texture UVs.
                     let mut job = row.body.job.clone();
+                    for (range, name) in &row.body.mentions {
+                        if name.eq_ignore_ascii_case(&s.chat.me.username)
+                            && let Some((byte, _)) = job.text.char_indices().nth(range.start)
+                            && let Some(part) = job
+                                .sections
+                                .iter_mut()
+                                .find(|p| p.byte_range.contains(&byte))
+                        {
+                            part.format.color = Color32::WHITE;
+                            part.format.background = Color32::from_rgb(35, 110, 184);
+                        }
+                    }
                     if matched {
                         rich::highlight(&mut job, &s.chat.thread_ui.query)
                     }
@@ -2159,6 +2367,18 @@ impl App {
                         &mut self.media,
                         &s.chat.extra.emoji,
                     );
+                    if !row.body.mentions.is_empty() {
+                        on_name = mention_card(
+                            &r,
+                            id,
+                            &galley,
+                            &row.body,
+                            &s.chat,
+                            &mut self.media,
+                            l,
+                            &mut action,
+                        );
+                    }
                     if let Some(url) = rich::link_at(&text_ui, &r, &row.body) {
                         action = Some(Action::Link(url))
                     }
@@ -2213,7 +2433,10 @@ impl App {
                     bubble.bottom() - if classic || row.bare { 10. } else { 13. }
                 };
                 ui.painter().text(
-                    pos2(bubble.right() - PAD, meta_y),
+                    pos2(
+                        bubble.right() - PAD - if row.own && !p.id.is_empty() { 19. } else { 0. },
+                        meta_y,
+                    ),
                     Align2::RIGHT_CENTER,
                     meta,
                     font(META),
@@ -2228,12 +2451,44 @@ impl App {
                     },
                 );
                 if row.own && !p.id.is_empty() {
-                    ui.interact(
-                        place(bubble.right() - PAD - 17., meta_y - 8., 17., 16.),
-                        id.with("sent"),
-                        Sense::hover(),
-                    )
-                    .on_hover_text(t("Отправлено", "Sent"));
+                    use crate::controller::receipts::Mark;
+                    let mark = s.receipts.mark(&s.chat, p);
+                    let rect = place(bubble.right() - PAD - 18., meta_y - 9., 19., 18.);
+                    let col = if mark == Mark::Sent {
+                        dim_color()
+                    } else if IS_LIGHT.get() {
+                        Color32::from_rgb(14, 111, 200)
+                    } else {
+                        Color32::from_rgb(110, 200, 255)
+                    };
+                    let ink = Stroke::new(1.45_f32, col);
+                    let left = rect.center() - vec2(if mark == Mark::Sent { 5. } else { 7.5 }, 0.);
+                    let check = |at: Pos2| {
+                        ui.painter().add(Shape::line(
+                            vec![at, at + vec2(3., 3.), at + vec2(9.5, -4.)],
+                            ink,
+                        ))
+                    };
+                    check(left);
+                    if mark != Mark::Sent {
+                        check(left + vec2(5., 0.));
+                    }
+                    let hint = match mark {
+                        Mark::Sent => t("Отправлено", "Sent").to_owned(),
+                        Mark::Peer(e) => e.tooltip(!l.0).into(),
+                        Mark::Read => t("Прочитано", "Read").into(),
+                        Mark::Readers(_)
+                            if s.chat
+                                .channels
+                                .iter()
+                                .any(|ch| ch.id == p.channel_id && s.chat.peer_dialog(ch)) =>
+                        {
+                            t("Прочитано", "Read").into()
+                        }
+                        Mark::Readers(n) => format!("{} · {n}", t("Прочитали", "Read by")),
+                    };
+                    ui.interact(rect, id.with("sent"), Sense::hover())
+                        .on_hover_text(hint);
                 }
                 let tools = Rect::from_center_size(
                     pos2(
@@ -2247,12 +2502,16 @@ impl App {
                     Vec2::splat(26.),
                 );
                 let r = ui.interact(tools, id.with("menu"), Sense::click());
-                let secondary =
-                    ui.rect_contains_pointer(bubble) && ui.input(|i| i.pointer.secondary_clicked());
+                let secondary = !on_name
+                    && ui.rect_contains_pointer(bubble)
+                    && ui.input(|i| i.pointer.secondary_clicked());
                 let context = Popup::context_menu(&r)
                     .id(id.with("post_context"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .open_memory(secondary.then_some(SetOpenCommand::Bool(true)));
-                let open = egui::Popup::menu(&r).id(id.with("popup"));
+                let open = egui::Popup::menu(&r)
+                    .id(id.with("popup"))
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
                 if hot || r.has_focus() || open.is_open() || context.is_open() {
                     ui.painter().rect_filled(tools, 9, field_color());
                     mark(
@@ -2277,44 +2536,91 @@ impl App {
                         t("Действия с сообщением", "Message actions"),
                     )
                 });
-                context.show(|ui| menu(ui, &s.chat, base, p, l, &mut action));
-                open.show(|ui| menu(ui, &s.chat, base, p, l, &mut action));
+                context.show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
+                open.show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
             }
-            if v.height() >= 30.
-                && (v.max.y + 84. < layout.height || !thread && s.chat.extra.context)
-            {
-                let radius = (v.height() * 0.5 - 2.).min(19.);
-                let center = pos2(
-                    origin.x + width + 20.,
-                    origin.y + v.max.y - (v.height() * 0.5).min(31.),
-                );
-                let r = ui.interact(
-                    Rect::from_center_size(center, Vec2::splat(radius * 2.)),
-                    Id::new(("latest", &s.chat.dm_scope, thread, &s.chat.current)),
-                    Sense::click(),
-                );
-                ui.painter().circle_filled(
-                    center,
-                    radius,
-                    if r.hovered() {
-                        selected_color()
-                    } else {
-                        field_color()
-                    },
-                );
-                ui.painter()
-                    .circle_stroke(center, radius, Stroke::new(1_f32, line_color()));
-                mark(ui, center, "arrow-down", 20., acc_color());
-                if r.on_hover_text(t("К последнему сообщению", "Latest message"))
-                    .clicked()
-                {
-                    if !thread && s.chat.extra.context {
-                        latest = true;
+            if v.height() >= 42. {
+                let (mentions, missed) = s.chat.navigator.counts();
+                let mut y = origin.y + v.max.y - 31.;
+                for (kind, count, show, hint) in [
+                    (
+                        0,
+                        if thread {
+                            0
+                        } else {
+                            s.chat.extra.arrivals.len()
+                        },
+                        v.max.y + 84. < layout.height || !thread && s.chat.extra.context,
+                        t("К последнему сообщению", "Latest message"),
+                    ),
+                    (
+                        1,
+                        missed,
+                        !thread && missed > 0,
+                        t("К первому непрочитанному", "First unread message"),
+                    ),
+                    (
+                        2,
+                        mentions,
+                        !thread && mentions > 0,
+                        t("К следующему упоминанию", "Next unread mention"),
+                    ),
+                ] {
+                    let id = Id::new(("latest", &s.chat.dm_scope, thread, &s.chat.current, kind));
+                    let opacity = ui
+                        .ctx()
+                        .animate_bool_with_time(id.with("alpha"), show, 0.12);
+                    if opacity <= 0. || y < origin.y + v.min.y + 22. {
+                        continue;
                     }
-                    ui.scroll_to_rect(
-                        place(mid, origin.y + layout.height - 1., 1., 1.),
-                        Some(Align::Max),
+                    let center = pos2(origin.x + width + 20., y);
+                    let rect = Rect::from_center_size(center, Vec2::splat(38.));
+                    let r =
+                        ui.interact(rect, id, if show { Sense::click() } else { Sense::hover() });
+                    let mut child =
+                        ui.new_child(UiBuilder::new().id(id.with("glyph")).max_rect(rect));
+                    child.set_opacity(opacity);
+                    child.painter().circle_filled(
+                        center,
+                        19.,
+                        if r.hovered() {
+                            selected_color()
+                        } else {
+                            field_color()
+                        },
                     );
+                    child
+                        .painter()
+                        .circle_stroke(center, 19., Stroke::new(1_f32, line_color()));
+                    mark(
+                        &child,
+                        center,
+                        ["arrow-down", "inbox", "at-sign"][kind],
+                        20.,
+                        acc_color(),
+                    );
+                    if show && count > 0 {
+                        nav::badge(&child, center + vec2(20., -15.), count as i64, false, false);
+                    }
+                    qa_rect(ui, s, ["qa_latest", "qa_missed", "qa_mention"][kind], rect);
+                    if r.on_hover_text(hint)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                        && show
+                    {
+                        if kind == 0 {
+                            if !thread && s.chat.extra.context {
+                                latest = true;
+                            }
+                            ui.scroll_to_rect(
+                                place(mid, origin.y + layout.height - 1., 1., 1.),
+                                Some(Align::Max),
+                            );
+                        } else {
+                            navigate = Some(kind == 2);
+                        }
+                    }
+                    y -= 48. * opacity;
                 }
             }
         });
@@ -2324,7 +2630,17 @@ impl App {
             s.open(ch);
             return;
         }
-        if older
+        let ahead = !thread
+            && s.chat.extra.context
+            && !s.chat.loading
+            && jump.is_none()
+            && out.state.offset.y + out.inner_rect.height() + 130. >= out.content_size.y
+            && (ui.input(|i| i.smooth_scroll_delta.y < 0.)
+                || !layout.bottom
+                || out.content_size.y <= out.inner_rect.height());
+        if ahead {
+            s.newer()
+        } else if older
             || (out.state.offset.y < 12.
                 && layout.key.more
                 && wheel_up
@@ -2353,10 +2669,17 @@ impl App {
             }) {
                 s.chat.guard_read = false;
             }
-            if ui.ctx().input(|i| i.focused) && layout.bottom {
-                s.mark_read()
-            }
         }
+        let focused = ui.input(|i| i.focused && i.viewport().minimized != Some(true))
+            && !Popup::is_any_open(ui.ctx())
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+            && self.viewer.is_none()
+            && self.media.movie.is_none();
+        s.note_visible(thread, &in_view, focused);
+        if let Some(at) = navigate {
+            s.go_missed(at);
+        }
+        s.visible_posts(thread, &in_view, focused, layout.bottom);
         if let Some(a) = action {
             if let Some(root) = root {
                 thread_action(s, a, &root)
@@ -2398,6 +2721,7 @@ impl App {
             );
         let draw = |ui: &mut Ui| {
             let start_y = ui.cursor().top();
+            super::inbox::schedule_bar(ui, s, lang, root);
             let mut focus = if thread {
                 std::mem::take(&mut s.chat.thread_ui.editor_focus)
             } else {
@@ -2408,9 +2732,10 @@ impl App {
             } else {
                 s.chat.desk.preview
             };
-            if ctx
-                .pointer_latest_pos()
-                .is_some_and(|p| p.x >= ui.max_rect().left() && p.x <= ui.max_rect().right())
+            if !self.uploads.editing()
+                && ctx
+                    .pointer_latest_pos()
+                    .is_some_and(|p| p.x >= ui.max_rect().left() && p.x <= ui.max_rect().right())
             {
                 for path in ctx.input(|i| {
                     i.raw
@@ -2495,33 +2820,7 @@ impl App {
                     s.quote_jump(id)
                 }
             }
-            if let Some(files) = s.chat.attached.get_mut(&ch) {
-                let mut remove = None;
-                ScrollArea::vertical()
-                    .id_salt(("compose_files", &ch))
-                    .max_height((ctx.content_rect().height() * 0.16).max(38.))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for (i, f) in files.iter().enumerate() {
-                                if ui
-                                    .button(format!(
-                                        "{}   ×",
-                                        f.path.file_name().unwrap_or_default().to_string_lossy()
-                                    ))
-                                    .clicked()
-                                {
-                                    remove = Some(i)
-                                }
-                            }
-                        });
-                    });
-                if let Some(i) = remove {
-                    files.remove(i);
-                }
-                if files.is_empty() {
-                    s.chat.attached.remove(&ch);
-                }
-            }
+            let invalid_files = self.uploads.strip(ui, s, &ch, lang);
             if let Some(p) = s.chat.outbox.get(&ch)
                 && matches!(p.state, Delivery::Sending | Delivery::Retry)
                 && p.started.elapsed() < Duration::from_millis(380)
@@ -2592,6 +2891,9 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(390))
             }
             let locked = !valid
+                || invalid_files
+                || self.uploads.editing()
+                || s.running("clipboard")
                 || s.chat.outbox.contains_key(&ch)
                 || s.running(lane)
                 || s.running("worksave");
@@ -2605,9 +2907,11 @@ impl App {
             let scheduled = s.chat.enabled("ScheduledPosts");
             let synced = s.chat.enabled("AllowSyncedDrafts");
             let mut plan = None;
+            let mut queue = false;
             let ctrl = self.dock.cfg.ctrl_enter;
             let mut suggested = false;
             let mut accepted = false;
+            let planned = s.chat.desk.queue(&s.chat.current, root).count();
             let draft = s.chat.drafts.text(&ch);
             let token = draft
                 .split_whitespace()
@@ -2617,12 +2921,23 @@ impl App {
             if !draft.ends_with(char::is_whitespace) && token.starts_with(['@', '#']) {
                 let term = token[1..].to_lowercase();
                 let options: Vec<_> = if token.starts_with('@') {
-                    s.chat
+                    let mut names = s
+                        .chat
                         .users
                         .values()
-                        .filter(|u| u.username.contains(&term))
+                        .map(|u| u.username.as_str())
+                        .chain(s.chat.navigator.groups.keys().map(String::as_str))
+                        .chain(["channel", "here", "all"])
+                        .filter(|n| !n.is_empty() && n.contains(&term))
+                        .collect::<Vec<_>>();
+                    names.sort_unstable_by(|a, b| {
+                        (!a.starts_with(&term), *a).cmp(&(!b.starts_with(&term), *b))
+                    });
+                    names.dedup();
+                    names
+                        .into_iter()
                         .take(6)
-                        .map(|u| format!("@{}", u.username))
+                        .map(|name| format!("@{name}"))
                         .collect()
                 } else {
                     s.chat
@@ -2673,13 +2988,14 @@ impl App {
             } else {
                 t("Написать сообщение…", "Write a message…")
             };
-            if has_focus
-                && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::V))
+            if !self.uploads.editing() && paste::take(ui, has_focus)
+                || has_focus
+                    && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::V))
             {
                 paste = true
             }
             let snapshot = draft.clone();
-            let input = |ui: &mut Ui, draft: &mut String| {
+            let mut input = |ui: &mut Ui, draft: &mut String| {
                 let out = editor::Field {
                     id,
                     lang,
@@ -2689,7 +3005,13 @@ impl App {
                     images: true,
                     submit: (!accepted && !suggested).then_some(ctrl),
                 }
-                .with_room(ui, draft, budget - overhead);
+                .with_room(
+                    ui,
+                    draft,
+                    budget - overhead,
+                    &mut self.media,
+                    &s.chat.extra.emoji,
+                );
 
                 if s.isolated {
                     ui.ctx().data_mut(|d| {
@@ -2791,70 +3113,108 @@ impl App {
                                 };
                                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can, tip));
                                 let menu = |ui: &mut Ui| {
-                                    ui.set_min_width(210.);
-                                    if width < 285. {
-                                        if ui
-                                            .button(t("Прикрепить файлы", "Attach files"))
-                                            .clicked()
-                                        {
-                                            pick = !locked && !picking;
-                                            ui.close()
-                                        }
-                                        if ui.button(t("Эмодзи", "Emoji")).clicked() {
-                                            emoji = true;
-                                            ui.close()
-                                        }
-                                    }
+                                    ui.set_width(
+                                        279_f32
+                                            .min((ui.ctx().content_rect().width() - 36.).max(130.)),
+                                    );
+                                    let action = if scheduled {
+                                        t("Запланировать", "Schedule")
+                                    } else {
+                                        t("Доступность планирования", "Scheduling availability")
+                                    };
                                     if ui
-                                        .add_enabled(
-                                            can,
-                                            Button::new(if scheduled {
-                                                t("Запланировать…", "Schedule…")
-                                            } else {
-                                                t(
-                                                    "Проверить доступность планирования",
-                                                    "Scheduling availability",
-                                                )
-                                            }),
-                                        )
+                                        .add_enabled_ui(can, |ui| {
+                                            kit::command(ui, "calendar-clock", action, false, false)
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         plan = Some(true);
                                         ui.close();
                                     }
+                                    let label = format!(
+                                        "{}  ·  {planned}",
+                                        t("Запланированные в чате", "Scheduled in this chat")
+                                    );
+                                    if kit::command(ui, "list", &label, false, false).clicked() {
+                                        queue = true;
+                                        ui.close()
+                                    }
+                                    ui.separator();
                                     if synced
                                         && ui
-                                            .add_enabled(
-                                                can,
-                                                Button::new(t(
-                                                    "Сохранить черновик на сервере",
-                                                    "Save draft to server",
-                                                )),
-                                            )
+                                            .add_enabled_ui(can && !file, |ui| {
+                                                kit::command(
+                                                    ui,
+                                                    "file-text",
+                                                    t(
+                                                        "Сохранить черновик на сервере",
+                                                        "Save draft to server",
+                                                    ),
+                                                    false,
+                                                    false,
+                                                )
+                                            })
+                                            .inner
                                             .clicked()
                                     {
                                         plan = Some(false);
                                         ui.close();
                                     }
-                                    if ui
-                                        .button(t("Вставить изображение", "Paste image"))
+                                    if width < 285. {
+                                        if kit::command(
+                                            ui,
+                                            "paperclip",
+                                            t("Прикрепить файлы", "Attach files"),
+                                            false,
+                                            false,
+                                        )
                                         .clicked()
+                                        {
+                                            pick = !locked && !picking;
+                                            ui.close()
+                                        }
+                                        if kit::command(
+                                            ui,
+                                            "smile",
+                                            t("Эмодзи", "Emoji"),
+                                            false,
+                                            false,
+                                        )
+                                        .clicked()
+                                        {
+                                            emoji = true;
+                                            ui.close()
+                                        }
+                                    }
+                                    if kit::command(
+                                        ui,
+                                        "clipboard",
+                                        t("Вставить файл или изображение", "Paste file or image"),
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
                                     {
                                         paste = true;
-                                        ui.close();
+                                        ui.close()
                                     }
-                                    if ui
-                                        .checkbox(
-                                            if thread {
-                                                &mut s.chat.thread_ui.preview
-                                            } else {
-                                                &mut s.chat.desk.preview
-                                            },
-                                            t("Предпросмотр Markdown", "Markdown preview"),
-                                        )
-                                        .changed()
+                                    let toggle = if thread {
+                                        &mut s.chat.thread_ui.preview
+                                    } else {
+                                        &mut s.chat.desk.preview
+                                    };
+                                    if kit::command(
+                                        ui,
+                                        "eye",
+                                        t("Предпросмотр Markdown", "Markdown preview"),
+                                        false,
+                                        *toggle,
+                                    )
+                                    .clicked()
                                     {
-                                        ui.close();
+                                        *toggle = !*toggle;
+                                        ui.close()
                                     }
                                 };
                                 let options = tool(
@@ -2867,7 +3227,9 @@ impl App {
                                     t("Время отправки и редактор", "Send options and editor"),
                                     36.,
                                 );
-                                let open = options.clicked() || r.secondary_clicked();
+                                let open = options.clicked()
+                                    || r.secondary_clicked()
+                                    || options.secondary_clicked();
                                 Popup::menu(&options)
                                     .open_memory(open.then_some(SetOpenCommand::Bool(true)))
                                     .show(menu);
@@ -2902,6 +3264,9 @@ impl App {
                     );
                 });
             focus = false;
+            if queue {
+                s.show_queue(root);
+            }
             if let Some(scheduled) = plan {
                 s.error = None;
                 s.chat.plan(scheduled, root.into());
@@ -2918,7 +3283,7 @@ impl App {
                 s.chat.extra.picker = Some(format!("draft/{ch}"));
                 s.chat.extra.picker_query.clear()
             }
-            if paste {
+            if paste && !locked {
                 s.paste_image(ch.clone())
             }
             if send {
@@ -2959,6 +3324,127 @@ pub(super) fn thread_action(s: &mut Controller, a: Action, root: &str) {
         Action::Thread(_) => s.chat.thread_ui.editor_focus = true,
         other => handle(s, other),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mention_card(
+    r: &Response,
+    id: Id,
+    galley: &Galley,
+    body: &rich::Body,
+    c: &Chat,
+    m: &mut media::Media,
+    l: Lang,
+    choice: &mut Option<Action>,
+) -> bool {
+    let ctx = &r.ctx;
+    let t = |a, b| l.t(a, b);
+    let hit = r.hover_pos().and_then(|pos| {
+        let cursor = galley.cursor_from_pos(pos - r.rect.min);
+        let i = cursor.index;
+        body.mentions.iter().find(|(range, _)| {
+            range.contains(&i)
+                || range.end == i && galley.pos_from_cursor(cursor).left() >= pos.x - r.rect.min.x
+        })
+    });
+    let key = id.with(("at", c.drag_nonce));
+    let mut secondary = false;
+    if let Some((_, name)) = hit {
+        let scope = match name.as_str() {
+            "here" => Some(t(
+                "Участники канала, которые сейчас в сети",
+                "Channel members who are online",
+            )),
+            "channel" | "all" => Some(t("Все участники канала", "All channel members")),
+            _ => None,
+        };
+        if let Some(hint) = scope {
+            r.clone().on_hover_text(hint);
+            return true;
+        }
+        r.clone().on_hover_cursor(CursorIcon::PointingHand);
+        if let Some(group) = c.navigator.groups.get(name) {
+            r.clone()
+                .on_hover_text(format!("{} · @{}", group.display_name, name));
+            if r.clicked() {
+                *choice = Some(Action::GroupInfo(name.clone()));
+            }
+            return true;
+        }
+        let user = c
+            .users
+            .values()
+            .find(|u| u.username.eq_ignore_ascii_case(name));
+        if r.clicked() {
+            *choice = Some(if let Some(u) = user {
+                Action::Profile(u.id.clone())
+            } else {
+                Action::Mention(name.clone(), false)
+            });
+        }
+        if r.secondary_clicked() {
+            ctx.data_mut(|d| d.insert_temp(key, name.clone()));
+            secondary = true;
+        }
+        if !Popup::is_any_open(ctx) && !secondary {
+            r.clone().on_hover_ui(|ui| {
+                ui.set_max_width(290.);
+                if let Some(u) = user {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+                        m.face(ui, rect.center(), 20., u, c.extra.presence.get(&u.id));
+                        ui.vertical(|ui| {
+                            ui.label(title(u.title(), 15.));
+                            ui.label(small(format!("@{}", u.username)));
+                        });
+                    });
+                    let (line, exact) = super::status::line(c, u, l);
+                    ui.label(line);
+                    if let Some(when) = exact {
+                        ui.label(small(&when));
+                    }
+                    if matterflow::status::enabled(&c.extra.cfg)
+                        && let Some(v) = matterflow::status::Status::read(u, jiff::Timestamp::now())
+                    {
+                        ui.horizontal(|ui| {
+                            let (area, _) =
+                                ui.allocate_exact_size(Vec2::splat(20.), Sense::hover());
+                            popup::glyph(ui, m, c, &v.emoji, area.center(), 17.);
+                            ui.label(v.text);
+                        });
+                    }
+                } else {
+                    ui.label(format!("@{name}"));
+                    let last = key.with(name);
+                    if ctx
+                        .data(|d| d.get_temp::<std::time::Instant>(last))
+                        .is_none_or(|t| t.elapsed().as_secs() > 60)
+                    {
+                        ctx.data_mut(|d| d.insert_temp(last, std::time::Instant::now()));
+                        *choice = Some(Action::HoverName(name.clone()));
+                    }
+                    ui.label(small(t("Профиль пока недоступен", "Profile unavailable")));
+                }
+            });
+        }
+    }
+    if let Some(name) = ctx.data(|d| d.get_temp::<String>(key)) {
+        Popup::context_menu(r)
+            .id(key.with("actions"))
+            .open_memory(secondary.then_some(SetOpenCommand::Bool(true)))
+            .show(|ui| {
+                if ui.button(t("Написать", "Message")).clicked() {
+                    *choice = Some(Action::Mention(name.clone(), true));
+                }
+                if ui.button(t("Скопировать логин", "Copy username")).clicked() {
+                    ctx.copy_text(name.clone());
+                }
+                if ui.button(t("Открыть профиль", "Open profile")).clicked() {
+                    *choice = Some(Action::Mention(name, false));
+                }
+            });
+    }
+    hit.is_some()
 }
 #[cfg(test)]
 mod tests {
@@ -3143,7 +3629,7 @@ mod tests {
             let received = if light {
                 surface_color()
             } else {
-                Color32::from_rgb(31, 42, 59)
+                Color32::from_rgb(34, 46, 63)
             };
             for fg in [txt_color(), dim_color(), acc_color()] {
                 for bg in [surface_color(), bg_color(), received, field_color()] {

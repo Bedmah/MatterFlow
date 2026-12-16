@@ -5,7 +5,7 @@ impl App {
     pub(super) fn discussion_side(&mut self, ctx: &Context, w: f32) -> bool {
         if self.state.chat.thread_ui.detached {
             ctx.show_viewport_immediate(
-                ViewportId::from_hash_of("thread-window"),
+                ViewportId::from_hash_of(("thread-window", self.state.slot)),
                 ViewportBuilder::default()
                     .with_title(
                         self.lang
@@ -21,7 +21,11 @@ impl App {
                         sub.request_repaint_of(ViewportId::ROOT);
                         return;
                     }
-                    if !Popup::is_any_open(sub)
+                    if self.state.chat.desk.queue_view.is_none()
+                        && self.state.chat.desk.dialog.is_none()
+                        && !self.state.chat.extra.thread_picker
+                        && !self.uploads.editing()
+                        && !Popup::is_any_open(sub)
                         && sub.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
                     {
                         if self.state.chat.thread_ui.search {
@@ -31,9 +35,21 @@ impl App {
                         }
                         sub.request_repaint_of(ViewportId::ROOT);
                     }
+                    let opening = self.state.chat.extra.picker.is_none();
                     CentralPanel::default()
                         .frame(Frame::NONE.fill(bg_color()))
                         .show(sub, |ui| self.thread_content(ui, false));
+                    self.uploads.dialog(sub, &mut self.state, self.lang);
+                    self.scheduled_dialogs(sub, true);
+                    if opening && self.state.chat.extra.picker.is_some() {
+                        self.state.chat.extra.thread_picker = true;
+                    }
+                    if self.state.chat.extra.thread_picker {
+                        self.popups(sub);
+                        if self.state.chat.extra.picker.is_none() {
+                            self.state.chat.extra.thread_picker = false;
+                        }
+                    }
                 },
             );
             return false;
@@ -47,33 +63,18 @@ impl App {
             return true;
         }
         let max = (width - 324.).min(w * 0.61).max(325.);
-        let mut size = self.dock.cfg.thread_width.clamp(320., max);
-        let right = ctx.available_rect().right();
-        let id = Id::new("thread-grip");
-        if ctx.is_being_dragged(id)
-            && let Some(mouse) = ctx.pointer_interact_pos()
-        {
-            size = (right - mouse.x).clamp(320., max);
-            self.dock.cfg.thread_width = size
-        }
+        let size = self.dock.cfg.thread_width.clamp(320., max);
         let out = SidePanel::right("discussion-side")
             .resizable(false)
+            .show_separator_line(false)
             .exact_width(size)
-            .frame(Frame::NONE.fill(bg_color()))
+            .frame(Frame::NONE.fill(bg_color()).inner_margin(Margin {
+                left: 8,
+                ..Default::default()
+            }))
             .show(ctx, |ui| {
-                let left = ui.max_rect().left();
-                let rect = place(left, ui.max_rect().top(), 7., ui.max_rect().height());
+                chats::grip(ui, &mut self.dock.cfg.thread_width, 320., max, 400., true);
                 self.thread_content(ui, false);
-                let grip = ui
-                    .interact(rect, id, Sense::drag())
-                    .on_hover_cursor(CursorIcon::ResizeHorizontal);
-                if grip.hovered() || grip.dragged() {
-                    ui.painter().rect_filled(
-                        place(left, rect.top(), 2., rect.height()),
-                        0,
-                        acc_color(),
-                    );
-                }
             });
         if self.state.isolated {
             ctx.data_mut(|d| d.insert_temp(Id::new("qa_side"), out.response.rect));
@@ -331,16 +332,19 @@ impl App {
                     txt_color(),
                     r.width() - 48.,
                 );
-                b.context_menu(|ui| {
-                    feed::menu(
-                        ui,
-                        c,
-                        s.api.as_ref().map_or("", |a| &a.base),
-                        p,
-                        l,
-                        &mut action,
-                    )
-                });
+                Popup::context_menu(&b)
+                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        feed::menu(
+                            ui,
+                            c,
+                            s.api.as_ref().map_or("", |a| &a.base),
+                            p,
+                            l,
+                            &mut action,
+                            &mut self.media,
+                        )
+                    });
                 Some(
                     b.on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(t("Показать полностью", "Show more")),
@@ -394,8 +398,12 @@ impl App {
                         );
                         mark(ui, more.rect.center(), "ellipsis", 17., dim_color());
                         let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
-                        Popup::menu(&more).show(|ui| feed::menu(ui, c, base, p, l, &mut action));
-                        b.context_menu(|ui| feed::menu(ui, c, base, p, l, &mut action));
+                        Popup::menu(&more)
+                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| feed::menu(ui, c, base, p, l, &mut action, &mut self.media));
+                        Popup::context_menu(&b)
+                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| feed::menu(ui, c, base, p, l, &mut action, &mut self.media));
                         let mut area = ScrollArea::vertical().id_salt(("origin", &id));
                         if root_jump {
                             area = area.vertical_scroll_offset(0.);
@@ -553,6 +561,7 @@ impl App {
         }
         if matches!(&s.chat.panel,Panel::Thread(key) if key==&id) {
             if s.chat.results.len() == 1 && !s.running("panel") {
+                self.wall.feed(ui, s, &self.dock.cfg, self.light);
                 ui.centered_and_justified(|ui| {
                     ui.label(small(t("Начните обсуждение", "Start the discussion")))
                 });
@@ -573,12 +582,17 @@ impl App {
         let mut un = None;
         let mut read = None;
         let filter = &mut self.nav.discussion_filter;
+        let max = (ctx.available_rect().width() * 0.43).clamp(255., 450.);
         SidePanel::left("discussion-list")
-            .resizable(true)
-            .default_width(320.)
-            .width_range(244.0..=(ctx.available_rect().width() * 0.43).clamp(255., 450.))
-            .frame(Frame::NONE.fill(surface_color()))
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_width(self.dock.cfg.topics_width.clamp(244., max))
+            .frame(Frame::NONE.fill(surface_color()).inner_margin(Margin {
+                right: 8,
+                ..Default::default()
+            }))
             .show(ctx, |ui| {
+                chats::grip(ui, &mut self.dock.cfg.topics_width, 244., max, 320., false);
                 if s.chat.lookup.active {
                     lookup::field(ui, s, l, &mut self.focus);
                     lookup::results(ui, s, l, &mut self.media, self.dock.cfg.link_cards);

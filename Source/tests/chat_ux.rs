@@ -54,7 +54,11 @@ async fn reminder_delivery() {
     b.logout().await.unwrap();
     drop(a);
     drop(b);
-    tokio::time::sleep(std::time::Duration::from_secs(156)).await;
+    // Mattermost 12.1.1 schedules CheckPostReminders every five minutes.
+    // Keep both sessions logged out until the next complete server tick.
+    let after_due = n + 85;
+    let first_check = (after_due.div_euclid(300) + 1) * 300 + 4;
+    tokio::time::sleep(std::time::Duration::from_secs((first_check - n) as u64)).await;
     let (a, _) = Api::new(SITE)
         .unwrap()
         .login("flowanna", &pass, "")

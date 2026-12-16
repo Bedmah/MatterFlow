@@ -142,22 +142,46 @@ fn track(ui: &Ui, at: Pos2, on: bool) {
     );
 }
 pub fn toggle(ui: &mut Ui, v: &mut bool, name: &str) -> Response {
-    let (r, mut b) = line(ui, 36.);
+    toggle_label(ui, v, name, false)
+}
+pub(super) fn wrapped_toggle(ui: &mut Ui, v: &mut bool, name: &str) -> Response {
+    toggle_label(ui, v, name, true)
+}
+fn toggle_label(ui: &mut Ui, v: &mut bool, name: &str, wrap: bool) -> Response {
+    let label = wrap.then(|| {
+        ui.painter().layout(
+            name.to_owned(),
+            font(15.),
+            txt_color(),
+            (ui.available_width() - 56.).max(60.),
+        )
+    });
+    let height = label.as_ref().map_or(36., |g| (g.size().y + 10.).max(36.));
+    let (r, mut b) = line(ui, height);
     if b.clicked() {
         *v = !*v;
         b.mark_changed()
     }
     b.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *v, name));
-    truncated(
-        ui,
-        r.left_center() + vec2(4., 0.),
-        name,
-        font(15.),
-        txt_color(),
-        r.width() - 54.,
-    );
     track(ui, r.right_center() - vec2(22., 0.), *v);
-    b.on_hover_text(name)
+    if let Some(g) = label {
+        ui.painter().galley(
+            r.left_center() + vec2(4., -g.size().y * 0.5),
+            g,
+            txt_color(),
+        );
+        b
+    } else {
+        truncated(
+            ui,
+            r.left_center() + vec2(4., 0.),
+            name,
+            font(15.),
+            txt_color(),
+            r.width() - 54.,
+        );
+        b.on_hover_text(name)
+    }
 }
 pub fn switch(ui: &mut Ui, on: bool) -> Response {
     let (r, b) = ui.allocate_exact_size(vec2(38., 32.), Sense::click());
@@ -258,4 +282,66 @@ pub fn choice(ui: &mut Ui, selected: bool, label: &str) -> Response {
         WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, label)
     });
     b.on_hover_text(label)
+}
+
+pub fn submenu(ui: &mut Ui, ico: &str, label: &str, show: impl FnOnce(&mut Ui)) {
+    let b = command(ui, ico, label, false, false);
+    mark(
+        ui,
+        b.rect.right_center() - vec2(12., 0.),
+        "chevron-right",
+        15.,
+        dim_color(),
+    );
+    egui::containers::menu::SubMenu::new().show(ui, &b, show);
+}
+pub fn command(ui: &mut Ui, ico: &str, label: &str, danger: bool, checked: bool) -> Response {
+    let (r, b) = line(ui, 33.);
+    mark(
+        ui,
+        r.left_center() + vec2(16., 0.),
+        ico,
+        17.,
+        if danger { bad_color() } else { dim_color() },
+    );
+    truncated(
+        ui,
+        r.left_center() + vec2(35., 0.),
+        label,
+        font(14.),
+        if danger { bad_color() } else { txt_color() },
+        (r.width() - if checked { 62. } else { 38. }).max(1.),
+    );
+    if checked {
+        mark(
+            ui,
+            r.right_center() - vec2(14., 0.),
+            "check",
+            16.,
+            acc_color(),
+        )
+    }
+    b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    b
+}
+pub fn setting(ui: &mut Ui, ico: &str, label: &str, sub: &str, value: &mut bool) -> Response {
+    let w = (ui.available_width() - 88.).max(40.);
+    let a = ui.painter().layout(label.into(), font(15.), txt_color(), w);
+    let b = (!sub.is_empty()).then(|| ui.painter().layout(sub.into(), font(13.), dim_color(), w));
+    let h = a.size().y + b.as_ref().map_or(0., |b| b.size().y + 2.);
+    let (r, mut resp) = line(ui, (h + 12.).max(40.));
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed()
+    }
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
+    let pos = r.left_center() + vec2(34., -h * 0.5);
+    mark(ui, r.left_center() + vec2(14., 0.), ico, 18., acc_color());
+    track(ui, r.right_center() - vec2(22., 0.), *value);
+    if let Some(b) = b {
+        ui.painter()
+            .galley(pos + vec2(0., a.size().y + 2.), b, dim_color());
+    }
+    ui.painter().galley(pos, a, txt_color());
+    resp
 }

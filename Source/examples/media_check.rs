@@ -140,6 +140,8 @@ impl eframe::App for Lab {
     }
 }
 fn main() -> eframe::Result {
+    // Compile-check the desktop entry points without binding this fixture to the installed client.
+    let _ = (ui::paste_hook, ui::protocol::launch);
     eframe::run_native(
         "MatterFlow Media QA",
         eframe::NativeOptions {

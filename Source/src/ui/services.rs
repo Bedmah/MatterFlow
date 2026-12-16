@@ -1,6 +1,9 @@
 //! Shared navigation and explicit service lifetimes. No browser work at construction.
 use super::*;
+#[path = "native.rs"]
+mod native;
 use express::{Express, Phase};
+use native::{Native, NativePrefs};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -9,6 +12,7 @@ use std::time::Instant;
 pub enum Page {
     #[default]
     Mattermost,
+    Native(u8),
     Express,
     Instance(u64),
     Settings,
@@ -21,15 +25,26 @@ impl Page {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub(super) wallpapers: HashMap<String, wallpaper::Style>,
+    pub(super) local_overlays: HashMap<String, wallpaper::Style>,
+    pub quick: HashMap<String, crate::controller::quick::Quick>,
+    pub(crate) native: std::collections::BTreeMap<u8, NativePrefs>,
+    pub mm_name: String,
+    pub sharing: HashSet<String>,
     pub accounts: Vec<Account>,
     pub flat_dms: HashSet<String>,
     pub chat_setup: HashSet<String>,
+    pub setup_stamp: String,
+    pub deferred_folders: bool,
+    pub setup_skip: bool,
     pub link_cards: bool,
     pub list_width: f32,
     pub order: Vec<Page>,
     migrated: bool,
     floats: HashSet<Page>,
     pub thread_width: f32,
+    pub details_width: f32,
+    pub topics_width: f32,
     pub names: u8,
     names_chosen: bool,
     pub transliterate: bool,
@@ -69,18 +84,50 @@ pub struct Prefs {
     m_rect: Option<[f32; 4]>,
     m_max: bool,
 }
+impl Prefs {
+    pub(crate) fn sync_quick(&mut self, s: &mut Controller) {
+        let q = &mut s.chat.quick;
+        if s.chat.dm_scope.is_empty() || q.loaded && !q.dirty {
+            return;
+        }
+        let id = format!("{}-{}", s.slot, s.chat.dm_scope);
+        if !q.loaded {
+            if let Some(saved) = self.quick.get(&id) {
+                q.favorites.clone_from(&saved.favorites);
+                q.history.clone_from(&saved.history);
+                q.favorites.truncate(6);
+                q.history.truncate(64);
+            }
+            q.loaded = true;
+        }
+        if std::mem::take(&mut q.dirty) {
+            self.quick.insert(id, q.clone());
+        }
+    }
+}
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            wallpapers: Default::default(),
+            local_overlays: Default::default(),
+            quick: Default::default(),
             accounts: vec![],
+            native: Default::default(),
+            mm_name: String::new(),
+            sharing: HashSet::new(),
             flat_dms: HashSet::new(),
             chat_setup: HashSet::new(),
+            setup_stamp: String::new(),
+            deferred_folders: false,
+            setup_skip: false,
             link_cards: true,
             list_width: 0.,
             order: vec![],
             migrated: false,
             floats: HashSet::new(),
             thread_width: 400.,
+            details_width: 0.,
+            topics_width: 320.,
             names: 1,
             names_chosen: false,
             transliterate: false,
@@ -106,7 +153,7 @@ impl Default for Prefs {
             x_background: true,
             x_notify: true,
             x_sound: 2,
-            private: true,
+            private: false,
             preview_mode: None,
             locked_mode: 2,
             shortcuts: true,
@@ -159,12 +206,15 @@ impl Account {
 }
 #[derive(Clone, Copy)]
 enum Confirm {
-    Logout,
-    Erase,
+    Logout(Page),
+    Erase(Page),
     Web(Page),
     Remove(Page),
 }
 pub struct Services {
+    pub(crate) natives: HashMap<Page, Box<Native>>,
+    mm_settings: Page,
+    focus_account: Option<Page>,
     pub(crate) welcome: bool,
     pub(super) setup_url: Option<String>,
     pub(super) setup_error: bool,
@@ -186,6 +236,10 @@ pub struct Services {
     settings: Page,
     pub(super) settings_section: usize,
     edit: Option<Account>,
+    details: bool,
+    drafts: HashMap<Page, Account>,
+    new_draft: Option<Account>,
+    quick_back: Option<(Page, Page)>,
     adding: bool,
     shortcut: Option<usize>,
     pub(super) lab: bool,
@@ -193,6 +247,18 @@ pub struct Services {
 impl Services {
     pub fn new(mut cfg: Prefs, lab: bool) -> Self {
         let lab = cfg!(any(test, feature = "lab")) && lab;
+        // 0.1.1 stores Some(level) for every explicit choice, including the default.
+        for (key, value) in cfg
+            .wallpapers
+            .iter_mut()
+            .chain(cfg.local_overlays.iter_mut())
+        {
+            value.migrate(key.ends_with("-1"));
+        }
+        if cfg.preview_mode.is_none() {
+            cfg.private = false;
+            cfg.preview_mode = Some(0);
+        }
         if !cfg.names_chosen && cfg.names == 0 {
             cfg.names = 1
         }
@@ -240,9 +306,17 @@ impl Services {
             true
         });
         let mut seen = HashSet::new();
-        cfg.order
-            .retain(|p| (*p == Page::Mattermost || webs.contains_key(p)) && seen.insert(*p));
-        for p in std::iter::once(Page::Mattermost).chain(cfg.accounts.iter().map(|a| a.id)) {
+        cfg.native.retain(|i, _| *i < 8);
+        cfg.order.retain(|p| {
+            (*p == Page::Mattermost
+                || matches!(p,Page::Native(i) if cfg.native.contains_key(i))
+                || webs.contains_key(p))
+                && seen.insert(*p)
+        });
+        for p in std::iter::once(Page::Mattermost)
+            .chain(cfg.accounts.iter().map(|a| a.id))
+            .chain(cfg.native.keys().copied().map(Page::Native))
+        {
             if seen.insert(p) {
                 cfg.order.push(p)
             }
@@ -254,7 +328,11 @@ impl Services {
                     .iter()
                     .any(|a| a.id == p && a.enabled && a.auto)
             } else {
-                p == Page::Mattermost && mm_started
+                if let Page::Native(i) = p {
+                    cfg.native.get(&i).is_some_and(|a| a.enabled && a.auto)
+                } else {
+                    p == Page::Mattermost && mm_started
+                }
             }
         };
         let detached: HashSet<_> = cfg
@@ -267,7 +345,10 @@ impl Services {
             .chain(cfg.order.iter().copied())
             .find(|p| restoring(*p) && !detached.contains(p))
             .unwrap_or(Page::Settings);
-        let welcome = !lab && !cfg.accounts.iter().any(|a| a.enabled) && (!cfg.mm || cfg.mm_auto);
+        let welcome = !lab
+            && cfg.native.is_empty()
+            && !cfg.accounts.iter().any(|a| a.enabled)
+            && (!cfg.mm || cfg.mm_auto);
         let settings = cfg.accounts.first().map_or(Page::Mattermost, |a| a.id);
         Self {
             cfg,
@@ -283,6 +364,9 @@ impl Services {
             focus_mm: false,
             mm_focused: false,
             mm_initial: true,
+            natives: Default::default(),
+            mm_settings: Page::Mattermost,
+            focus_account: None,
             return_to: page,
             drag: None,
             confirm: None,
@@ -291,6 +375,10 @@ impl Services {
             settings,
             settings_section: 0,
             edit: None,
+            details: false,
+            drafts: HashMap::new(),
+            new_draft: None,
+            quick_back: None,
             adding: false,
             shortcut: None,
             lab,
@@ -303,6 +391,12 @@ impl Services {
         w
     }
     pub fn name(&self, p: Page) -> &str {
+        if let Page::Native(i) = p {
+            return self.cfg.native.get(&i).map_or("Mattermost", |a| &a.name);
+        }
+        if p == Page::Mattermost && !self.cfg.mm_name.trim().is_empty() {
+            return &self.cfg.mm_name;
+        }
         self.cfg
             .accounts
             .iter()
@@ -349,6 +443,19 @@ impl Services {
             self.mm_started = true
         }
     }
+    fn park_edit(&mut self) {
+        if let Some(edit) = self.edit.take() {
+            if self.adding {
+                self.new_draft = Some(edit)
+            } else if self.cfg.accounts.iter().any(|a| {
+                a.id == edit.id
+                    && (a.name != edit.name || a.url != edit.url || a.trusted != edit.trusted)
+            }) {
+                self.drafts.insert(edit.id, edit);
+            }
+        }
+        self.adding = false;
+    }
     pub fn select(&mut self, ctx: &Context, s: &mut Controller, p: Page) {
         if p.web() && !self.webs.contains_key(&p) {
             return;
@@ -373,7 +480,22 @@ impl Services {
             self.ask_background = Some(old);
         }
         match p {
+            Page::Native(i) => {
+                let Some(a) = self.cfg.native.get_mut(&i) else {
+                    return;
+                };
+                a.enabled = true;
+                if let Some(n) = self.natives.get_mut(&p) {
+                    n.started = true;
+                    if n.state.paused {
+                        n.state.resume_native();
+                    }
+                }
+                self.focus_account = Some(p);
+                self.mm_settings = p;
+            }
             Page::Mattermost => {
+                self.mm_settings = p;
                 self.mm_on(s);
                 self.focus_mm = true
             }
@@ -381,11 +503,19 @@ impl Services {
                 if old != p {
                     self.return_to = old;
                 }
-                if old.web() {
-                    self.settings = old;
-                    self.settings_section = 1;
-                    self.edit = None;
-                    self.adding = false;
+                if matches!(old, Page::Mattermost | Page::Native(_)) {
+                    self.mm_settings = old;
+                }
+                if old != p {
+                    self.details = false;
+                    if old.web() && self.settings_section != 4 && self.settings_section != 5 {
+                        self.park_edit();
+                        self.settings = old;
+                        self.settings_section = 1;
+                        self.edit = self.drafts.remove(&old);
+                    } else if !old.web() && self.settings_section <= 1 {
+                        self.settings_section = 0;
+                    }
                 }
             }
             _ => {
@@ -415,7 +545,9 @@ impl Services {
                     && if p.web() {
                         self.webs[p].active()
                     } else {
-                        self.mm_started
+                        self.natives
+                            .get(p)
+                            .map_or(*p == Page::Mattermost && self.mm_started, |n| n.started)
                     }
             })
             .unwrap_or(Page::Settings)
@@ -424,7 +556,9 @@ impl Services {
         if p == Page::Settings || p.web() && !self.webs.contains_key(&p) {
             return;
         }
-        if p == Page::Mattermost {
+        if let Some(n) = self.natives.get_mut(&p) {
+            n.initial = true;
+        } else if p == Page::Mattermost {
             self.mm_initial = true
         }
         if self.detached.remove(&p) {
@@ -459,8 +593,9 @@ impl Services {
     fn update(&mut self, ctx: &Context, s: &mut Controller, desktop: &mut desktop::Desktop) {
         let mut closed = vec![];
         let mut key = self.shortcut.take();
+        let tabs = self.tabs(s);
         let keys = if self.cfg.shortcuts {
-            self.cfg.order.len().min(9)
+            tabs.len().min(9)
         } else {
             0
         };
@@ -515,7 +650,7 @@ impl Services {
         if let Some(next) = desktop
             .switch
             .take()
-            .or_else(|| key.and_then(|k| self.cfg.order.get(k).copied()))
+            .or_else(|| key.and_then(|k| tabs.get(k).copied()))
         {
             if !self.detached.contains(&next) {
                 express::platform::activate(desktop.hwnd)
@@ -525,6 +660,15 @@ impl Services {
             if next == Page::Settings {
                 self.settings_section = section;
             }
+        }
+        if self
+            .focus_account
+            .is_some_and(|p| !self.detached.contains(&p))
+        {
+            if self.focus_account == Some(self.page) && !desktop.hwnd.is_null() {
+                express::platform::activate(desktop.hwnd)
+            }
+            self.focus_account = None;
         }
         if self.focus_mm && !self.detached.contains(&Page::Mattermost) {
             if self.page == Page::Mattermost && !desktop.hwnd.is_null() {
@@ -580,7 +724,8 @@ impl Services {
             s.resume_native()
         }
         if self.page != Page::Settings {
-            self.cfg.last_instance = matches!(self.page, Page::Instance(_)).then_some(self.page);
+            self.cfg.last_instance =
+                matches!(self.page, Page::Instance(_) | Page::Native(_)).then_some(self.page);
             self.cfg.tab = if self.cfg.last_instance.is_some() {
                 Page::Mattermost
             } else {
@@ -639,13 +784,16 @@ fn service_tab(
     compact: bool,
     label: &str,
 ) -> Response {
-    let w = if compact {
-        if web { 72. } else { 44. }
-    } else if web {
-        (84. + label.chars().count() as f32 * 7.).min(220.)
+    let base = if compact {
+        if label == "eXpress" || label == "Mattermost" {
+            50.
+        } else {
+            (62. + label.chars().count() as f32 * 6.5).min(146.)
+        }
     } else {
-        152.
-    } + if badge.is_some() { 38. } else { 0. };
+        (78. + label.chars().count() as f32 * 8.).clamp(144., 252.)
+    };
+    let w = base + if badge.is_some() { 38. } else { 0. };
     let (r, out) = ui.allocate_exact_size(
         vec2(w, if compact { 28. } else { 36. }),
         Sense::click_and_drag(),
@@ -667,28 +815,23 @@ fn service_tab(
     }
     let c = pos2(r.left() + 19., r.center().y);
     icons::logo_service(ui, c, web, compact);
-    if compact && web {
-        p.text(
-            c + vec2(23., 0.),
-            Align2::CENTER_CENTER,
-            label.split(' ').next().unwrap_or(""),
-            semibold(13.),
-            txt_color(),
-        );
-    }
-    if !compact {
+    if !compact || base > 50. {
         truncated(
             ui,
-            c + vec2(21., -1.),
+            c + vec2(20., -1.),
             label,
-            semibold(14.),
+            semibold(if compact { 12. } else { 14. }),
             if active { txt_color() } else { dim_color() },
-            w - if badge.is_some() { 101. } else { 63. },
+            base - 57.,
         );
     }
-    let dot = pos2(r.right() - if compact { 6. } else { 13. }, c.y);
+    let dot = pos2(r.right() - if compact { 10. } else { 13. }, c.y);
     p.circle_filled(dot, 3.5, if connected { ok_color() } else { dim_color() });
     if let Some(n) = badge {
+        if n == "•" {
+            p.circle_filled(pos2(c.x + 12., r.top() + 7.), 4., acc_color());
+            return out;
+        }
         p.text(
             dot - vec2(25., 1.),
             Align2::CENTER_CENTER,
@@ -698,6 +841,13 @@ fn service_tab(
         );
     }
     out
+}
+fn window_title(page: Page) -> String {
+    if let Page::Native(i) = page {
+        format!("Mattermost  ·  MatterFlow  {}", (b'A' + i) as char)
+    } else {
+        "Mattermost  ·  MatterFlow".into()
+    }
 }
 fn amount(n: i64) -> Option<String> {
     (n > 0).then(|| {
@@ -733,15 +883,8 @@ impl App {
         let mut disable = None;
         let mut reconnect = None;
         let mut remove = None;
-        let compact = d.cfg.strip == 2
-            || d.cfg.strip == 1
-                && d.cfg
-                    .accounts
-                    .iter()
-                    .filter(|a| a.enabled || d.webs[&a.id].active())
-                    .count()
-                    + usize::from(d.cfg.mm)
-                    <= 1;
+        let tabs = d.tabs(s);
+        let compact = d.cfg.strip == 2 || d.cfg.strip == 1 && tabs.len() <= 1;
         let height = if compact { 32. } else { 44. };
         let bar = (height * ctx.pixels_per_point()).round() as i32;
         let nav = if d.page == Page::Settings {
@@ -760,14 +903,19 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(4., 4.);
                 ui.horizontal_centered(|ui| {
                     let icon_only = compact || ui.available_width() < 790.;
-                    let reserve = if d.cfg.strip == 2 || self.upgrade.available().is_none() {
+                    let reserve = if self.upgrade.available().is_none() {
                         0.
                     } else if icon_only {
                         52.
                     } else {
                         192.
                     };
-                    let width = (ui.available_width() - 44. - reserve).max(60.);
+                    let side = if compact { 28. } else { 36. };
+                    let room = ui.available_width() - reserve;
+                    let full_tools = room >= 3. * (side + 4.) + 85.;
+                    let width =
+                        (room - (side + 4.) * if full_tools { 3. } else { 2. } - 4.).max(1.);
+                    ui.style_mut().always_scroll_the_only_direction = true;
                     ScrollArea::horizontal()
                         .id_salt("service-strip")
                         .max_width(width)
@@ -781,35 +929,28 @@ impl App {
                             ui.horizontal(|ui| {
                                 let mut hit = None;
                                 let mut from = None;
-                                for (idx, &p) in d.cfg.order.iter().enumerate() {
-                                    if compact && p != nav && (nav != Page::Settings || idx != 0) {
+                                for (key_idx, &p) in tabs.iter().enumerate() {
+                                    let Some(idx) = d.cfg.order.iter().position(|v| *v == p) else {
                                         continue;
-                                    }
+                                    };
                                     let w = d.webs.get(&p);
+                                    let native = d.controller(s, p);
                                     let count = if let Some(w) = w {
-                                        w.unread
-                                            .and_then(|n| amount(n as i64))
-                                            .or_else(|| w.activity.then(|| "•".into()))
+                                        match w.unread {
+                                            Some(v) => amount(v as i64),
+                                            None => w.activity.then(|| "•".to_string()),
+                                        }
                                     } else {
-                                        amount(self.desktop.count)
+                                        native.and_then(|s| amount(Services::count(s)))
                                     };
-                                    let connected = w.map_or(s.chat.online && !s.paused, |w| {
-                                        w.loaded && matches!(w.phase, Phase::Unknown | Phase::Ready)
-                                    });
-                                    let label = if p.web() {
-                                        format!(
-                                            "{} · {}",
-                                            d.cfg
-                                                .accounts
-                                                .iter()
-                                                .position(|a| a.id == p)
-                                                .unwrap_or(0)
-                                                + 1,
-                                            d.name(p)
-                                        )
-                                    } else {
-                                        d.name(p).into()
-                                    };
+                                    let connected = w.map_or_else(
+                                        || native.is_some_and(|v| v.chat.online && !v.paused),
+                                        |w| {
+                                            w.loaded
+                                                && matches!(w.phase, Phase::Unknown | Phase::Ready)
+                                        },
+                                    );
+                                    let label = d.label(p);
                                     let r = service_tab(
                                         ui,
                                         d.page == p,
@@ -819,21 +960,23 @@ impl App {
                                         compact,
                                         &label,
                                     );
+                                    let key = Id::new("last-nav");
+                                    let position =
+                                        (p, idx, width.round() as i32, compact, tabs.len());
                                     if d.page == p
-                                        && ui
-                                            .ctx()
-                                            .data(|a| a.get_temp::<Page>(Id::new("last-nav")))
-                                            != Some(p)
+                                        && ctx.data(|a| {
+                                            a.get_temp::<(Page, usize, i32, bool, usize)>(key)
+                                        }) != Some(position)
                                     {
                                         r.scroll_to_me(None);
-                                        ui.ctx()
-                                            .data_mut(|a| a.insert_temp(Id::new("last-nav"), p));
+                                        ctx.data_mut(|a| a.insert_temp(key, position));
                                     }
                                     qa_rect(
                                         ui,
                                         s,
                                         match p {
                                             Page::Mattermost => "mm_tab",
+                                            Page::Native(_) => "mm_extra_tab",
                                             Page::Express => "x_tab",
                                             _ => "office_tab",
                                         },
@@ -859,34 +1002,6 @@ impl App {
                                     }
                                     let menu = |ui: &mut Ui| {
                                         ui.set_min_width(210.);
-                                        if compact {
-                                            for &service in &d.cfg.order {
-                                                if ui
-                                                    .selectable_label(
-                                                        service == d.page,
-                                                        if service.web() {
-                                                            format!(
-                                                                "{} · {}",
-                                                                d.cfg
-                                                                    .accounts
-                                                                    .iter()
-                                                                    .position(|a| a.id == service)
-                                                                    .unwrap_or(0)
-                                                                    + 1,
-                                                                d.name(service)
-                                                            )
-                                                        } else {
-                                                            d.name(service).into()
-                                                        },
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    switch = Some(service);
-                                                    ui.close()
-                                                }
-                                            }
-                                            ui.separator();
-                                        }
                                         let mut item = |name: &str| {
                                             if ui.button(name).clicked() {
                                                 ui.close();
@@ -932,16 +1047,12 @@ impl App {
                                             remove = Some(p)
                                         }
                                     };
-                                    if compact {
-                                        Popup::menu(&r).show(menu);
-                                    } else {
-                                        r.context_menu(menu);
-                                        if r.clicked() {
-                                            switch = Some(p)
-                                        }
+                                    r.context_menu(menu);
+                                    if r.clicked() {
+                                        switch = Some(p)
                                     }
-                                    let key = if d.cfg.shortcuts && idx < 9 {
-                                        format!("   Ctrl+{}", idx + 1)
+                                    let key = if d.cfg.shortcuts && key_idx < 9 {
+                                        format!("   Ctrl+{}", key_idx + 1)
                                     } else {
                                         String::new()
                                     };
@@ -961,7 +1072,7 @@ impl App {
                             if d.page == Page::Settings {
                                 "x"
                             } else {
-                                "settings-2"
+                                "settings"
                             },
                             t(
                                 "Настройки сервисов · ПКМ для меню трея",
@@ -976,9 +1087,81 @@ impl App {
                         {
                             self.desktop.system_menu()
                         }
+                        if full_tools {
+                            let b = tool(
+                                ui,
+                                "support",
+                                t(
+                                    "Поддержка разработчика • @bebmah",
+                                    "Developer support • @bebmah",
+                                ),
+                                side,
+                            );
+                            qa_rect(ui, s, "qa_support", b.rect);
+                            if b.clicked() {
+                                ui.ctx()
+                                    .open_url(egui::OpenUrl::new_tab(super::settings::SUPPORT_URL));
+                            }
+                        }
+                        let tip = t("Удобства", "Convenience");
+                        let mut quick = false;
+                        if full_tools {
+                            let b = tool(ui, "sliders-horizontal", tip, side);
+                            qa_rect(ui, s, "qa_quick_top", b.rect);
+                            quick = b.clicked();
+                        } else {
+                            let b = tool(ui, "ellipsis", t("Ещё", "More"), side);
+                            Popup::menu(&b).show(|ui| {
+                                ui.set_width(220.);
+                                if kit::command(ui, "sliders-horizontal", tip, false, false)
+                                    .clicked()
+                                {
+                                    quick = true;
+                                    ui.close()
+                                }
+                                if kit::command(
+                                    ui,
+                                    "life-buoy",
+                                    t("Поддержка · @bebmah", "Support · @bebmah"),
+                                    false,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                        super::settings::SUPPORT_URL,
+                                    ));
+                                    ui.close()
+                                }
+                            });
+                        }
+                        if quick {
+                            let page = std::iter::once(nav)
+                                .chain(d.cfg.order.iter().copied())
+                                .find(|p| {
+                                    !p.web()
+                                        && !d.detached.contains(p)
+                                        && d.controller(s, *p)
+                                            .is_some_and(|v| v.api.is_some() && !v.paused)
+                                });
+                            if let Some(page) = page {
+                                let source = d.page;
+                                if let Some(v) = d.controller_mut(s, page) {
+                                    if !matches!(v.chat.panel, Panel::Settings) {
+                                        v.collection(Panel::Settings);
+                                    }
+                                    v.chat.quick.setup = true;
+                                }
+                                d.quick_back = (source != page).then_some((page, source));
+                                switch = Some(page);
+                            } else {
+                                switch = Some(Page::Settings);
+                                d.settings_section = 5;
+                            }
+                        }
                         if reserve > 0. && self.upgrade.header(ui, lang, s, icon_only) {
                             switch = Some(Page::Settings);
-                            d.settings_section = 2;
+                            d.settings_section = 4;
                         }
                         if gear.clicked() {
                             switch = Some(if d.page == Page::Settings {
@@ -1011,7 +1194,7 @@ impl App {
             let host = if p.web() {
                 d.webs.get(&p).and_then(|w| w.host())
             } else {
-                express::platform::native_host()
+                express::platform::account_host(&window_title(p))
             };
             if express::platform::drag(host) {
                 ctx.request_repaint_after(Duration::from_millis(12))
@@ -1044,9 +1227,13 @@ impl App {
         if let Some(p) = edit.or(remove) {
             d.select(ctx, s, Page::Settings);
             d.settings_section = usize::from(p.web());
+            if !p.web() {
+                d.mm_settings = p;
+            }
             d.settings = p;
-            d.edit = None;
-            d.adding = false;
+            d.park_edit();
+            d.edit = d.drafts.remove(&p);
+            d.details = true;
             if remove.is_some() {
                 d.confirm = Some(Confirm::Remove(p))
             }
@@ -1054,14 +1241,7 @@ impl App {
         if let Some(p) = disable {
             if p.web() {
                 d.disable(p)
-            } else if s.suspend_native() {
-                d.cfg.mm = false;
-                d.mm_started = false;
-                d.detached.remove(&p);
-                if d.page == p {
-                    d.page = d.fallback()
-                }
-            } else {
+            } else if !d.off(s, p) {
                 d.select(ctx, s, Page::Settings);
                 d.error = Some("Завершите вход или отправку.")
             }
@@ -1070,18 +1250,40 @@ impl App {
             if p.web() {
                 d.open_web(ctx, p, false)
             } else {
-                s.suspend_native();
+                if let Some(n) = d.controller_mut(s, p) {
+                    n.suspend_native();
+                }
             }
             d.select(ctx, s, p)
         }
         d.apply_visibility(ctx, s, &mut self.desktop);
         match d.page {
-            Page::Mattermost => self.native_panel(ctx),
+            p @ (Page::Mattermost | Page::Native(_)) => self.render_account(ctx, p, false),
             Page::Settings => self.service_settings(ctx),
             _ => self.web_backdrop(ctx),
         }
-        if self.dock.detached.contains(&Page::Mattermost) {
-            self.detached_mm(ctx)
+        if let Some((origin, back)) = self.dock.quick_back {
+            if self.dock.page != origin {
+                self.dock.quick_back = None;
+            } else if self
+                .dock
+                .controller(&self.state, origin)
+                .is_none_or(|v| !matches!(v.chat.panel, Panel::Settings))
+            {
+                self.dock.quick_back = None;
+                self.dock.select(ctx, &mut self.state, back);
+            }
+        }
+        let floats: Vec<_> = self
+            .dock
+            .cfg
+            .order
+            .iter()
+            .copied()
+            .filter(|p| !p.web() && self.dock.detached.contains(p))
+            .collect();
+        for p in floats {
+            self.render_account(ctx, p, true)
         }
         let d = &mut self.dock;
         if let Some(p) = d.ask_background {
@@ -1159,14 +1361,20 @@ impl App {
             }
         }
     }
-    fn detached_mm(&mut self, ctx: &Context) {
-        let id = ViewportId::from_hash_of("mattermost-window");
+    fn detached_mm(&mut self, ctx: &Context, page: Page) {
+        let id = ViewportId::from_hash_of(("mattermost-window", page));
         let mut builder = ViewportBuilder::default()
-            .with_title("Mattermost  ·  MatterFlow")
+            .with_title(window_title(page))
             .with_min_inner_size([700., 510.]);
+        let mut rect = self.dock.cfg.m_rect;
+        let mut max = self.dock.cfg.m_max;
+        if let Page::Native(i) = page {
+            rect = self.dock.cfg.native[&i].rect;
+            max = self.dock.cfg.native[&i].max;
+        }
         if self.dock.mm_initial {
             self.dock.mm_initial = false;
-            if let Some([x, y, w, h]) = self.dock.cfg.m_rect {
+            if let Some([x, y, w, h]) = rect {
                 let p = ctx.pixels_per_point();
                 if express::platform::valid([
                     (x * p) as i32,
@@ -1179,11 +1387,11 @@ impl App {
             } else {
                 builder = builder.with_inner_size([1000., 700.]);
             }
-            builder = builder.with_maximized(self.dock.cfg.m_max)
+            builder = builder.with_maximized(max)
         }
         ctx.show_viewport_immediate(id, builder, |sub, class| {
             if class == ViewportClass::Embedded {
-                self.dock.detached.remove(&Page::Mattermost);
+                self.dock.detached.remove(&page);
                 return;
             }
             let v = sub.input(|i| i.viewport().clone());
@@ -1202,10 +1410,10 @@ impl App {
                             self.state.chat.online,
                             None,
                             false,
-                            "Mattermost",
+                            &self.dock.label(page),
                         );
                         if tab.drag_started() {
-                            self.dock.drag = Some(Page::Mattermost);
+                            self.dock.drag = Some(page);
                             sub.request_repaint_of(ViewportId::ROOT)
                         }
                         if tool(
@@ -1221,51 +1429,40 @@ impl App {
                     });
                 });
             if join {
-                self.dock.detach(sub, &mut self.state, Page::Mattermost);
+                self.dock.detach(sub, &mut self.state, page);
                 sub.request_repaint_of(ViewportId::ROOT);
                 return;
             }
-            if self.dock.focus_mm {
+            if (page == Page::Mattermost && self.dock.focus_mm)
+                || self.dock.focus_account == Some(page)
+            {
                 sub.send_viewport_cmd(ViewportCommand::Minimized(false));
                 sub.send_viewport_cmd(ViewportCommand::Focus);
                 self.focus = true;
-                self.dock.focus_mm = false
+                self.dock.focus_mm = false;
+                self.dock.focus_account = None;
             }
             if v.minimized != Some(true) {
-                self.dock.cfg.m_max = v.maximized == Some(true);
-                if !self.dock.cfg.m_max
-                    && let (Some(o), Some(i)) = (v.outer_rect, v.inner_rect)
-                {
-                    self.dock.cfg.m_rect = Some([o.left(), o.top(), i.width(), i.height()])
+                max = v.maximized == Some(true);
+                if !max && let (Some(o), Some(i)) = (v.outer_rect, v.inner_rect) {
+                    rect = Some([o.left(), o.top(), i.width(), i.height()])
                 }
             }
-            self.dock.mm_focused = v.focused.unwrap_or(false);
+            if let Page::Native(i) = page {
+                if let Some(a) = self.dock.cfg.native.get_mut(&i) {
+                    a.rect = rect;
+                    a.max = max;
+                }
+            } else {
+                self.dock.cfg.m_max = max;
+                self.dock.cfg.m_rect = rect;
+            }
+            self.dock.mm_focused = v.focused.unwrap_or(false) && v.minimized != Some(true);
             if self.dock.cfg.shortcuts
                 && let Some(n) = shortcut(sub, self.dock.cfg.order.len())
             {
                 self.dock.shortcut = Some(n);
                 sub.request_repaint_of(ViewportId::ROOT)
-            }
-            #[cfg(feature = "lab")]
-            if self.state.isolated && self.state.api.is_some() {
-                let id = Id::new((
-                    "compose",
-                    &self.state.chat.dm_scope,
-                    &self.state.chat.current,
-                ));
-                let focused = sub.memory(|m| m.has_focus(id));
-                sub.input(|i| {
-                    for evt in &i.events {
-                        match evt {
-                            Event::Text(_) => println!("editor text event focus={focused}"),
-                            Event::PointerButton { pos, pressed, .. } => {
-                                println!("editor pointer {pos:?} {pressed} focus={focused}")
-                            }
-                            Event::Key { .. } => println!("editor key focus={focused}"),
-                            _ => {}
-                        }
-                    }
-                });
             }
             self.native_panel(sub);
         });
@@ -1324,6 +1521,8 @@ impl App {
     }
     pub(super) fn services_tick(&mut self, ctx: &Context) {
         self.dock.update(ctx, &mut self.state, &mut self.desktop);
+        self.dock
+            .pump_native(ctx, &mut self.state, self.desktop.hidden);
         self.state.foreground = if self.dock.detached.contains(&Page::Mattermost) {
             self.dock.mm_focused
         } else {
@@ -1339,7 +1538,8 @@ impl App {
         let mut switch = None;
         let mut pop = None;
         let draw = |ui: &mut Ui| {
-            let width = ui.available_width().min(568.);
+            let wide = ui.available_width() >= 759.;
+            let width = ui.available_width().min(880.);
             ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.label(title(t("Сервисы", "Services"), 21.));
@@ -1364,17 +1564,33 @@ impl App {
             let mut tab = d.settings_section;
             ui.horizontal_wrapped(|ui| {
                 for (i, label) in [
-                    "Mattermost",
-                    "eXpress",
-                    t("Общие и о программе", "General & About"),
-                    t("Уведомления", "Notifications"),
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let r = ui.selectable_value(&mut tab, i, *label);
-                    if i == 1 {
-                        qa_rect(ui, s, "qa_ex_settings", r.rect);
+                    (0, t("Аккаунты", "Accounts")),
+                    (2, t("Общие", "General")),
+                    (3, t("Уведомления", "Notifications")),
+                    (4, t("О приложении", "About")),
+                ] {
+                    let current = tab == i || i == 0 && tab == 1;
+                    let b = ui.selectable_label(current, RichText::new(label).size(15.));
+                    qa_rect(
+                        ui,
+                        s,
+                        match i {
+                            0 => "qa_accounts",
+                            2 => "qa_general",
+                            3 => "qa_notifications",
+                            _ => "qa_service_about",
+                        },
+                        b.rect,
+                    );
+                    if b.clicked() {
+                        if i == 0 {
+                            d.details = false;
+                            if tab > 1 {
+                                tab = usize::from(d.settings.web() && d.return_to.web())
+                            }
+                        } else {
+                            tab = i
+                        }
                     }
                 }
             });
@@ -1386,136 +1602,167 @@ impl App {
                     .corner_radius(12)
                     .inner_margin(16)
             };
-            if tab == 0 {
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(title("Mattermost", 20.));
-                        let status = if !d.mm_started || s.paused {
-                            t("Отключён", "Off")
-                        } else if s.chat.online {
-                            t("На связи", "Connected")
-                        } else if s.api.is_some() {
-                            t("Нет связи", "Offline")
-                        } else {
-                            t("Ожидается вход", "Sign in required")
-                        };
-                        ui.colored_label(
-                            if s.chat.online {
-                                ok_color()
-                            } else {
-                                dim_color()
-                            },
-                            status,
-                        );
-                    });
-
-                    ui.add_space(10.);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(primary(if d.mm_started && !s.paused {
-                                t("Открыть", "Open")
-                            } else {
-                                t("Включить", "Enable")
-                            }))
-                            .clicked()
-                        {
-                            switch = Some(Page::Mattermost)
-                        }
-                        if d.mm_started
-                            && !s.paused
-                            && ui.add(button(t("Отключить", "Disable"))).clicked()
-                        {
-                            if s.suspend_native() {
-                                d.cfg.mm = false;
-                                d.mm_started = false;
-                                if d.detached.contains(&Page::Mattermost) {
-                                    d.detached.remove(&Page::Mattermost);
+            if tab < 2 {
+                ui.horizontal_top(|ui|{
+if wide||!d.details{
+ ui.vertical(|ui|{
+ ui.set_width(if wide{224.}else{width});
+ card().inner_margin(9).show(ui,|ui|{
+ ui.set_width(ui.available_width());ui.spacing_mut().item_spacing.y=4.;
+ let mut target=None;
+ for p in d.cfg.order.clone(){
+  let web=p.web();
+  let selected=if web{tab==1&&d.settings==p&&!d.adding}else{tab==0&&d.mm_settings==p};
+  let (label,status)=if web{
+    let Some(w)=d.webs.get(&p)else{continue};
+    (d.label(p),if w.phase==Phase::Ready{w.phase.label(language.0)}else if w.loaded{t("Страница открыта","Page loaded")}else{w.phase.label(language.0)})
+  }else{
+    let Some(v)=d.controller(s,p)else{continue};
+    (if v.api.is_some()&&!v.chat.me.title().is_empty(){v.chat.me.title()}else{d.label(p)},
+    if v.paused{t("Отключён","Disabled")}else if v.chat.online{t("На связи","Connected")}else if v.api.is_some(){t("Нет связи","Offline")}else{t("Требуется вход","Sign in")})
+  };
+  let(r,b)=kit::line(ui,57.);
+  if selected{ui.painter().rect_filled(r,10,selected_color());}
+  icons::logo_service(ui,r.left_center()+vec2(23.,0.),web,false);
+  truncated(ui,r.left_center()+vec2(47.,-10.),&label,semibold(15.),txt_color(),r.width()-65.);
+  truncated(ui,r.left_center()+vec2(47.,11.),status,font(13.),dim_color(),r.width()-65.);
+  if !wide{mark(ui,r.right_center()-vec2(10.,0.),"chevron-right",15.,dim_color())}
+  qa_rect(ui,s,match p{Page::Express=>"qa_ex_settings",Page::Instance(_)=>"qa_ex_second",Page::Native(_)=>"qa_mm_second",_=>"qa_mm_settings"},b.rect);
+  if b.on_hover_text(d.label(p)).clicked(){target=Some(p)}
+ }
+ ui.separator();
+ let add=kit::command(ui,"plus",t("Добавить аккаунт","Add account"),false,false);
+ qa_rect(ui,s,"qa_add_service",add.rect);
+ Popup::menu(&add).show(|ui|{
+    ui.set_width(215.);
+    if d.cfg.native.len()<7{
+      ui.menu_button("Mattermost",|ui|{
+                                   ui.label(small(t(
+                                "Новый или сохранённый вход",
+                                "New or remembered sign-in",
+                            )));
+                            for slot in 0..8 {
+                                if slot != s.slot
+                                    && !d.cfg.native.contains_key(&slot)
+                                    && ui
+                                        .button(format!("{} {}", t("Аккаунт", "Account"), slot + 1))
+                                        .clicked()
+                                {
+                                    switch = d.add_native(ctx, s, slot);
+                                    ui.close();
+                                    break;
                                 }
-                            } else {
-                                d.error = Some("Завершите вход или отправку перед отключением.")
                             }
+                        });
+    }
+    if kit::command(ui,"plus","eXpress",false,false).clicked(){
+        d.park_edit();d.edit=Some(d.new_draft.take().unwrap_or_else(||Account::fresh(d.lab)));d.adding=true;d.details=true;tab=1;d.error=None;ui.close()
+    }
+ });
+ if let Some(p)=target{
+    d.park_edit();tab=usize::from(p.web());d.details=true;d.error=None;
+    if p.web(){d.settings=p;d.edit=d.drafts.remove(&p);}else{d.mm_settings=p}
+ }
+ d.settings_section=tab;
+ });
+ });
+ if !wide{return}
+}
+ui.vertical(|ui|{
+ui.set_width(ui.available_width());
+if !wide{
+ let b=kit::command(ui,"arrow-left",t("Все аккаунты","All accounts"),false,false);qa_rect(ui,s,"qa_accounts_back",b.rect);if b.clicked(){d.details=false;}
+}
+if tab==0{
+                let p = d.mm_settings;
+                card().show(ui,|ui|{
+                    ui.set_width(ui.available_width());
+                    let Some(v)=d.controller(s,p) else{return};
+                    let signed=v.api.is_some();
+                    let paused=v.paused;
+                    let message=if paused{t("Отключён","Off")}else if v.chat.online {t("На связи","Connected")}else if signed{t("Нет связи","Offline")}else{t("Ожидается вход","Sign in required")};
+let heading=if signed{v.chat.me.title()}else{d.label(p)};
+let err=v.error;
+                    let active_ca=v.api.as_ref().is_some_and(|a|a.embedded_root);let mut use_ca=v.api.as_ref().is_some_and(|a|!a.system_only && a.base.starts_with("https://"));let ca_possible=v.api.as_ref().is_some_and(|a|a.base.starts_with("https://"))&&matterflow::policy::Policy::read().embedded_root;
+let support=v.receipt_support(language.0);let checking=v.checking_receipts();
+let scope=if signed&&!v.chat.dm_scope.is_empty(){Some(format!("{}-{}",v.slot,v.chat.dm_scope))}else{None};
+ui.horizontal_wrapped(|ui|{
+ let (logo,_)=ui.allocate_exact_size(Vec2::splat(35.),Sense::hover());icons::logo_service(ui,logo.center(),false,false);
+ ui.vertical(|ui|{
+  ui.set_max_width((ui.available_width()-145.).max(100.));
+  ui.add(Label::new(title(heading,18.)).truncate());ui.label(small(format!("Mattermost · {message}")));
+ });
+                         if ui.add(primary(if paused{t("Включить","Enable")}else{t("Открыть","Open")})).clicked(){switch=Some(p)}
+ let menu=tool(ui,"ellipsis",t("Ещё","More"),33.);
+ Popup::menu(&menu).show(|ui|{
+  ui.set_width(220.);
+                          if !paused && kit::command(ui,"cloud-off",t("Отключить","Disable"),false,false).clicked() && !d.off(s,p){ d.error=Some(t("Дождитесь завершения операции.","Wait for the current operation.")); }
+                        if kit::command(ui,"panels-top-left",if d.detached.contains(&p){t("Объединить","Merge")}else{t("В отдельное окно","Detach")},false,false).clicked(){pop=Some(p)}
+                        if kit::command(ui,"refresh-cw",t("Переподключить","Reconnect"),false,false).clicked() && d.controller_mut(s,p).is_some_and(Controller::suspend_native){switch=Some(p)}
+ });
+});
+if let Some(e)=err{kit::error(ui,&language.error(e))}
+ui.separator();
+kit::section(ui,t("Подключение","Connection"));
+                    let (name,auto,bg,notify)=if let Page::Native(i)=p{
+                        let a=d.cfg.native.get_mut(&i).unwrap();
+                        (&mut a.name,&mut a.auto,&mut a.background,&mut a.notify)
+                    }else{(&mut d.cfg.mm_name,&mut d.cfg.mm_auto,&mut d.cfg.mm_background,&mut d.cfg.mm_notify)};
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(t("Название вкладки","Tab name"));
+                        ui.add(TextEdit::singleline(name).hint_text("Mattermost").char_limit(40));
+                    });
+ui.label(small(t("Изменения применяются сразу","Changes apply immediately")));
+kit::section(ui,t("Запуск и фон","Startup and background"));
+kit::setting(ui,"history",t("Запускать с MatterFlow","Start with MatterFlow"),"",auto);
+kit::setting(ui,"monitor-up",t("Работать в фоне","Keep active in background"),"",bg);
+kit::section(ui,t("Уведомления","Notifications"));
+kit::setting(ui,"bell",t("Уведомления Windows","Windows notifications"),"",notify);
+ui.collapsing(t("Общий звук Mattermost","Shared Mattermost sound"),|ui|self.desktop.sound(ui,language));
+ui.separator();
+kit::section(ui,t("Конфиденциальность","Privacy"));
+                    if let Some(scope)=scope{
+let mut share=d.cfg.sharing.contains(&scope);
+kit::toggle(ui,&mut share,t("Отправлять подтверждения просмотра","Send read receipts"));
+if share{d.cfg.sharing.insert(scope);}else{d.cfg.sharing.remove(&scope);}
+}
+ui.collapsing(t("Сертификаты и ссылки","Certificates and links"),|ui|{
+                     if signed{
+let prev=use_ca;
+ if !ca_possible{use_ca=false}
+ ui.label(small(if active_ca {t("Доверие · встроенный корень","Trust · embedded root")}else{t("Доверие · системное","Trust · system")}));
+ui.add_enabled_ui(ca_possible||use_ca,|ui|{kit::toggle(ui,&mut use_ca,t("Сертификат Минцифры РФ · Автоматически","Russian Trusted Root CA · Automatic"));});
+ui.label(small(if ca_possible{t("Только для этого сервера. Windows и браузер входа используют своё хранилище.","This server only. Windows and the sign-in browser retain their trust settings.")}else{t("Нужен HTTPS и разрешение политики организации.","Requires HTTPS and permission from your organization.")}));
+if ca_possible&&prev!=use_ca&&let Some(v)=d.controller_mut(s,p){v.set_ca(use_ca);}
+}
+ protocol::settings(ui,language);
+});
+if signed{
+ kit::section(ui,t("Диагностика","Diagnostics"));
+ ui.label(small(if checking{t("Сверяем сведения о просмотре…","Checking read data…")}else{t("Отметки зависят от прав и возможностей сервера.","Receipts depend on server support and permissions.")}));
+ let test=ui.add_enabled(!paused&&!checking,button(if checking{t("Проверяем…","Checking…")}else{t("Проверить подтверждения","Check read receipts")}));
+if test.clicked()&&let Some(v)=d.controller_mut(s,p){v.check_receipts()}
+ ui.collapsing(t("Подробности проверки","Check details"),|ui|{
+ ui.label(small(support));
+ ui.label(small(t("Проверка только запрашивает данные. Одна галочка означает отправку. Ответ 404 может означать недоступность маршрута или диалога.","Checks only request data. One tick means sent. A 404 may indicate an unavailable route or conversation.")));
+ });
+}
+ui.separator();
+ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
+ ui.label(small(t("Выход завершит сеанс. «Забыть вход» удалит учётные данные с этого ПК.","Sign out ends this session. Forget removes the saved sign-in from this PC.")));
+                     ui.horizontal_wrapped(|ui|{
+                        if signed && ui.add(button(t("Выйти из аккаунта","Sign out"))).clicked(){d.confirm=Some(Confirm::Logout(p))}
+                        if ui.add(button(t("Забыть вход","Forget sign-in"))).clicked(){d.confirm=Some(Confirm::Erase(p))}
+                        if let Page::Native(i)=p && !signed && d.controller(s,p).is_some_and(|v|!v.form.busy) && ui.add(button(t("Убрать вкладку","Remove tab"))).clicked(){
+                            d.off(s,p);d.natives.remove(&p);d.cfg.native.remove(&i);d.cfg.order.retain(|v|*v!=p);d.mm_settings=Page::Mattermost;
                         }
                     });
-                    ui.add_space(8.);
-                    kit::toggle(
-                        ui,
-                        &mut d.cfg.mm_auto,
-                        t("Запускать с MatterFlow", "Start with MatterFlow"),
-                    );
-                    kit::toggle(
-                        ui,
-                        &mut d.cfg.mm_background,
-                        t("Работать в фоне", "Keep active in background"),
-                    );
-                    kit::toggle(
-                        ui,
-                        &mut d.cfg.mm_notify,
-                        t("Уведомления Windows", "Windows notifications"),
-                    );
-                    ui.label(small(t("Звук Mattermost", "Mattermost sound")));
-                    self.desktop.sound(ui, self.lang);
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add(button(if d.detached.contains(&Page::Mattermost) {
-                                t("Объединить", "Merge")
-                            } else {
-                                t("В отдельное окно", "Detach")
-                            }))
-                            .clicked()
-                        {
-                            pop = Some(Page::Mattermost)
-                        }
-                        if ui.add(button(t("Переподключить", "Reconnect"))).clicked()
-                            && s.suspend_native()
-                        {
-                            d.mm_on(s);
-                            switch = Some(Page::Mattermost)
-                        }
-                    });
-                    ui.label(small(format!(
-                        "{} {}   ·   {} {}",
-                        t("Аккаунт", "Account"),
-                        s.slot + 1,
-                        s.chat.channels.len(),
-                        t("чатов", "chats")
-                    )));
-                    ui.horizontal_wrapped(|ui| {
-                        if s.api.is_some()
-                            && ui.add(button(t("Выйти из аккаунта", "Sign out"))).clicked()
-                        {
-                            d.confirm = Some(Confirm::Logout)
-                        }
-                        if ui.add(button(t("Забыть вход", "Forget sign-in"))).clicked() {
-                            d.confirm = Some(Confirm::Erase)
-                        }
-                    });
+});
                 });
             } else if tab == 1 {
                 let mut save = false;
                 let mut connect = false;
                 let mut stop = false;
-                ui.horizontal_wrapped(|ui| {
-                    for a in &d.cfg.accounts {
-                        if ui
-                            .selectable_label(!d.adding && d.settings == a.id, &a.name)
-                            .clicked()
-                        {
-                            d.settings = a.id;
-                            d.edit = None;
-                            d.adding = false;
-                            d.error = None;
-                        }
-                    }
-                    let add = ui.add(button(t("+ Добавить сервис", "+ Add service")));
-                    qa_rect(ui, s, "qa_add_service", add.rect);
-                    if add.clicked() {
-                        d.adding = true;
-                        d.edit = Some(Account::fresh(d.lab));
-                        d.error = None
-                    }
-                });
                 if !d.adding && d.edit.is_none() {
                     d.edit = d
                         .cfg
@@ -1533,16 +1780,30 @@ impl App {
                     card().show(ui,|ui|{
  ui.set_width(ui.available_width());
  let new=d.adding;
- ui.horizontal_wrapped(|ui|{
- ui.label(title(if new{t("Новый eXpress","Add eXpress")}else{"eXpress"},20.));
- if let Some(w)=d.webs.get(&p){ui.colored_label(if w.loaded{ok_color()}else{dim_color()},w.phase.label(language.0));}
- });
- if new{ui.label(small(t("У нового подключения свои данные и сеанс.","Each connection has its own data and session.")));}else if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){
- ui.label(title(&a.name,15.));ui.label(small(t("Для имени и адресов нажмите «Сохранить». Остальные настройки применяются сразу.","Save name and URL changes. Other settings apply immediately.")));}
+ui.horizontal_wrapped(|ui|{
+ let (logo,_)=ui.allocate_exact_size(Vec2::splat(35.),Sense::hover());icons::logo_service(ui,logo.center(),true,false);
+ if new{ui.label(title(t("Новый eXpress","Add eXpress"),19.));}
+ else if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){
+    let w=&d.webs[&p];
+    ui.vertical(|ui|{ui.set_max_width((ui.available_width()-145.).max(90.));ui.add(Label::new(title(&a.name,18.)).truncate());ui.label(small(if w.phase==Phase::Ready{w.phase.label(language.0)}else if w.loaded{t("Страница загружена","Page loaded")}else{w.phase.label(language.0)}));});
+    if ui.add(primary(t("Открыть","Open"))).clicked(){switch=Some(p)}
+    let menu=tool(ui,"ellipsis",t("Ещё","More"),33.);
+    Popup::menu(&menu).show(|ui|{
+      ui.set_width(215.);
+      if kit::command(ui,"refresh-cw",if w.active(){t("Переподключить","Reconnect")}else{t("Включить","Enable")},false,false).clicked(){connect=true;ui.close()}
+      if (w.active()||a.enabled)&& kit::command(ui,"cloud-off",t("Отключить","Disable"),false,false).clicked(){stop=true;ui.close()}
+      if w.active()&&kit::command(ui,"panels-top-left",if d.detached.contains(&p){t("Объединить","Merge")}else{t("В отдельное окно","Detach")},false,false).clicked(){pop=Some(p);ui.close()}
+    });
+ }
+});
+ui.separator();
+kit::section(ui,t("Подключение","Connection"));
+if new{ui.label(small(t("У нового подключения свои данные и сеанс.","Each connection has its own data and session.")));}
+else{ui.label(small(t("Для имени и адресов нажмите «Сохранить». Остальные настройки применяются сразу.","Save name and URL changes. Other settings apply immediately.")));}
 ui.label(small(t("Название вкладки","Tab name")));
  let name=ui.add(TextEdit::singleline(&mut edit.name).hint_text("eXpress Work").char_limit(32).desired_width(f32::INFINITY).margin(8));
  qa_rect(ui,s,"qa_instance_name",name.rect);
- ui.label(small(t("Адрес веб-клиента","Web app URL")));
+ ui.label(small(t("Адрес веб-клиента","Web app URL")));ui.label(small(t("Доверие к сертификатам eXpress задают Windows и политика браузера. Встроенный корень доступен только в Mattermost.","eXpress uses Windows and browser trust. The embedded root is available only in Mattermost.")));
  ui.add_enabled(!s.isolated,TextEdit::singleline(&mut edit.url).desired_width(f32::INFINITY).char_limit(2048).margin(8));
  ui.collapsing(t("Доверенные сайты SSO и SmartApps","Trusted SSO and SmartApps sites"),|ui|{
  ui.label(small(t("Точные HTTPS-адреса через пробел. Добавляйте только проверенные сайты.","Enter trusted HTTPS origins separated by spaces.")));
@@ -1550,28 +1811,41 @@ ui.label(small(t("Название вкладки","Tab name")));
  if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p)&&edit.url!=a.url{ui.label(small(t("При смене адреса используется отдельный профиль. Прежние данные сохранятся.","Changing the URL selects a separate profile. Previous data is retained.")));}
  ui.horizontal_wrapped(|ui|{
  let b=ui.add(primary(if new{t("Добавить","Add")}else{t("Сохранить","Save")}));qa_rect(ui,s,"qa_save_instance",b.rect);save=b.clicked();
- if new{if ui.add(button(t("Отмена","Cancel"))).clicked(){stop=true}}else{
- let active=d.webs[&p].active();
- connect=ui.add(button(if active{t("Переподключить","Reconnect")}else{t("Включить","Enable")})).clicked();
- if active||d.cfg.accounts.iter().any(|a|a.id==p&&a.enabled){stop=ui.add(button(t("Отключить","Disable"))).clicked();}
- }
+if new&&ui.add(button(t("Отмена","Cancel"))).clicked(){stop=true}
+if !new && ui.link(t("Сбросить поля","Reset fields")).clicked()&&let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){*edit=a.clone()}
  });
  ui.separator();
  let a=if new{edit}else{d.cfg.accounts.iter_mut().find(|a|a.id==p).unwrap()};
+kit::section(ui,t("Запуск и фон","Startup and background"));
  kit::toggle(ui,&mut a.auto,t("Запускать с MatterFlow","Start with MatterFlow"));
  let mut consent=a.consent&&a.background;
  if kit::toggle(ui,&mut consent,t("Получать уведомления в фоне","Receive notifications in background")).changed(){a.background=consent;a.consent=consent;if consent&&d.webs.get(&p).is_some_and(|w|w.active()){a.enabled=true}}
+kit::section(ui,t("Уведомления","Notifications"));
  kit::toggle(ui,&mut a.notify,t("Уведомления Windows","Windows notifications"));
  if new{return}
  let w=d.webs.get_mut(&p).unwrap();
  if !a.notify||w.decisions[0]==Some(false){ui.colored_label(bad_color(),t("Уведомления отключены","Notifications disabled"));}
+ ui.label(small(t("Системный звук","System sound")));
+ ui.horizontal_wrapped(|ui|{for(i,label)in [t("Обычный","Default"),t("Сигнал","Chime"),t("Без звука","Silent")].into_iter().enumerate(){ui.selectable_value(&mut a.sound,i,label);}});
+ ui.label(small(t("Звуки сайта и звонки настраиваются в eXpress.","Manage call and site audio in eXpress.")));
+ui.separator();
+kit::section(ui,t("Оформление и разрешения","Appearance and permissions"));
  ui.horizontal_wrapped(|ui|{
  ui.label(t("Масштаб","Zoom"));ui.add(Slider::new(&mut a.zoom,50..=200).step_by(5.).suffix("%"));
  if ui.add(button(t("Сбросить","Reset"))).clicked(){a.zoom=100}
  });
- ui.label(small(t("Системный звук","System sound")));
- ui.horizontal_wrapped(|ui|{for(i,label)in [t("Обычный","Default"),t("Сигнал","Chime"),t("Без звука","Silent")].into_iter().enumerate(){ui.selectable_value(&mut a.sound,i,label);}});
- ui.label(small(t("Звуки сайта и звонки настраиваются в eXpress.","Manage call and site audio in eXpress.")));
+ ui.collapsing(t("Разрешения сайта","Site permissions"),|ui|{
+ if !w.active(){ui.label(small(t("Откройте сервис для изменения разрешений.","Open service to manage permissions.")));return}
+ for(i,name)in[t("Уведомления","Notifications"),t("Камера","Camera"),t("Микрофон","Microphone"),t("Буфер обмена","Clipboard"),t("Местоположение","Location")].iter().enumerate(){
+ ui.push_id(i,|ui|{ui.horizontal_wrapped(|ui|{
+ ui.label(*name);
+ for(option,label)in[(Some(true),t("Разрешить","Allow")),(Some(false),t("Запретить","Block")),(None,t("Спросить снова","Ask again"))]{
+ if ui.selectable_label(w.decisions[i]==option,label).clicked(){w.change_permission(i,option)}
+ }
+ });});}
+ if w.permission_error{ui.colored_label(bad_color(),t("Не удалось получить или изменить разрешения. Проверьте политики организации.","Permission error. Check organization policy."));}
+ });
+ui.label(small(t("Загрузка страницы не подтверждает вход. Проверьте профиль в eXpress.","Page load does not confirm sign-in. Check your profile in eXpress.")));
  let diag=ui.collapsing(t("Диагностика уведомлений","Notification diagnostics"),|ui|{
  let permission=match w.decisions[0]{Some(true)=>t("разрешены","allowed"),Some(false)=>t("запрещены","blocked"),None if w.permission_checked=>t("по запросу","ask"),None=>t("неизвестно","unknown")};
  let state=if w.shown{t("открыт","visible")}else if w.active()&&a.background&&a.consent{t("в фоне","background")}else{t("скрыт или выключен","hidden or off")};
@@ -1589,28 +1863,14 @@ let data=format!("{data}\n{}",w.stats());
  if ui.add(button(t("Копировать без личных данных","Copy anonymous diagnostics"))).clicked(){ctx.copy_text(data)}
  });
  qa_rect(ui,s,"qa_diag",diag.header_response.rect);
- ui.collapsing(t("Разрешения сайта","Site permissions"),|ui|{
- if !w.active(){ui.label(small(t("Откройте сервис для изменения разрешений.","Open service to manage permissions.")));return}
- for(i,name)in[t("Уведомления","Notifications"),t("Камера","Camera"),t("Микрофон","Microphone"),t("Буфер обмена","Clipboard"),t("Местоположение","Location")].iter().enumerate(){
- ui.push_id(i,|ui|{ui.horizontal_wrapped(|ui|{
- ui.label(*name);
- for(option,label)in[(Some(true),t("Разрешить","Allow")),(Some(false),t("Запретить","Block")),(None,t("Спросить снова","Ask again"))]{
- if ui.selectable_label(w.decisions[i]==option,label).clicked(){w.change_permission(i,option)}
- }
- });});}
- if w.permission_error{ui.colored_label(bad_color(),t("Не удалось получить или изменить разрешения. Проверьте политики организации.","Permission error. Check organization policy."));}
- });
- ui.separator();
- if w.active(){ui.horizontal_wrapped(|ui|{
- if ui.add(button(if d.detached.contains(&p){t("Объединить","Merge")}else{t("В отдельное окно","Detach")})).clicked(){pop=Some(p)}
+ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
  ui.label(small(format!("{}  ·  {}",t("Веб-окна","Web windows"),w.windows())));
- });}
  ui.label(small(t("Для выхода используйте меню профиля в eXpress. Затем можно очистить данные сайта на этом ПК.","Sign out in the eXpress profile menu before clearing local site data.")));
  ui.horizontal_wrapped(|ui|{
- if ui.add(button(t("Открыть","Open"))).clicked(){switch=Some(p)}
  if ui.add_enabled(w.phase!=Phase::Clearing,button(t("Очистить данные","Clear data"))).clicked(){d.confirm=Some(Confirm::Web(p))}
  if ui.add(button(t("Удалить сервис","Remove service"))).clicked(){d.confirm=Some(Confirm::Remove(p))}
  });
+});
  });
                     if save || connect {
                         let mut input = d.edit.clone().unwrap();
@@ -1663,12 +1923,18 @@ let data=format!("{data}\n{}",w.stats());
                             d.disable(p)
                         }
                         d.edit = None;
-                        d.adding = false
+                        d.adding = false;d.details=false;
                     }
                 }
+}
+});
+});
             } else if tab == 2 {
                 card().show(ui, |ui| {
-                    kit::section(ui, t("Окно и язык", "Window and language"));
+                    ui.set_width(ui.available_width());
+                    kit::section(ui, t("Окно и запуск", "Window and startup"));
+                    self.desktop.general(ui, language, s.isolated);
+                    kit::section(ui, t("Оформление и язык", "Appearance and language"));
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t("Панель сервисов", "Service bar"));
                         for (i, name) in [
@@ -1682,18 +1948,52 @@ let data=format!("{data}\n{}",w.stats());
                             ui.selectable_value(&mut d.cfg.strip, i as u8, name);
                         }
                     });
-                    self.desktop.general(ui, self.lang, s.isolated);
-                    self.upgrade.controls(ui, self.lang, s);
-                    settings::contact(ui, self.lang);
+                    kit::toggle(ui, &mut self.light, t("Светлая тема", "Light theme"));
+                    if ui.add(button(t("English", "Русский"))).clicked() {
+                        self.lang.0 = !self.lang.0
+                    }
+                    kit::section(ui, t("Сочетания клавиш", "Keyboard shortcuts"));
                     kit::toggle(
                         ui,
                         &mut d.cfg.shortcuts,
                         t("Переключать по Ctrl+1…9", "Switch with Ctrl+1…9"),
                     );
-                    kit::toggle(ui, &mut self.light, t("Светлая тема", "Light theme"));
-                    if ui.add(button(t("English", "Русский"))).clicked() {
-                        self.lang.0 = !self.lang.0
-                    }
+                    protocol::settings(ui, language);
+                });
+            } else if tab == 4 {
+                card().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(title(
+                        concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Beta"),
+                        19.,
+                    ));
+                    self.upgrade.controls(ui, self.lang, s);
+                    settings::contact(ui, self.lang);
+                });
+            } else if tab == 5 {
+                card().show(ui, |ui| {
+                    kit::section(ui, t("Удобства", "Convenience"));
+                    kit::setting(
+                        ui,
+                        "messages-square",
+                        t(
+                            "Классический вид без пузырьков",
+                            "Classic view without bubbles",
+                        ),
+                        "",
+                        &mut d.cfg.classic,
+                    );
+                    kit::setting(
+                        ui,
+                        "quote",
+                        t("Ссылки на сообщения как цитаты", "Message links as quotes"),
+                        "",
+                        &mut d.cfg.link_cards,
+                    );
+                    ui.label(small(t(
+                        "Войдите в Mattermost, чтобы настроить папки, ответы и реакции.",
+                        "Sign in to Mattermost for folders, replies and reactions.",
+                    )));
                 });
             } else {
                 card().show(ui, |ui| {
@@ -1731,7 +2031,7 @@ let data=format!("{data}\n{}",w.stats());
                 ScrollArea::vertical().show(ui, |ui| {
                     let w = ui.available_width();
                     ui.horizontal_top(|ui| {
-                        ui.add_space(((w - 568.) / 2. - 6.).max(0.));
+                        ui.add_space(((w - 880.) / 2. - 6.).max(0.));
                         ui.vertical(draw);
                     });
                 });
@@ -1746,8 +2046,8 @@ let data=format!("{data}\n{}",w.stats());
             let message=match what{
                 Confirm::Remove(p)=>format!("{} «{}»? {}",t("Удалить вкладку","Remove tab"),d.name(*p),t("Профиль останется на диске. Для удаления данных сначала выберите «Очистить данные».","Profile stays on disk. Use Clear data first to erase it.")),
  Confirm::Web(p)=>format!("{}  {}  {}",t("Удалить данные профиля","Delete profile data for"),d.name(*p),t("включая cookies, ключи веб-клиента и локальные данные? Серверная сессия может остаться активной.","including cookies, web keys and local data? The server session may remain active.")),
-                Confirm::Logout=>t("Завершить сеанс Mattermost и удалить сохранённый вход?","Sign out of Mattermost and remove the saved sign-in?").into(),
-                Confirm::Erase=>t("Забыть локальный вход Mattermost в выбранном слоте? Черновики в памяти будут потеряны. Серверный сеанс сохранится.","Remove this local sign-in and drafts? The server session stays active.").into()
+                Confirm::Logout(_)=>t("Завершить сеанс Mattermost и удалить сохранённый вход?","Sign out of Mattermost and remove the saved sign-in?").into(),
+                Confirm::Erase(_)=>t("Забыть локальный вход Mattermost в выбранном слоте? Черновики в памяти будут потеряны. Серверный сеанс сохранится.","Remove this local sign-in and drafts? The server session stays active.").into()
             };
             Modal::new(Id::new("service_confirm")).show(ctx, |ui| {
                 ui.set_width(365.);
@@ -1772,21 +2072,33 @@ let data=format!("{data}\n{}",w.stats());
                                 d.webs.remove(&p);
                                 d.cfg.order.retain(|v| *v != p);
                                 d.cfg.accounts.retain(|a| a.id != p);
+                                d.drafts.remove(&p);
+                                d.details = false;
+                                d.settings_section = 0;
                                 d.edit = None;
+                                d.adding = false;
                                 d.settings = Page::Mattermost;
                                 d.return_to = d.fallback();
                             }
-                            Some(Confirm::Logout) => {
-                                s.logout(None);
-                                d.mm_started = true;
-                                d.cfg.mm = true;
-                                d.page = Page::Mattermost
+                            Some(Confirm::Logout(p)) => {
+                                if let Some(v) = d.controller_mut(s, p) {
+                                    v.logout(None)
+                                }
+                                d.select(ctx, s, p);
                             }
-                            Some(Confirm::Erase) => {
-                                s.erase_local();
-                                d.mm_started = false;
-                                d.cfg.mm = false;
-                                d.detached.remove(&Page::Mattermost);
+                            Some(Confirm::Erase(p)) => {
+                                if let Some(slot) =
+                                    d.controller(s, p).map(|v| format!("{}-", v.slot))
+                                {
+                                    d.cfg.sharing.retain(|v| !v.starts_with(&slot));
+                                    d.cfg.quick.retain(|k, _| !k.starts_with(&slot));
+                                    d.cfg.wallpapers.retain(|k, _| !k.starts_with(&slot));
+                                    d.cfg.local_overlays.retain(|k, _| !k.starts_with(&slot));
+                                }
+                                if let Some(v) = d.controller_mut(s, p) {
+                                    v.erase_local();
+                                }
+                                d.off(s, p);
                             }
                             None => {}
                         }
@@ -1799,6 +2111,63 @@ let data=format!("{data}\n{}",w.stats());
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_relaunch_retains_geometry_order_and_scoped_reactions() {
+        let normalize = matterflow::api::normalize;
+        let key = |base: &str, who: &str| {
+            crate::controller::conversation::scope(&normalize(base).unwrap(), who)
+        };
+        let alice = key("https://Chat.example.org/", "a");
+        assert_eq!(alice, key("https://chat.example.org", "a"));
+        assert_ne!(alice, key("https://chat.example.org/mm", "a"));
+        let mut v = Controller::new(Default::default(), false);
+        v.isolated = true;
+        v.slot = 2;
+        v.chat.dm_scope = alice.clone();
+        let mut d = Services::new(Prefs::default(), true);
+        let mut a = Account::fresh(true);
+        a.name = "Lab 12".into();
+        let x = d.add(a).unwrap();
+        d.cfg.native.insert(
+            1,
+            NativePrefs {
+                auto: false,
+                ..Default::default()
+            },
+        );
+        d.cfg.order = vec![x, Page::Native(1), Page::Mattermost, Page::Express];
+        d.cfg.details_width = 362.;
+        d.cfg.thread_width = 428.;
+        d.cfg.sharing.insert(format!("2-{alice}"));
+        d.cfg.sync_quick(&mut v);
+        v.chat.quick.toggle("heart".into());
+        d.cfg.sync_quick(&mut v);
+        let mut d = Services::new(
+            serde_json::from_slice(&serde_json::to_vec(&d.cfg).unwrap()).unwrap(),
+            true,
+        );
+        d.restore_accounts(&Context::default(), &v);
+        assert_eq!(
+            d.cfg.order,
+            vec![x, Page::Native(1), Page::Mattermost, Page::Express]
+        );
+        assert_eq!(d.label(x), "Lab 12");
+        assert_eq!((d.cfg.details_width, d.cfg.thread_width), (362., 428.));
+        let mut other = Controller::new(Default::default(), false);
+        other.slot = 2;
+        other.chat.dm_scope = key("https://chat.example.org/", "b");
+        assert_ne!(v.serial_session, other.serial_session);
+        d.cfg.sync_quick(&mut other);
+        assert!(other.chat.quick.favorites.is_empty());
+        assert!(
+            !d.cfg
+                .sharing
+                .contains(&format!("2-{}", other.chat.dm_scope))
+        );
+        v.chat.quick = Default::default();
+        d.cfg.sync_quick(&mut v);
+        assert_eq!(v.chat.quick.favorites, ["heart"]);
+    }
     #[test]
     fn same_site_separate_identity_order_and_consent() {
         let mut d = Services::new(Prefs::default(), true);

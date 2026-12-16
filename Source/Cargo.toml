@@ -1,15 +1,18 @@
 [package]
 name = "matterflow"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
 [dependencies]
+ab_glyph="0.2"
+winit={version="0.30",default-features=false}
 sha2 = "0.10"
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "accesskit"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util","fs"] }
 tokio-tungstenite = "0.28"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "system-proxy", "multipart","stream"] }
+hyper-util = { version = "0.1.22", features = ["client-proxy", "client-proxy-system"] }
 futures-util = {version = "0.3", features = ["sink"] }
 serde = {version="1", features=["derive"]}
 serde_json="1"
@@ -18,8 +21,6 @@ base64="0.22"
 zeroize="1"
 rand="0.9"
 jiff = "0.2"
-tracing="0.1"
-tracing-subscriber={version="0.3",default-features=false,features=["fmt"]}
 
 image={version="0.25",default-features=false, features=["png","jpeg","webp","gif"]}
 tokio-util={version="0.7",features=["io"]}
@@ -29,12 +30,15 @@ pulldown-cmark={version="0.13",default-features=false}
 arboard="3"
 raw-window-handle="0.6"
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_UI_HiDpi","Win32_System_WinRT","Media_Playback","Media_Core","Graphics_Imaging","Graphics_DirectX_Direct3D11","Storage_Streams"] }
+schannel="0.1.31"
+windows = { version = "0.62", features = ["Win32_Foundation","Win32_System_Com","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_UI_HiDpi","Win32_System_WinRT","Media_Playback","Media_Core","Graphics_Imaging","Graphics_DirectX_Direct3D11","Storage_Streams","Storage_FileProperties"] }
 webview2-com="=0.39.1"
 rfd = {version="0.15", default-features=false}
-windows-sys={version="0.61",features=["Win32_System_RemoteDesktop","Win32_Security_Credentials","Win32_Security_Cryptography","Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_System_Registry","Win32_Media_Audio","Win32_Graphics_Dwm","Win32_Graphics_Gdi"]}
+windows-sys={version="0.61",features=["Win32_System_RemoteDesktop","Win32_System_SystemInformation","Win32_UI_Input_KeyboardAndMouse","Win32_Security_Credentials","Win32_Security_Cryptography","Win32_Foundation","Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_System_LibraryLoader","Win32_System_Registry","Win32_Media_Audio","Win32_Graphics_Dwm","Win32_Graphics_Gdi"]}
 
 [build-dependencies]
+png="0.18"
+resvg = { version = "0.45.1", default-features = false }
 sha2="0.10"
 
 [profile.dev]

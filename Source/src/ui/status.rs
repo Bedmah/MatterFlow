@@ -226,3 +226,91 @@ pub(super) fn editor(
     })
     .inner
 }
+
+pub(super) fn color(k: &str) -> Color32 {
+    match k {
+        "online" => ok_color(),
+        "away" => Color32::from_rgb(240, 175, 63),
+        "dnd" | "ooo" => bad_color(),
+        _ => dim_color(),
+    }
+}
+pub(super) fn line(c: &Chat, u: &User, l: Lang) -> (String, Option<String>) {
+    let Some(state) = c.extra.presence.get(&u.id) else {
+        return (l.t("Статус неизвестен", "Unknown status").into(), None);
+    };
+    let mut title = super::panel::status(l, state).to_string();
+    let Some(stamp) = last_seen(c, u, state, Timestamp::now(), l) else {
+        return (title, None);
+    };
+    title.push_str(" · ");
+    title.push_str(&stamp.0);
+    (title, Some(stamp.1))
+}
+fn last_seen(c: &Chat, u: &User, state: &str, now: Timestamp, l: Lang) -> Option<(String, String)> {
+    let enabled = &c.extra.cfg["EnableLastActiveTime"];
+    let show = &u.props["show_last_active"];
+    if !(enabled == "true" || enabled == true)
+        || !matches!(state, "away" | "dnd" | "offline" | "ooo")
+        || u.is_bot
+        || show == "false"
+        || show == false
+    {
+        return None;
+    }
+    let at = *c.extra.last_active.get(&u.id)?;
+    if at <= 0 || now.as_millisecond().saturating_sub(at) <= 60_000 {
+        return None;
+    }
+    let zone = jiff::tz::TimeZone::system();
+    let when = Timestamp::from_millisecond(at).ok()?.to_zoned(zone.clone());
+    let today = now.to_zoned(zone).date();
+    let date = if when.date() == today {
+        l.t("сегодня", "today").to_owned()
+    } else if Some(when.date()) == today.yesterday().ok() {
+        l.t("вчера", "yesterday").to_owned()
+    } else {
+        when.strftime("%d.%m.%Y").to_string()
+    };
+    Some((
+        format!(
+            "{} {date} {} {}",
+            l.t("был", "last active"),
+            l.t("в", "at"),
+            when.strftime("%H:%M")
+        ),
+        when.strftime("%d.%m.%Y %H:%M:%S · UTC%:z").to_string(),
+    ))
+}
+#[test]
+fn last_seen_privacy_and_dates() {
+    let mut c = Chat::default();
+    let mut u = User {
+        id: "peer".into(),
+        ..Default::default()
+    };
+    let now: Timestamp = "2026-02-13T10:20:00Z".parse().unwrap();
+    c.extra
+        .last_active
+        .insert(u.id.clone(), now.as_millisecond() - 125000);
+    assert!(last_seen(&c, &u, "offline", now, Lang(false)).is_none());
+    c.extra.cfg = serde_json::json!({"EnableLastActiveTime":"true"});
+    for (delta, want) in [
+        (125000, "сегодня"),
+        (86400000, "вчера"),
+        (86400000 * 2, ".2026"),
+    ] {
+        c.extra
+            .last_active
+            .insert(u.id.clone(), now.as_millisecond() - delta);
+        assert!(
+            last_seen(&c, &u, "offline", now, Lang(false))
+                .unwrap()
+                .0
+                .contains(want)
+        );
+    }
+    assert!(last_seen(&c, &u, "online", now, Lang(false)).is_none());
+    u.props = serde_json::json!({"show_last_active":"false"});
+    assert!(last_seen(&c, &u, "away", now, Lang(false)).is_none());
+}

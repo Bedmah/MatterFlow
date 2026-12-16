@@ -44,7 +44,7 @@ try{
  $pe=[IO.File]::ReadAllBytes("$bin/MatterFlow.exe")
  if([BitConverter]::ToUInt16($pe,([BitConverter]::ToInt32($pe,60)+4)) -ne 0x8664){throw 'Expected x64 client'}
  $raw=[Text.Encoding]::ASCII.GetString($pe).Replace([string][char]0,'')
- foreach($s in '127.0.0.1:18073','MatterFlowDev\mf8\test-web','fixture-download.bin','FLOW_TEST_PASSWORD'){
+ foreach($s in '127.0.0.1:18073','MatterFlowLab\test-web','fixture-download.bin','FLOW_TEST_PASSWORD','FLOW_TRAY_CHECK','MATTERFLOW_DIAGNOSTICS','support-diagnostics','latest.json'){
    if($raw.Contains($s)){throw 'Test-only settings found in client'}
  }
  Copy-Item ../LICENSE $bin

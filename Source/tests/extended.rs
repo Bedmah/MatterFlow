@@ -90,7 +90,7 @@ async fn collaboration() {
         }),
     )
     .await;
-    wait(&mut rx, |e| matches!(e, Event::Reload)).await;
+    wait(&mut rx, |e| matches!(e, Event::Categories)).await;
     let board = second.categories(&team).await.unwrap();
     let mut cat = board
         .iter()
@@ -291,10 +291,11 @@ async fn collaboration() {
     a.read_thread(&team, &p.id, reply.create_at).await.unwrap();
     run(&a, &anna, &team, Command::Follow(p.id.clone(), false)).await;
     assert!(
-        a.around(&p.id)
+        a.around_mode(&p.id, false)
             .await
             .unwrap()
             .1
+            .posts
             .iter()
             .any(|v| v.id == p.id)
     );
@@ -415,7 +416,7 @@ async fn old_context_and_long_thread() {
     }
     let recent = a.channel_page(ch, None, true).await.unwrap();
     assert!(recent.iter().all(|p| p.id != root.id));
-    let old = a.around(&root.id).await.unwrap().1;
+    let old = a.around_mode(&root.id, false).await.unwrap().1.posts;
     assert!(old.iter().any(|v| v.id == root.id));
     assert!(old.len() > 1);
     a.react(&u.id, &root.id, "rocket", false).await.unwrap();

@@ -7,6 +7,7 @@ mod auth;
 mod icons;
 mod inbox;
 mod kit;
+pub mod protocol;
 mod settings;
 mod status;
 mod tray;
@@ -14,6 +15,7 @@ mod upgrade;
 use crate::controller::planner::{self, Shelf};
 use icons::{mark, tool};
 mod chats;
+mod choices;
 mod desktop;
 mod discussions;
 mod editor;
@@ -23,6 +25,10 @@ mod lookup;
 mod media;
 mod nav;
 mod panel;
+mod paste;
+mod uploads;
+mod wallpaper;
+pub use paste::{Pasted, clipboard_sequence, paste_hook, read_paste};
 mod playback;
 mod popup;
 mod rich;
@@ -320,6 +326,8 @@ pub(super) fn qa_rect(ui: &Ui, s: &Controller, key: &'static str, rect: Rect) {
 }
 pub struct App {
     pub state: Controller,
+    primary_epoch: u64,
+    pending_uri: Option<std::time::Instant>,
     pub lang: Lang,
     pub(crate) upgrade: upgrade::Manager,
     viewer: Option<viewer::Viewer>,
@@ -329,10 +337,13 @@ pub struct App {
     thread_layout: feed::LayoutCache,
     nav: nav::State,
     settings_page: usize,
+    setup: settings::Setup,
     desktop: desktop::Desktop,
     pub dock: services::Services,
     focus: bool,
     media: media::Media,
+    wall: wallpaper::Cache,
+    uploads: uploads::Uploads,
     pub(crate) light: bool,
 }
 impl App {
@@ -351,16 +362,19 @@ impl App {
         state.isolated = !restore;
         let cfg = desktop.prefs();
         if restore {
-            state.slot = desktop.slot();
+            state.slot = desktop.slot().min(7);
             if cfg.mm && cfg.mm_auto {
                 state.restore()
             } else {
                 state.paused = true
             }
         }
-        let dock = services::Services::new(cfg, !restore);
+        let mut dock = services::Services::new(cfg, !restore);
+        dock.restore_accounts(ctx, &state);
         Self {
             state,
+            primary_epoch: 0,
+            pending_uri: None,
             viewer: None,
             upgrade: upgrade::Manager::new(restore),
             lang: Lang(false),
@@ -370,10 +384,13 @@ impl App {
             thread_layout: Default::default(),
             nav: Default::default(),
             settings_page: 0,
+            setup: settings::Setup::load(restore),
             desktop,
             dock,
             focus: true,
             media: Default::default(),
+            wall: Default::default(),
+            uploads: Default::default(),
             light: false,
         }
     }
@@ -395,7 +412,22 @@ impl App {
         }
         self.upgrade.tick(ctx, &mut self.state, &mut self.dock);
         self.services_tick(ctx);
+        protocol::pump(self, ctx);
         self.state.tick();
+        self.dock.cfg.sync_quick(&mut self.state);
+        if self.primary_epoch != self.state.serial_session {
+            self.primary_epoch = self.state.serial_session;
+            self.uploads = Default::default();
+            self.wall = Default::default();
+            self.viewer = None;
+            self.nav = Default::default();
+            self.media = Default::default();
+            self.layout = Default::default();
+            self.thread_layout = Default::default();
+            if !self.state.isolated {
+                ctx.data_mut(|d| d.clear());
+            }
+        }
         if !self.state.chat.dm_scope.is_empty() {
             let on = self.dock.cfg.flat_dms.contains(&self.state.chat.dm_scope);
             self.state.set_inline_dm(on);
@@ -442,7 +474,9 @@ impl App {
         {
             self.media.movie = None;
         }
+        self.setup_start(ctx);
         self.surface(ctx);
+        self.first_chat(ctx);
     }
     fn native_panel(&mut self, ctx: &Context) {
         if self.state.api.is_none() {
@@ -453,12 +487,20 @@ impl App {
         } else {
             self.video_overlay(ctx);
             self.photos(ctx);
+            self.uploads.cleanup(&self.state);
             self.workspace(ctx);
-            self.popups(ctx);
-            self.plan_dialog(ctx);
+            self.uploads.dialog(ctx, &mut self.state, self.lang);
+            if !self.state.chat.thread_ui.detached || self.state.chat.extra.picker.is_none() {
+                self.state.chat.extra.thread_picker = false;
+            }
+            if !self.state.chat.extra.thread_picker {
+                self.popups(ctx);
+            }
+            self.scheduled_dialogs(ctx, false);
             self.reminder_dialog(ctx);
             self.preferences(ctx);
-            self.first_chat(ctx);
+            self.dock.cfg.sync_quick(&mut self.state);
+            self.choice_sheet(ctx);
         }
     }
 }

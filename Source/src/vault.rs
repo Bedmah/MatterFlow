@@ -145,3 +145,16 @@ pub fn save(_: u8, _: &Session) -> Result<()> {
 pub fn forget(_: u8) -> Result<()> {
     Ok(())
 }
+
+/// Only change the preference on an exact identity and credential match.
+/// Enabling extra trust requires /users/me. A refusal may precede the retry.
+/// A delayed reply must never replace a different login in the same slot.
+pub fn save_trust(slot: u8, authenticated: &Session) -> Result<()> {
+    let mut current = load(slot)?.ok_or(Error::Vault)?;
+    current.embedded_root = authenticated.embedded_root;
+    current.system_only = authenticated.system_only;
+    if &current != authenticated {
+        return Err(Error::Vault);
+    }
+    save(slot, &current)
+}

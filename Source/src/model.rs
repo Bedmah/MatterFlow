@@ -4,6 +4,7 @@ use std::collections::HashMap;
 #[derive(Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct User {
+    pub roles: String,
     pub email: String,
     pub nickname: String,
     pub position: String,
@@ -142,6 +143,8 @@ pub struct Channel {
     #[serde(default)]
     pub last_post_at: i64,
     #[serde(default)]
+    pub last_root_post_at: i64,
+    #[serde(default)]
     pub total_msg_count: i64,
     #[serde(default)]
     pub delete_at: i64,
@@ -203,6 +206,8 @@ pub struct Membership {
     pub msg_count: i64,
     pub mention_count: i64,
     #[serde(default)]
+    pub mention_count_root: Option<i64>,
+    #[serde(default)]
     pub last_viewed_at: i64,
     #[serde(default)]
     pub notify_props: serde_json::Value,
@@ -243,8 +248,23 @@ pub struct Post {
     #[serde(default)]
     pub metadata: Option<Metadata>,
 }
+impl Post {
+    /// Mattermost reserves system_ for generated events. Custom/integration
+    /// types, file-only messages and /me are still conversation activity.
+    pub fn system_notice(&self) -> bool {
+        self.kind.starts_with("system_") || self.kind == "add_bot_teams_channels"
+    }
+    pub fn sidebar_post(&self, roots_only: bool) -> bool {
+        !self.id.is_empty()
+            && self.create_at > 0
+            && self.delete_at == 0
+            && !self.system_notice()
+            && (!roots_only || self.root_id.is_empty())
+    }
+}
 #[derive(Deserialize, Clone, Default)]
 pub struct Metadata {
+    pub acknowledgements: Option<Vec<crate::peer_progress::Ack>>,
     pub reactions: Option<Vec<Reaction>>,
     pub files: Option<Vec<FileInfo>>,
 }
@@ -321,6 +341,8 @@ pub struct Emoji {
 }
 #[derive(Deserialize)]
 pub struct Presence {
+    #[serde(default)]
+    pub last_activity_at: i64,
     pub user_id: String,
     pub status: String,
 }
@@ -420,6 +442,8 @@ pub enum Command {
     Move(Vec<Category>),
     Order(Vec<String>),
     RemoveCategory(String),
+    ChatAlerts(String, String),
+    ChatSound(String, String),
     Preference(String, String, Option<String>),
     Mute(String, bool),
     Join(String, String, bool),
@@ -543,4 +567,14 @@ fn local_display_names_never_guess_a_login() {
     display_names(2, true, true);
     assert_eq!(u.title(), "Sky");
     display_names(1, false, true);
+}
+
+#[derive(Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct GroupRef {
+    pub id: String,
+    pub name: Option<String>,
+    pub display_name: String,
+    pub allow_reference: bool,
+    pub member_count: Option<usize>,
 }

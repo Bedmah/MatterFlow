@@ -7,6 +7,7 @@ fn main() {
         return;
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    wallpaper_masks(&dir);
     // The pinned sys crate already contains the SDK redistributable.
     use sha2::{Digest, Sha256};
     let cargo = env::var_os("CARGO_HOME")
@@ -72,5 +73,41 @@ fn main() {
     match Command::new(exe).current_dir(&dir).args(args).status() {
         Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", dir.join(file).display()),
         _ => panic!("Resource compiler {exe} failed"),
+    }
+}
+
+// Only packaged SVGs, all paths. No system fonts, remote resources or runtime SVG parser.
+fn wallpaper_masks(out: &std::path::Path) {
+    use resvg::{tiny_skia, usvg};
+    for (i, name) in ["online", "space", "relief", "tech", "cats", "nature"]
+        .iter()
+        .enumerate()
+    {
+        let path = format!("assets/backgrounds/{name}.svg");
+        println!("cargo:rerun-if-changed={path}");
+        let svg =
+            usvg::Tree::from_data(&fs::read(path).unwrap(), &usvg::Options::default()).unwrap();
+        assert_eq!((svg.size().width(), svg.size().height()), (512., 512.));
+        for size in [256u32, 640, 1280] {
+            let mut pixels = tiny_skia::Pixmap::new(size, size).unwrap();
+            let zoom = size as f32 / 512.;
+            resvg::render(
+                &svg,
+                tiny_skia::Transform::from_scale(zoom, zoom),
+                &mut pixels.as_mut(),
+            );
+            let alpha: Vec<_> = pixels.data().iter().skip(3).step_by(4).copied().collect();
+            let mut enc = png::Encoder::new(
+                fs::File::create(out.join(format!("mask-{i}-{size}.png"))).unwrap(),
+                size,
+                size,
+            );
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()
+                .unwrap()
+                .write_image_data(&alpha)
+                .unwrap();
+        }
     }
 }

@@ -62,7 +62,6 @@ impl App {
             || c.extra.picker.take().is_some()
             || c.extra.viewer.take().is_some()
             || c.extra.category.take().is_some()
-            || c.extra.link.take().is_some()
         {
             return;
         }
@@ -105,7 +104,9 @@ impl App {
     pub(super) fn workspace(&mut self, ctx: &Context) {
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
-        let blocked = self.initial_choices()
+        let blocked = choices::showing(ctx, &self.state.chat)
+            || self.uploads.editing()
+            || self.initial_choices()
             || self.state.chat.extra.viewer.is_some()
             || self.media.movie.as_ref().is_some_and(|v| v.expanded)
             || self.nav.modal()
@@ -284,7 +285,7 @@ impl App {
                         .active()
                         .map(|c| c.title(&chat.me.id, &chat.users))
                         .unwrap_or_else(|| "MatterFlow".into());
-                    let width = (ui.available_width() - 124.).max(1.);
+                    let width = (ui.available_width() - 163.).max(1.);
                     let contact = chat
                         .active()
                         .and_then(|ch| ch.peer(&chat.me.id))
@@ -295,19 +296,42 @@ impl App {
                         .map(|s| s.text.split_whitespace().collect::<Vec<_>>().join(" "))
                         .filter(|s| !s.is_empty());
                     let (r, head) = ui.allocate_exact_size(vec2(width, 47.), Sense::click());
+                    let muted = chat.members.get(&chat.current).is_some_and(|m| {
+                        m.notify_props["mark_unread"] == "mention"
+                            || m.notify_props["desktop"] == "none"
+                    });
+                    let indent = if muted {
+                        mark(
+                            ui,
+                            r.left_top() + vec2(9., 12.),
+                            "bell-off",
+                            16.,
+                            dim_color(),
+                        );
+                        23.
+                    } else {
+                        0.
+                    };
                     super::status::name(
                         ui,
                         &mut self.media,
                         chat,
                         contact,
                         lang,
-                        r.left_top() + vec2(0., 12.),
+                        r.left_top() + vec2(indent, 12.),
                         &name,
                         semibold(17.),
                         txt_color(),
-                        width,
+                        (width - indent).max(0.),
                     );
                     let online = chat.online;
+                    let head = if let Some(stamp) =
+                        contact.and_then(|u| super::status::line(chat, u, lang).1)
+                    {
+                        head.on_hover_text(stamp)
+                    } else {
+                        head
+                    };
                     let (status, color) = if let Some(peer) = chat
                         .active()
                         .and_then(|c| c.peer(&chat.me.id))
@@ -315,12 +339,10 @@ impl App {
                     {
                         if let Some(p) = chat.extra.presence.get(peer) {
                             (
-                                super::panel::status(lang, p).to_string(),
-                                if p == "online" {
-                                    ok_color()
-                                } else {
-                                    dim_color()
-                                },
+                                contact
+                                    .map(|u| super::status::line(chat, u, lang).0)
+                                    .unwrap_or_else(|| super::panel::status(lang, p).into()),
+                                super::status::color(p),
                             )
                         } else {
                             (
@@ -417,6 +439,29 @@ impl App {
                             self.state.teams();
                             self.state.page(false)
                         }
+                        if let Some(ch) = self.state.chat.active() {
+                            let (_, r) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
+                            mark(
+                                ui,
+                                r.rect.center(),
+                                "ellipsis",
+                                19.,
+                                if r.hovered() {
+                                    acc_color()
+                                } else {
+                                    dim_color()
+                                },
+                            );
+                            let mut choice = None;
+                            Popup::menu(&r).show(|ui| {
+                                choice = leave_menu(ui, &self.state.chat, ch, lang);
+                            });
+                            qa_rect(ui, &self.state, "qa_chat_actions", r.rect);
+                            r.on_hover_text(t("Действия с чатом", "Chat actions"));
+                            if let Some(cmd) = choice {
+                                self.state.command(cmd);
+                            }
+                        }
                     });
                 });
             });
@@ -509,6 +554,9 @@ impl App {
                         }
                         if ui.button(t("Создать категорию", "New category")).clicked()
                         {
+                            s.chat.extra.folder_focus = true;
+                            s.chat.extra.folder_person = None;
+                            s.chat.extra.folder_partial = false;
                             s.chat.extra.category = Some(Category::default());
                             ui.close()
                         }
@@ -581,6 +629,10 @@ impl App {
                 let mut edit = None;
                 let mut profile = None;
                 let c = &s.chat;
+                let key = format!("{}-{}-{}", s.slot, c.dm_scope, c.team);
+                let prefs = self.desktop.folders().entry(key).or_default();
+                prefs.migrate(c);
+                let mut sequences = Vec::new();
                 let term = c.filter.to_lowercase();
                 let cats = &c.extra.categories;
                 let by: std::collections::HashMap<_, _> = c
@@ -634,21 +686,19 @@ impl App {
                         .iter()
                         .filter_map(|id| by.get(id.as_str()).copied())
                         .collect();
-                    if cat.sorting == "recent"
-                        || cat.kind == "direct_messages" && cat.sorting.is_empty()
+                    nav::sort_key(&cat.id, Some(k), c, prefs, &mut list);
+                    sequences.push(list.clone());
+                    if list.is_empty()
+                        && (cat.kind == "favorites"
+                            || self.dock.cfg.hide_empty && cat.kind != "custom")
                     {
-                        list.sort_by_key(|i| std::cmp::Reverse(c.channels[*i].last_post_at))
-                    } else if cat.sorting == "alpha" || cat.sorting.is_empty() {
-                        list.sort_by_cached_key(|i| {
-                            c.channels[*i].title(&c.me.id, &c.users).to_lowercase()
-                        })
-                    }
-                    if list.is_empty() && (cat.kind == "favorites" || self.dock.cfg.hide_empty) {
                         continue;
                     }
                     push(Some(k), list, cat.collapsed)
                 }
-                push(None, (0..c.channels.len()).collect(), false);
+                let mut remaining: Vec<_> = (0..c.channels.len()).collect();
+                nav::sort_key("all", None, c, prefs, &mut remaining);
+                push(None, remaining, false);
                 let row = if self.dock.cfg.compact_rows { 32. } else { 38. };
                 ui.spacing_mut().item_spacing.y = 1.;
                 ScrollArea::vertical()
@@ -681,10 +731,12 @@ impl App {
                                     && c.desk.page == Shelf::Chat;
                                 let name = ch.title(&c.me.id, &c.users);
                                 let m = c.members.get(&ch.id);
-                                let mentions = m.map_or(0, |v| v.mention_count);
-                                let muted =
-                                    m.is_some_and(|m| m.notify_props["mark_unread"] == "mention");
-                                let new = unread(c, ch) && !active;
+                                let mentions = c.mentions(ch);
+                                let muted = m.is_some_and(|m| {
+                                    m.notify_props["mark_unread"] == "mention"
+                                        || m.notify_props["desktop"] == "none"
+                                });
+                                let new = unread(c, ch);
                                 if active || r.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
@@ -768,8 +820,17 @@ impl App {
                                         font(15.)
                                     },
                                     fg,
-                                    rect.width() - 79.,
+                                    (rect.width() - if muted { 98. } else { 79. }).max(0.),
                                 );
+                                if muted {
+                                    mark(
+                                        ui,
+                                        pos2(rect.right() - 41., mid),
+                                        "bell-off",
+                                        15.,
+                                        dim_color(),
+                                    );
+                                }
                                 let end = pos2(rect.right() - 17., mid);
                                 if active {
                                     ui.painter().rect_filled(
@@ -862,31 +923,8 @@ impl App {
                                             }
                                         }
                                     });
-                                    if ui
-                                        .button(if muted {
-                                            t("Включить уведомления", "Unmute")
-                                        } else {
-                                            t("Отключить уведомления", "Mute")
-                                        })
-                                        .clicked()
-                                    {
-                                        action = Some(Command::Mute(ch.id.clone(), !muted));
-                                        ui.close()
-                                    }
-                                    if matches!(ch.kind.as_str(), "D" | "G")
-                                        && ui.button(t("Скрыть диалог", "Hide chat")).clicked()
-                                    {
-                                        action = Some(Command::Preference(
-                                            if peer.is_some() {
-                                                "direct_channel_show"
-                                            } else {
-                                                "group_channel_show"
-                                            }
-                                            .into(),
-                                            peer.unwrap_or(&ch.id).to_owned(),
-                                            Some("false".into()),
-                                        ));
-                                        ui.close()
+                                    if let Some(a) = leave_menu(ui, c, ch, l) {
+                                        action = Some(a);
                                     }
                                 });
                             } else if let Some(cat) = cat {
@@ -941,22 +979,22 @@ impl App {
                                         ui.close()
                                     }
                                     if cat.kind != "managed" {
-                                        for (val, name) in [
-                                            ("", t("По умолчанию", "Default")),
-                                            ("alpha", t("По имени", "Alphabetical")),
-                                            ("recent", t("По активности", "Recent")),
-                                            ("manual", t("Вручную", "Manual")),
-                                        ] {
-                                            if ui
-                                                .selectable_label(cat.sorting == val, name)
-                                                .clicked()
-                                            {
-                                                let mut v = cat.clone();
-                                                v.sorting = val.into();
-                                                action = Some(Command::Category(v));
-                                                ui.close()
-                                            }
-                                        }
+                                        kit::submenu(
+                                            ui,
+                                            "list",
+                                            t("Сортировка", "Sort"),
+                                            |ui| {
+                                                nav::sort_choices(
+                                                    ui,
+                                                    l,
+                                                    &cat.id,
+                                                    Some(k),
+                                                    &sequences[k],
+                                                    c,
+                                                    prefs,
+                                                )
+                                            },
+                                        );
                                     }
                                     ui.separator();
                                     for (i, label) in [
@@ -976,19 +1014,42 @@ impl App {
                             if let Some(target) = cat
                                 && let Some(id) = r.dnd_hover_payload::<String>()
                                 && let Some(ch) = by.get(id.as_str()).map(|i| &c.channels[*i])
+                                && term.is_empty()
                                 && allowed(target, ch)
                             {
-                                ui.painter().hline(
-                                    rect.x_range(),
-                                    rect.top(),
-                                    Stroke::new(2_f32, acc_color()),
-                                );
-                                if r.dnd_release_payload::<String>().is_some() {
-                                    action = Some(c.extra.moved(
-                                        &id,
-                                        &target.id,
-                                        entry.map(|i| c.channels[i].id.as_str()),
-                                    ))
+                                let same = target.channel_ids.contains(&id);
+                                let to = entry.map(|i| c.channels[i].id.as_str());
+                                if !same
+                                    || to.is_some_and(|dest| {
+                                        prefs.can_move(&target.id, std::slice::from_ref(&id), dest)
+                                    })
+                                {
+                                    let below = same
+                                        && ctx
+                                            .pointer_interact_pos()
+                                            .is_some_and(|p| p.y > rect.center().y);
+                                    ui.painter().hline(
+                                        rect.x_range(),
+                                        if below { rect.bottom() } else { rect.top() },
+                                        Stroke::new(2_f32, acc_color()),
+                                    );
+                                    if r.dnd_release_payload::<String>().is_some() {
+                                        if !same {
+                                            action = Some(c.extra.moved(&id, &target.id, None))
+                                        } else if let Some(to) = to
+                                            && let Some(k) =
+                                                cats.iter().position(|v| v.id == target.id)
+                                        {
+                                            prefs.move_rows(
+                                                &target.id,
+                                                c,
+                                                &sequences[k],
+                                                std::slice::from_ref(&id),
+                                                to,
+                                                below,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1002,6 +1063,9 @@ impl App {
                     s.profile(&id)
                 }
                 if let Some(cat) = edit {
+                    s.chat.extra.folder_focus = true;
+                    s.chat.extra.folder_person = None;
+                    s.chat.extra.folder_partial = false;
                     s.chat.extra.category = Some(cat)
                 }
                 if let Some(cmd) = action {
@@ -1035,17 +1099,46 @@ fn list_limits(window: f32, classic: bool) -> (f32, f32, f32) {
     }
 }
 pub(super) fn divider(ui: &mut Ui, width: &mut f32, window: f32, classic: bool) {
+    let (min, _, max) = list_limits(window, classic);
+    grip(ui, width, min, max, 0., false);
+}
+pub(super) fn grip(
+    ui: &mut Ui,
+    width: &mut f32,
+    min: f32,
+    max: f32,
+    reset: f32,
+    right_panel: bool,
+) {
     let area = ui.clip_rect();
     let scale = ui.ctx().pixels_per_point();
-    let edge = (area.right() * scale).round() / scale;
-    let rect = place(area.right() - 8., area.top(), 8., area.height());
+    let edge = (if right_panel {
+        area.left()
+    } else {
+        area.right()
+    } * scale)
+        .round()
+        / scale;
+    let rect = place(
+        if right_panel {
+            area.left()
+        } else {
+            area.right() - 8.
+        },
+        area.top(),
+        8.,
+        area.height(),
+    );
+    if cfg!(feature = "lab") && right_panel {
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new("qa_rg"), rect));
+    }
     let id = ui.make_persistent_id("chat_divider");
     let b = ui
         .interact(rect, id, Sense::click_and_drag())
         .on_hover_cursor(CursorIcon::ResizeHorizontal);
     let dragging = b.dragged_by(PointerButton::Primary);
     if b.double_clicked() {
-        *width = 0.;
+        *width = reset;
         ui.ctx().request_repaint();
     } else if dragging {
         // Absolute distance from the initial press avoids drift and a jump when
@@ -1057,14 +1150,14 @@ pub(super) fn divider(ui: &mut Ui, width: &mut f32, window: f32, classic: bool) 
         let initial = ui
             .data(|d| d.get_temp::<f32>(start))
             .unwrap_or(area.width());
-        let (min, _, max) = list_limits(window, classic);
+
         let dx = ui.input(|i| {
             i.pointer
                 .press_origin()
                 .zip(i.pointer.interact_pos())
                 .map_or(0., |(a, b)| b.x - a.x)
         });
-        let next = ((initial + dx) * scale).round() / scale;
+        let next = ((initial + if right_panel { -dx } else { dx }) * scale).round() / scale;
         *width = next.clamp(min, max);
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         ui.ctx().request_repaint();
@@ -1073,14 +1166,24 @@ pub(super) fn divider(ui: &mut Ui, width: &mut f32, window: f32, classic: bool) 
     let glow = ui.ctx().animate_bool_with_time(id.with("grip"), hot, 0.10);
     let px = scale.round().max(1.) / scale;
     ui.painter().rect_filled(
-        place(edge - px, area.top(), px, area.height()),
+        place(
+            if right_panel { edge } else { edge - px },
+            area.top(),
+            px,
+            area.height(),
+        ),
         0,
         line_color(),
     );
     if glow > 0. {
         let color = if dragging { acc_color() } else { dim_color() };
         ui.painter().rect_filled(
-            place(edge - 6., area.center().y - 21., 3., 42.),
+            place(
+                if right_panel { edge + 3. } else { edge - 6. },
+                area.center().y - 21.,
+                3.,
+                42.,
+            ),
             2,
             color.gamma_multiply(glow),
         );
@@ -1091,7 +1194,8 @@ pub(super) fn allowed(cat: &Category, ch: &Channel) -> bool {
         "managed" => false,
         "direct_messages" => matches!(ch.kind.as_str(), "D" | "G"),
         "channels" => matches!(ch.kind.as_str(), "O" | "P"),
-        _ => true,
+        "custom" | "favorites" => true,
+        _ => false,
     }
 }
 pub(super) fn category_title(l: Lang, c: &Category) -> String {
@@ -1164,4 +1268,58 @@ fn stable_divider() {
             }
         }
     }
+}
+
+pub(super) fn leave_menu(
+    ui: &mut Ui,
+    c: &crate::controller::Chat,
+    ch: &Channel,
+    l: Lang,
+) -> Option<Command> {
+    let t = |a, b| l.t(a, b);
+    ui.set_width(234.);
+    choices::notifications(ui, c, ch, l, true);
+    if matches!(ch.kind.as_str(), "G" | "D") {
+        let peer = ch.peer(&c.me.id);
+        if ui
+            .button(t("Скрыть из списка", "Hide from list"))
+            .on_hover_text(t(
+                "Новое сообщение может вернуть чат в список",
+                "A new post can bring this conversation back",
+            ))
+            .clicked()
+        {
+            ui.close();
+            return Some(Command::Preference(
+                if peer.is_some() {
+                    "direct_channel_show"
+                } else {
+                    "group_channel_show"
+                }
+                .into(),
+                peer.unwrap_or(&ch.id).to_owned(),
+                Some("false".into()),
+            ));
+        }
+    } // The standard channel membership endpoint rejects direct and group conversations.
+    if matches!(ch.kind.as_str(), "P" | "O") {
+        if ch.name == "town-square" && !c.me.roles.split_whitespace().any(|r| r == "system_guest") {
+            ui.add_enabled(false, button(t("Выйти из канала", "Leave channel")));
+            ui.label(small(t(
+                "Обязательный канал команды",
+                "Required team channel",
+            )));
+            return None;
+        }
+        ui.separator();
+        let label = t("Выйти из канала", "Leave channel");
+        let exit = kit::command(ui, "log-out", label, true, false);
+        #[cfg(feature = "lab")]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("qa_exit"), exit.rect));
+        if exit.clicked() {
+            choices::leave(ui, c, ch)
+        }
+    }
+    None
 }

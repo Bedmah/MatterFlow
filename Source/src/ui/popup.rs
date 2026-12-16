@@ -1,5 +1,50 @@
 use super::*;
 use crate::controller::Chat;
+pub(super) fn pin_menu(b: &Response, c: &Chat, name: &str, l: Lang) -> bool {
+    let pinned = c.quick.favorite(name);
+    let full = !pinned && c.quick.favorites.len() >= 6;
+    let mut change = false;
+    let id = b.id.with(("pin-item", name, &c.drag_nonce));
+    let frame = b.ctx.cumulative_frame_nr();
+    let mut open = b.secondary_clicked()
+        || b.ctx
+            .data(|d| d.get_temp::<u64>(id))
+            .is_some_and(|last| last + 1 >= frame);
+    if open {
+        Popup::from_response(b)
+            .id(id)
+            .kind(PopupKind::Menu)
+            .open_bool(&mut open)
+            .show(|ui| {
+                let item = ui.add_enabled(
+                    !full,
+                    button(if pinned {
+                        l.t("Убрать из избранного", "Remove from favorites")
+                    } else if full {
+                        l.t("Избранное заполнено · 6", "Favorites full · 6")
+                    } else {
+                        l.t("В избранное", "Add to favorites")
+                    }),
+                );
+                if cfg!(feature = "lab") {
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(Id::new("qa_pin"), item.rect));
+                }
+                if item.clicked() {
+                    change = true;
+                    ui.close();
+                }
+            });
+        b.ctx.data_mut(|d| {
+            if open && !change {
+                d.insert_temp(id, frame)
+            } else {
+                d.remove::<u64>(id)
+            }
+        });
+    }
+    change
+}
 pub(super) fn glyph(ui: &Ui, m: &mut media::Media, c: &Chat, name: &str, at: Pos2, size: f32) {
     draw_glyph(ui, m, &c.extra.emoji, name, at, size)
 }
@@ -38,8 +83,36 @@ pub(super) fn paint_emoji(
     };
     if let Some((id, dims)) = m.texture(ui.ctx(), key) {
         let rect = Rect::from_center_size(at, dims * (size / dims.max_elem().max(1.)));
-        Image::new((id, rect.size())).paint_at(ui, rect);
+        let clip = ui
+            .clip_rect()
+            .intersect(Rect::from_center_size(at, Vec2::splat(size + 2.)));
+        ui.painter().with_clip_rect(clip).image(
+            id,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
     } else {
+        if name == "heart" {
+            let pts = (0..=48)
+                .map(|k| {
+                    let a = k as f32 * std::f32::consts::TAU / 48.;
+                    let y =
+                        13. * a.cos() - 5. * (2. * a).cos() - 2. * (3. * a).cos() - (4. * a).cos();
+                    at + vec2(16. * a.sin().powi(3), -y - 2.) * (size / 32.)
+                })
+                .collect::<Vec<_>>();
+            let mut mesh = Mesh::default();
+            for pair in pts.windows(2) {
+                let i = mesh.vertices.len() as u32;
+                for p in [at, pair[0], pair[1]] {
+                    mesh.colored_vertex(p, Color32::from_rgb(242, 84, 108));
+                }
+                mesh.add_triangle(i, i + 1, i + 2);
+            }
+            ui.painter().add(mesh);
+            return;
+        }
         if neutral && symbol.starts_with(':') {
             mark(ui, at, "message-circle", size, dim_color());
             return;
@@ -82,17 +155,73 @@ impl App {
             integration(ctx, s, l);
             return;
         }
+        if let Some(name) = s.chat.navigator.group.clone() {
+            let mut profile = None;
+            let mut more = false;
+            let mut close = false;
+            let nav = &s.chat.navigator;
+            let modal = kit::modal("mention-group").show(ctx, |ui| {
+                ui.set_width(338.);
+                ui.horizontal(|ui| {
+                    ui.label(title(format!("@{name}"), 18.));
+                    close = ui.button("×").clicked();
+                });
+                if let Some(g) = nav.groups.get(&name) {
+                    ui.label(&g.display_name);
+                    if let Some(n) = g.member_count {
+                        ui.label(small(format!("{} · {n}", t("Участники", "Members"))));
+                    }
+                }
+                ui.separator();
+                ScrollArea::vertical().max_height(350.).show(ui, |ui| {
+                    for user in &nav.people {
+                        if ui
+                            .button(format!("{}   @{}", user.title(), user.username))
+                            .clicked()
+                        {
+                            profile = Some(user.id.clone());
+                        }
+                    }
+                });
+                if s.running("reference-members") {
+                    ui.spinner();
+                } else if nav.group_denied {
+                    ui.label(small(t(
+                        "Список участников недоступен",
+                        "Member list unavailable",
+                    )));
+                } else if nav.group_more {
+                    more = ui.button(t("Показать ещё", "More")).clicked();
+                }
+            });
+            if more {
+                s.show_group(name, true);
+            }
+            if close || modal.should_close() || profile.is_some() {
+                s.chat.navigator.group = None;
+            }
+            if let Some(id) = profile {
+                s.profile(&id);
+            }
+            return;
+        }
         if let Some(target) = s.chat.extra.picker.clone() {
             let status = target == "status/";
+            let favorite = target == "favorite/";
+            let mut pin = None;
+            let mut over_limit = false;
             let mut choice = None;
             let mut next = false;
             let loading = s.running("custom");
             let mut close = false;
             let response = kit::modal("pickemoji").show(ctx, |ui| {
-                ui.set_width(407.);
+                let width = (ctx.content_rect().width() - 52.).clamp(220., 407.);
+                ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(title(
-                        if status {
+                        if favorite {
+                            t("Избранные реакции", "Favorite reactions")
+                        } else if status {
                             t("Эмодзи статуса", "Status emoji")
                         } else if target.is_empty() {
                             t("Эмодзи", "Emoji")
@@ -105,6 +234,22 @@ impl App {
                         close = tool(ui, "x", t("Закрыть", "Close"), 32.).clicked()
                     });
                 });
+                let now = ui.input(|i| i.time);
+                if ui
+                    .data(|d| d.get_temp::<f64>(Id::new("favorites-limit")))
+                    .is_some_and(|t| t > now)
+                {
+                    ui.ctx()
+                        .layer_painter(LayerId::new(Order::Tooltip, Id::new("fav-tip")))
+                        .text(
+                            ui.min_rect().center_top() + vec2(0., -33.),
+                            Align2::CENTER_CENTER,
+                            t("В избранном уже 6 реакций", "Favorites full · 6"),
+                            font(13.),
+                            acc_color(),
+                        );
+                    ui.ctx().request_repaint_after(Duration::from_millis(1500));
+                }
                 let ex = &mut s.chat.extra;
                 if status {
                     ui.horizontal(|ui| {
@@ -241,9 +386,11 @@ impl App {
                             && (query.is_empty()
                                 || e.shortcodes().any(|v| v.contains(&query))
                                 || e.name().contains(&query))
-                            && let Some(n) = e.shortcode()
+                            && let Some(n) =
+                                e.shortcode().and_then(crate::controller::quick::standard)
                         {
                             if ex.tone != 0
+                                && crate::controller::quick::tones(n)
                                 && e.skin_tones().and_then(|mut it| it.nth(ex.tone)).is_some()
                             {
                                 names.push(format!("{n}{}", rich::TONES[ex.tone]));
@@ -260,20 +407,57 @@ impl App {
                 }
                 ScrollArea::vertical()
                     .id_salt(("emojis", ex.picker_group, query))
-                    .max_height(276.)
+                    .max_height((ctx.content_rect().height() - 268.).clamp(66., 276.))
                     .show_rows(ui, 36., names.len().div_ceil(10), |ui, range| {
                         for row in range {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x =
+                                    ((width - 340.) / 9.).clamp(0., 6.);
                                 for name in names.iter().skip(row * 10).take(10) {
-                                    let (rect, r) =
-                                        ui.allocate_exact_size(Vec2::splat(34.), Sense::click());
-                                    if r.hovered() {
-                                        ui.painter().rect_filled(rect, 7, selected_color());
+                                    let (rect, r) = ui.allocate_exact_size(
+                                        Vec2::splat((width / 10.).min(34.)),
+                                        Sense::click(),
+                                    );
+                                    if s.isolated && row == 0 && name == &names[0] {
+                                        ui.ctx()
+                                            .data_mut(|d| d.insert_temp(Id::new("qa_emoji"), rect));
+                                    }
+                                    let pinned = s.chat.quick.favorite(name);
+                                    let own = s
+                                        .chat
+                                        .feed
+                                        .posts
+                                        .iter()
+                                        .chain(&s.chat.results)
+                                        .find(|p| p.id == target)
+                                        .is_some_and(|p| {
+                                            p.reactions().iter().any(|r| {
+                                                r.user_id == s.chat.me.id && r.emoji_name == *name
+                                            })
+                                        });
+                                    if pinned {
+                                        mark(
+                                            ui,
+                                            rect.right_top() + vec2(-4., 5.),
+                                            "star",
+                                            10.,
+                                            acc_color(),
+                                        );
+                                    }
+                                    if pin_menu(&r, &s.chat, name, l) || favorite && r.clicked() {
+                                        pin = Some(name.clone());
+                                    }
+                                    if own || r.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            7,
+                                            if own { selected_color() } else { field_color() },
+                                        );
                                     }
                                     glyph(ui, &mut self.media, &s.chat, name, rect.center(), 22.);
-                                    if r.on_hover_text(format!(":{name}:"))
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .clicked()
+
+                                    if !favorite
+                                        && r.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                     {
                                         choice = Some(name.clone());
                                         close = true
@@ -283,6 +467,14 @@ impl App {
                         }
                     });
             });
+            if let Some(n) = pin {
+                over_limit = !s.chat.quick.favorite(&n) && s.chat.quick.favorites.len() >= 6;
+                s.chat.quick.toggle(n);
+            }
+            if over_limit {
+                let time = ctx.input(|i| i.time);
+                ctx.data_mut(|v| v.insert_temp(Id::new("favorites-limit"), time + 1.4));
+            }
             if next {
                 s.next_custom()
             }
@@ -298,7 +490,19 @@ impl App {
                     s.chat.extra.picker_query.clear();
                 } else if let Some(key) = target.strip_prefix("draft/") {
                     if s.chat.valid_slot(key) {
-                        s.chat.drafts.text(key).push_str(&format!(":{name}: "));
+                        if !s.chat.extra.emoji.iter().any(|e| e.name == name)
+                            && let Some(e) = s
+                                .chat
+                                .desk
+                                .more_emoji
+                                .iter()
+                                .find(|e| e.name == name)
+                                .cloned()
+                        {
+                            s.chat.extra.emoji.push(e)
+                        }
+                        let id = Id::new(("compose", &s.chat.dm_scope, key));
+                        editor::insert(ctx, id, s.chat.drafts.text(key), &format!(":{name}:"));
                         if key.contains(':') {
                             s.chat.thread_ui.editor_focus = true
                         } else {
@@ -325,42 +529,91 @@ impl App {
         if let Some(mut cat) = s.chat.extra.category.clone() {
             let mut cmd = None;
             let mut cancel = false;
+            let focus = std::mem::take(&mut s.chat.extra.folder_focus);
+            let busy = s.running("command");
+            let partial = s.chat.extra.folder_partial;
+            if cat.id.is_empty() && focus {
+                let base = t("Новая папка", "New folder");
+                cat.display_name = (1..)
+                    .map(|i| {
+                        if i == 1 {
+                            base.into()
+                        } else {
+                            format!("{base} {i}")
+                        }
+                    })
+                    .find(|v| {
+                        !s.chat
+                            .extra
+                            .categories
+                            .iter()
+                            .any(|a| a.display_name.to_lowercase() == v.to_lowercase())
+                    })
+                    .unwrap();
+            }
             let r = kit::modal("category").show(ctx, |ui| {
-                ui.set_width(310.);
-                ui.label(title(t("Категория", "Category"), 18.));
-                ui.add(
-                    TextEdit::singleline(&mut cat.display_name)
-                        .hint_text(t("Название", "Name"))
-                        .char_limit(64)
-                        .margin(9)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.set_width(316.);
+                ui.label(title(
+                    if cat.id.is_empty() {
+                        t("Создать папку", "New folder")
+                    } else {
+                        t("Папка", "Folder")
+                    },
+                    18.,
+                ));
+                let mut out = ui
+                    .add_enabled_ui(!partial && !busy, |ui| {
+                        TextEdit::singleline(&mut cat.display_name)
+                            .hint_text(t("Название", "Name"))
+                            .char_limit(64)
+                            .margin(9)
+                            .desired_width(f32::INFINITY)
+                            .show(ui)
+                    })
+                    .inner;
+                if focus {
+                    out.response.request_focus();
+                    out.state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(cat.display_name.chars().count()),
+                        )));
+                    out.state.store(ctx, out.response.id);
+                }
+                if partial {
+                    let saved = s
+                        .chat
+                        .extra
+                        .categories
+                        .iter()
+                        .find(|f| f.id == cat.id)
+                        .map_or(0, |f| f.channel_ids.len());
+                    ui.label(format!(
+                        "{} {saved}",
+                        t(
+                            "Папка создана. Не все изменения подтверждены. Чатов сохранено —",
+                            "Folder created. Changes not fully confirmed. Saved chats —"
+                        )
+                    ));
+                } else if let Some(u) = &s.chat.extra.folder_person {
+                    ui.label(small(u.title()));
+                }
                 ui.horizontal(|ui| {
-                    if cat.kind == "custom" {
-                        ui.menu_button(t("Удалить", "Delete"), |ui| {
-                            ui.label(t(
-                                "Каналы останутся доступны",
-                                "Channels will remain available",
-                            ));
-                            if ui
-                                .add_enabled(
-                                    !s.running("command"),
-                                    button(t("Удалить папку", "Delete folder")),
-                                )
-                                .clicked()
-                            {
-                                cmd = Some(Command::RemoveCategory(cat.id.clone()));
-                                ui.close()
-                            }
-                        });
-                    }
                     cancel = ui.add(button(t("Отмена", "Cancel"))).clicked();
                     if ui
                         .add_enabled(
                             !cat.display_name.trim().is_empty() && !s.running("command"),
-                            primary(t("Сохранить", "Save")),
+                            primary(if partial {
+                                t("Повторить", "Retry")
+                            } else {
+                                t("Сохранить", "Save")
+                            }),
                         )
                         .clicked()
+                        || !busy
+                            && !cat.display_name.trim().is_empty()
+                            && ctx.input(|i| i.key_pressed(Key::Enter))
                     {
                         cmd = Some(Command::Category(cat.clone()))
                     }
@@ -369,31 +622,17 @@ impl App {
                     ui.colored_label(bad_color(), l.error(e));
                 }
             });
-            s.chat.extra.category = if cancel || r.should_close() {
-                None
+            if !busy && (cancel || r.should_close() || ctx.input(|i| i.key_pressed(Key::Escape))) {
+                s.chat.extra.category = None;
+                s.chat.extra.folder_person = None;
+                s.chat.extra.folder_partial = false;
             } else {
-                Some(cat)
-            };
-            if let Some(command) = cmd {
-                s.command(command)
-            }
-        }
-        if let Some(url) = s.chat.extra.link.clone() {
-            let mut close = false;
-            let r = kit::modal("external").show(ctx, |ui| {
-                ui.set_width(380.);
-                ui.label(title(t("Открыть в браузере?", "Open in browser?"), 17.));
-                ui.label(&url);
-                ui.horizontal(|ui| {
-                    close = ui.add(button(t("Отмена", "Cancel"))).clicked();
-                    if ui.add(primary(t("Открыть", "Open"))).clicked() && rich::safe(&url) {
-                        ctx.open_url(OpenUrl::new_tab(url));
-                        close = true
-                    }
-                });
-            });
-            if close || r.should_close() {
-                s.chat.extra.link = None
+                s.chat.extra.category = Some(cat.clone());
+                if let Some(Command::Category(cat)) = cmd {
+                    s.save_folder(cat);
+                } else if let Some(command) = cmd {
+                    s.command(command);
+                }
             }
         }
     }

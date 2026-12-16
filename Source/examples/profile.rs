@@ -464,6 +464,8 @@ impl eframe::App for Benchmark {
     }
 }
 fn main() -> eframe::Result {
+    // Compile-check the desktop entry points without binding this fixture to the installed client.
+    let _ = (ui::paste_hook, ui::protocol::launch);
     let start = Instant::now();
     let options = eframe::NativeOptions {
         centered: true,

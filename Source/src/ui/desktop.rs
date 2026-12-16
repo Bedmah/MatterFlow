@@ -7,7 +7,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 thread_local! {static LOCKED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 enum Target {
-    Native(String, crate::controller::Alert),
+    Native(Page, u64, String, crate::controller::Alert),
     Test,
     Web(Page, u64, express::Notice),
 }
@@ -51,6 +51,27 @@ unsafe extern "system" fn window(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if msg == WM_COPYDATA && unsafe { super::protocol::receive(l) } {
+        // A hidden viewport may not run an egui frame even after a repaint
+        // request. Wake it asynchronously after validating the handoff.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                ShowWindowAsync(hwnd, SW_RESTORE);
+            }
+        }
+        CLICK.with_borrow(|v| {
+            if let Some(ctx) = &v.0 {
+                ctx.request_repaint()
+            }
+        });
+        return 1;
+    }
+    if msg == WM_POWERBROADCAST && matches!(w, 4 | 7 | 18) {
+        matterflow::activity::block(2, w == 4);
+    }
+    if msg == WM_WTSSESSION_CHANGE && matches!(w, 1..=4) {
+        matterflow::activity::block(4, matches!(w, 2 | 4));
+    }
     if msg == WM_SETTINGCHANGE
         || msg == WM_TIMECHANGE
         || msg == WM_POWERBROADCAST
@@ -68,6 +89,7 @@ unsafe extern "system" fn window(
     }
     if msg == WM_WTSSESSION_CHANGE && matches!(w, 7 | 8) {
         LOCKED.set(w == 7);
+        matterflow::activity::block(1, w == 7);
         CLICK.with_borrow(|pair| {
             if let Some(ctx) = &pair.0 {
                 ctx.request_repaint()
@@ -93,12 +115,52 @@ unsafe extern "system" fn window(
             }
             action = WM_APP + cmd;
         }
+        let exiting = action == WM_APP + tray::QUIT;
         let ctx = CLICK.with_borrow_mut(|pair| {
+            if exiting {
+                // A user-requested shutdown must not be lost behind queued balloons.
+                pair.1.clear();
+            }
             if pair.1.len() < 32 {
                 pair.1.push_back((action, w as u32));
             }
             pair.0.clone()
         });
+        // A hidden, minimized Win32 viewport can stop producing redraws.
+        // Wake it for a user action so the normal eframe close path can flush
+        // drafts and account state. Never show a conversation when quitting.
+        let open = matches!(action, WM_LBUTTONUP | NIN_BALLOONUSERCLICK)
+            || action > WM_APP
+                && matches!(
+                    action - WM_APP,
+                    tray::RESTORE | tray::SETTINGS | tray::ADD | tray::CHECK | tray::SERVICE..
+                );
+        if exiting || open {
+            // SAFETY: this is our own subclassed HWND, on its UI thread.
+            unsafe {
+                if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                    if exiting {
+                        use windows_sys::Win32::Graphics::Dwm::{
+                            DWMWA_CLOAK, DwmSetWindowAttribute,
+                        };
+                        let cloak = 1i32;
+                        if DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_CLOAK as u32,
+                            (&raw const cloak).cast(),
+                            4,
+                        ) >= 0
+                        {
+                            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                        } else {
+                            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                        }
+                    } else {
+                        ShowWindowAsync(hwnd, SW_RESTORE);
+                    }
+                }
+            }
+        }
         if let Some(ctx) = ctx {
             ctx.request_repaint()
         }
@@ -124,6 +186,7 @@ fn fill(out: &mut [u16], s: &str) {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Options {
+    silent_chats: std::collections::HashSet<String>,
     light: bool,
     en: bool,
     tray: bool,
@@ -169,7 +232,6 @@ pub(super) struct Desktop {
     badge: Option<String>,
     target: Option<Target>,
     pub hidden: bool,
-    session: u64,
     error: bool,
     level: u8,
     testing: bool,
@@ -197,7 +259,7 @@ impl Desktop {
             badge: None,
             target: None,
             hidden: false,
-            session: 0,
+
             error: false,
             level: 2,
             testing: false,
@@ -223,6 +285,43 @@ impl Desktop {
             self.checkpoint = Instant::now();
             self.save_options()
         }
+    }
+    pub(super) fn chat_sound(&self, scope: &str, ch: &str) -> bool {
+        !self
+            .opts
+            .silent_chats
+            .contains(&crate::controller::conversation::scope(scope, ch))
+    }
+    fn allow_native_sound(&self, chat: &crate::controller::Chat, ch: &str) -> bool {
+        self.chat_sound(&chat.dm_scope, ch)
+            && chat.me.notify_props["desktop_sound"] != "false"
+            && chat.me.notify_props["desktop_sound"] != "off"
+            && chat.members.get(ch).is_none_or(|m| {
+                !matches!(
+                    m.notify_props["desktop_sound"].as_str(),
+                    Some("off" | "false")
+                )
+            })
+    }
+    pub(super) fn set_chat_sound(&mut self, scope: &str, ch: &str, on: bool) {
+        let key = crate::controller::conversation::scope(scope, ch);
+        if on {
+            self.opts.silent_chats.remove(&key);
+        } else {
+            self.opts.silent_chats.insert(key);
+        }
+        self.save_options();
+    }
+    pub(super) fn setup_audio(&self) -> bool {
+        self.opts.sound < 2
+    }
+    pub(super) fn finish_setup(&mut self, cfg: &Prefs, light: bool, sound: bool) {
+        if sound != self.setup_audio() {
+            self.opts.sound = if sound { 0 } else { 2 }
+        }
+        self.opts.services.clone_from(cfg);
+        self.opts.light = light;
+        self.save_options()
     }
     fn save_options(&mut self) {
         if self.enabled
@@ -276,6 +375,8 @@ impl Desktop {
             if SetWindowSubclass(hwnd, Some(window), 1, 0) == 0 {
                 return;
             }
+            super::protocol::ready(hwnd);
+            CLICK.with_borrow_mut(|v| v.0 = Some(ctx.clone()));
             TASKBAR.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
             self.icon.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             self.icon.hWnd = hwnd;
@@ -288,13 +389,10 @@ impl Desktop {
             }
             fill(&mut self.icon.szTip, "MatterFlow");
             if Shell_NotifyIconW(NIM_ADD, &self.icon) == 0 {
-                RemoveWindowSubclass(hwnd, Some(window), 1);
+                // Keep the per-user protocol receiver even when no tray is available.
                 self.error = true;
                 return;
             }
-        }
-        if !self.enabled {
-            println!("Shell tray registered")
         }
         self.registered = true;
         LOCKED.set(unsafe { WTSRegisterSessionNotification(hwnd, 0) } == 0);
@@ -352,17 +450,18 @@ impl Desktop {
             }
             self.ready = true;
         }
-        if self.session != s.serial_session {
-            self.discard(false);
-            self.session = s.serial_session;
-            self.badge = None
-        }
         let v = ctx.input(|i| i.viewport().clone());
         self.opts.light = *light;
         self.opts.en = lang.0;
         self.opts.slot = s.slot;
         if v.focused == Some(true) {
             self.last_float = None
+        } else if let Some((&p, _)) = dock
+            .natives
+            .iter()
+            .find(|(p, n)| n.focused && dock.detached.contains(p))
+        {
+            self.last_float = Some(p)
         } else if dock.mm_focused && dock.detached.contains(&Page::Mattermost) {
             self.last_float = Some(Page::Mattermost)
         } else if let Some(p) = dock.webs.iter().find_map(|(p, w)| {
@@ -391,13 +490,31 @@ impl Desktop {
                 self.opts.position = Some([r.min.x, r.min.y])
             }
         }
-        let retired = std::mem::take(&mut s.chat.retired_alerts);
-        if !retired.is_empty() {
-            let removed = |t: &Target| matches!(t,Target::Native(id,a) if retired.iter().any(|(channel,post)|channel==&a.channel&&post.as_ref().is_none_or(|p|p==id)));
-            self.queue.retain(|t| !removed(t));
-            if self.target.as_ref().is_some_and(removed) {
-                self.dismiss_balloon()
-            }
+        let stale = |t: &Target| {
+            let Target::Native(p, rev, id, a) = t else {
+                return false;
+            };
+            !dock.notify(*p)
+                || dock.controller(s, *p).is_none_or(|v| {
+                    v.paused
+                        || v.serial_session != *rev
+                        || v.api.is_none()
+                        || v.chat.retired_alerts.iter().any(|(channel, post)| {
+                            channel == &a.channel && post.as_ref().is_none_or(|q| q == id)
+                        })
+                        || v.chat
+                            .members
+                            .get(&a.channel)
+                            .is_some_and(|m| m.last_viewed_at >= a.at)
+                })
+        };
+        self.queue.retain(|t| !stale(t));
+        if self.target.as_ref().is_some_and(stale) {
+            self.dismiss_balloon()
+        }
+        s.chat.retired_alerts.clear();
+        for n in dock.natives.values_mut() {
+            n.state.chat.retired_alerts.clear()
         }
         if !self.registered {
             return;
@@ -482,9 +599,6 @@ impl Desktop {
             {
                 continue;
             }
-            if !self.enabled {
-                println!("Shell callback id={token}, event={event}");
-            }
             if event == NIN_BALLOONSHOW {
                 if matches!(self.target, Some(Target::Test)) {
                     self.shown = true;
@@ -505,7 +619,7 @@ impl Desktop {
             let detached_target = event == NIN_BALLOONUSERCLICK
                 && self.target.as_ref().is_some_and(|t| {
                     dock.detached.contains(&match t {
-                        Target::Web(p, ..) => *p,
+                        Target::Web(p, ..) | Target::Native(p, ..) => *p,
                         _ => Page::Mattermost,
                     })
                 });
@@ -522,13 +636,20 @@ impl Desktop {
                 && let Some(t) = self.target.take()
             {
                 self.switch = Some(match &t {
-                    Target::Web(p, ..) => *p,
+                    Target::Web(p, ..) | Target::Native(p, ..) => *p,
                     _ => Page::Mattermost,
                 });
                 match t {
-                    Target::Native(post, _) => {
-                        s.chat.parked_chat = false;
-                        s.jump(post)
+                    Target::Native(p, rev, post, _) => {
+                        if let Some(dest) = dock
+                            .controller_mut(s, p)
+                            .filter(|v| v.serial_session == rev && !v.paused)
+                        {
+                            dest.chat.parked_chat = false;
+                            dest.jump(post)
+                        } else {
+                            self.switch = None;
+                        }
                     }
                     Target::Test => {}
                     Target::Web(p, _, n) => {
@@ -563,13 +684,11 @@ impl Desktop {
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(false))
         }
-        let count = s
-            .chat
-            .channels
-            .iter()
-            .map(|ch| s.chat.unread_count(ch))
-            .fold(0_i64, i64::saturating_add);
-        self.count = if s.paused { 0 } else { count };
+        self.count = dock
+            .natives
+            .values()
+            .map(|n| Services::count(&n.state))
+            .fold(Services::count(s), i64::saturating_add);
         if self.retry_icon.is_some_and(|t| t <= Instant::now()) {
             self.icon.uFlags = NIF_TIP | NIF_MESSAGE | NIF_ICON;
             self.retry_icon = if unsafe {
@@ -597,11 +716,14 @@ impl Desktop {
             .order
             .iter()
             .filter_map(|&p| {
-                let n = if p == Page::Mattermost {
-                    if !dock.cfg.mm || s.api.is_none() {
+                let n = if let Some(v) = dock.controller(s, p) {
+                    if v.api.is_none()
+                        || (p == Page::Mattermost && !dock.cfg.mm)
+                        || (matches!(p,Page::Native(i) if !dock.cfg.native[&i].enabled))
+                    {
                         return None;
                     }
-                    self.count
+                    Services::count(v)
                 } else {
                     let w = dock.webs.get(&p)?;
                     if !w.active() && !dock.cfg.accounts.iter().any(|a| a.id == p && a.enabled) {
@@ -649,25 +771,21 @@ impl Desktop {
                 Shell_NotifyIconW(NIM_MODIFY, &self.icon);
             }
         }
-        if quiet || level >= 3 || !dock.cfg.mm_notify {
-            self.testing = false;
-            self.discard(false)
-        }
         if quiet || level >= 3 {
+            self.testing = false;
+            self.discard(false);
             self.discard(true)
         }
-        if !quiet && level < 3 && dock.cfg.mm_notify {
-            if self.testing && !self.queue.iter().any(|a| matches!(a, Target::Test)) {
-                self.queue.push_front(Target::Test)
-            }
-            for (_, id, payload) in s.chat.extra.alerts.drain(..) {
-                if !self
-                    .queue
-                    .iter()
-                    .chain(self.target.iter())
-                    .any(|t| matches!(t,Target::Native(p,_) if p==&id))
-                {
-                    self.queue.push_back(Target::Native(id, payload))
+        if self.testing && !self.queue.iter().any(|a| matches!(a, Target::Test)) {
+            self.queue.push_front(Target::Test)
+        }
+        for p in dock.cfg.order.clone() {
+            let allow = !quiet && level < 3 && dock.notify(p);
+            if let Some(v) = dock.controller_mut(s, p) {
+                for (_, id, payload) in v.chat.extra.alerts.drain(..) {
+                    if allow && !v.paused && !self.queue.iter().chain(self.target.iter()).any(|t| matches!(t,Target::Native(k,rev,post,_) if *k==p&&*rev==v.serial_session&&post==&id)){
+                        self.queue.push_back(Target::Native(p,v.serial_session,id,payload));
+                    }
                 }
             }
         }
@@ -691,15 +809,18 @@ impl Desktop {
                 self.queue.push_back(Target::Web(*p, w.revision, n))
             }
         }
-        s.chat.extra.alerts.clear();
+
         let unread = |t: &Target| {
             t.valid()
                 && match t {
-                    Target::Native(_, a) => s
-                        .chat
-                        .members
-                        .get(&a.channel)
-                        .is_none_or(|m| m.last_viewed_at < a.at),
+                    Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
+                        v.serial_session == *rev
+                            && v.chat.members.get(&a.channel).is_none_or(|m| {
+                                m.last_viewed_at < a.at
+                                    && m.notify_props["mark_unread"] != "mention"
+                                    && m.notify_props["desktop"] != "none"
+                            })
+                    }),
                     _ => true,
                 }
         };
@@ -716,9 +837,10 @@ impl Desktop {
         }
         if self.target.is_none()
             && level < 2
-            && s.running("profiles")
-            && let Some(Target::Native(_, alert)) = self.queue.front()
-            && !s.chat.users.contains_key(&alert.user)
+            && let Some(Target::Native(p, _, _, alert)) = self.queue.front()
+            && let Some(v) = dock.controller(s, *p)
+            && v.running("profiles")
+            && !v.chat.users.contains_key(&alert.user)
             && alert.enqueued.elapsed() < Duration::from_millis(650)
         {
             ctx.request_repaint_after(Duration::from_millis(650));
@@ -746,18 +868,25 @@ impl Desktop {
             self.icon.uFlags = NIF_INFO;
             self.icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
             let source = match &t {
-                Target::Web(p, ..) => tray::profile_label(dock, *p),
+                Target::Web(p, ..) | Target::Native(p, ..) => tray::profile_label(dock, *p),
                 _ => "Mattermost".to_owned(),
             };
             fill(
                 &mut self.icon.szInfoTitle,
                 &format!("MatterFlow  ·  {source}"),
             );
-            let body = notice_body(&t, &s.chat, *lang, level);
+            let owner = match &t {
+                Target::Native(p, ..) => dock.controller(s, *p).unwrap_or(s),
+                _ => s,
+            };
+            let body = notice_body(&t, &owner.chat, *lang, level);
             fill(&mut self.icon.szInfo, &body);
             let sound = match &t {
+                Target::Native(_, _, _, a) if !self.allow_native_sound(&owner.chat, &a.channel) => {
+                    2
+                }
                 Target::Native(..) | Target::Test
-                    if s.chat.me.notify_props["desktop_sound"] != "false" =>
+                    if owner.chat.me.notify_props["desktop_sound"] != "false" =>
                 {
                     self.opts.sound
                 }
@@ -771,9 +900,6 @@ impl Desktop {
             };
             unsafe {
                 let delivered = Shell_NotifyIconW(NIM_MODIFY, &self.icon) != 0;
-                if !self.enabled {
-                    println!("Shell notification accepted: {delivered}");
-                }
                 if matches!(t, Target::Test) {
                     self.accepted = Some(delivered);
                     self.testing = false;
@@ -911,7 +1037,7 @@ fn autorun(enable: bool) -> bool {
     let Ok(path) = std::env::current_exe() else {
         return false;
     };
-    let value = wide(&format!("\"{}\"", path.display()));
+    let value = wide(&format!("\"{}\" --autostart", path.display()));
     let run = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let name = wide("MatterFlow");
     // SAFETY: UTF-16 buffers are NUL terminated, registry value size includes the terminator.
@@ -944,6 +1070,11 @@ impl Drop for Desktop {
             }
             CLICK.with_borrow_mut(|v| *v = (None, VecDeque::new()));
         }
+        if !self.registered && !self.hwnd.is_null() {
+            unsafe {
+                RemoveWindowSubclass(self.hwnd, Some(window), 1);
+            }
+        }
         self.save_options();
     }
 }
@@ -967,7 +1098,7 @@ impl super::App {
     }
 }
 impl Prefs {
-    fn level(&self, locked: bool) -> u8 {
+    pub(super) fn level(&self, locked: bool) -> u8 {
         let level = self
             .preview_mode
             .unwrap_or(if self.private { 2 } else { 0 })
@@ -1033,11 +1164,18 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8) -> S
                 generic.into()
             }
         }
-        Target::Native(_, a) => {
+        Target::Native(_, _, _, a) => {
             let sender = c
                 .users
                 .get(&a.user)
-                .map(User::title)
+                .map(|u| {
+                    let full = format!("{} {}", u.first_name.trim(), u.last_name.trim());
+                    if full.trim().is_empty() {
+                        u.title()
+                    } else {
+                        full.trim().to_owned()
+                    }
+                })
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| l.t("Сотрудник", "Teammate").into());
             if level == 1 {
@@ -1056,12 +1194,17 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8) -> S
                 }
             }
             let mut body = plain(&a.body);
-            if a.attachment {
+            if let Some(kind) = a.attachment {
+                let tag = match kind {
+                    crate::controller::AttachmentType::Photo => l.t("Фотография", "Photo"),
+                    crate::controller::AttachmentType::Video => l.t("Видео", "Video"),
+                    crate::controller::AttachmentType::File => l.t("Файл", "File"),
+                };
                 body = if body.is_empty() {
-                    l.t("Вложение", "Attachment").into()
+                    tag.into()
                 } else {
-                    format!("{} · {body}", l.t("Вложение", "Attachment"))
-                }
+                    format!("{tag} · {body}")
+                };
             }
             if body.is_empty() {
                 body = generic.into()
@@ -1086,6 +1229,14 @@ impl Desktop {
     ) {
         let t = |a, b| l.t(a, b);
         if !privacy {
+            kit::section(ui, t("Общий режим", "General"));
+            kit::setting(
+                ui,
+                "bell-off",
+                t("Не беспокоить", "Do not disturb"),
+                "",
+                &mut self.opts.quiet,
+            );
             if self.opts.paused_until > jiff::Timestamp::now().as_millisecond() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(small(format!(
@@ -1098,28 +1249,39 @@ impl Desktop {
                     }
                 });
             }
-            kit::toggle(
+            kit::section(ui, t("Сервисы", "Services"));
+            kit::setting(
                 ui,
-                &mut cfg.mm_notify,
+                "bell",
                 t("Уведомления Mattermost", "Mattermost notifications"),
+                "",
+                &mut cfg.mm_notify,
             );
+            for v in cfg.native.values_mut() {
+                kit::setting(ui, "bell", &v.name, "", &mut v.notify);
+            }
             let mut audio = self.opts.sound < 2;
-            if kit::toggle(ui, &mut audio, t("Звуки сообщений", "Message sounds")).changed()
+            if kit::setting(
+                ui,
+                "volume-2",
+                t("Звуки Mattermost", "Mattermost sounds"),
+                "",
+                &mut audio,
+            )
+            .changed()
             {
                 self.opts.sound = if audio { 0 } else { 2 }
             }
             for a in &mut cfg.accounts {
                 let label = format!("{} · {}", t("Уведомления", "Notifications"), a.name);
-                kit::toggle(ui, &mut a.notify, &label);
+                kit::setting(ui, "bell", &label, "", &mut a.notify);
             }
-            kit::toggle(
-                ui,
-                &mut self.opts.quiet,
-                t("Не беспокоить", "Do not disturb"),
-            );
+
             ui.separator();
         }
-        kit::section(ui, t("Содержимое уведомлений", "Notification content"));
+        if !privacy {
+            kit::section(ui, t("Содержимое уведомлений", "Notification content"));
+        }
         let mut level = cfg.level(false);
         let labels = [
             t("Отправитель и сообщение", "Sender and message"),
@@ -1127,18 +1289,20 @@ impl Desktop {
             t("Скрывать содержимое", "New message only"),
             t("Отключить уведомления", "Turn off notifications"),
         ];
-        for (i, label) in labels.iter().enumerate() {
-            if kit::choice(ui, level == i as u8, label).clicked() {
-                level = i as u8;
-                cfg.preview_mode = Some(level);
-                cfg.private = level >= 2;
+        if !privacy {
+            for (i, label) in labels.iter().enumerate() {
+                if kit::choice(ui, level == i as u8, label).clicked() {
+                    level = i as u8;
+                    cfg.preview_mode = Some(level);
+                    cfg.private = level >= 2;
+                }
             }
-        }
-        if level == 1 {
-            ui.label(small(t(
-                "eXpress передаёт общий заголовок. Скроем его целиком.",
-                "eXpress titles may contain message text and will be hidden.",
-            )));
+            if level == 1 {
+                ui.label(small(t(
+                    "eXpress передаёт общий заголовок. Скроем его целиком.",
+                    "eXpress titles may contain message text and will be hidden.",
+                )));
+            }
         }
         if privacy {
             kit::section(ui, t("На заблокированном экране", "On the lock screen"));
@@ -1247,7 +1411,7 @@ mod tests {
             channel: "test".into(),
             at: 1,
             body: "**Сборка** готова".into(),
-            attachment: true,
+            attachment: Some(crate::controller::AttachmentType::File),
             reply: true,
             user: "sender".into(),
             enqueued: Instant::now(),
@@ -1266,14 +1430,14 @@ mod tests {
             display_name: "Проект".into(),
             ..Default::default()
         });
-        let t = Target::Native("unrelated-post".into(), payload);
+        let t = Target::Native(Page::Mattermost, 0, "unrelated-post".into(), payload);
         let sender = c.users["sender"].title();
         let full = notice_body(&t, &c, Lang(false), 0);
         assert!(
             full.contains("Проект")
                 && full.contains("Сборка готова")
                 && full.contains("Ответ")
-                && full.contains("Вложение")
+                && full.contains("Файл")
                 && full.contains(&sender)
         );
         assert_eq!(notice_body(&t, &c, Lang(false), 1), sender);
@@ -1285,6 +1449,61 @@ mod tests {
         assert_eq!(buf, [97, 0, 0]);
     }
     #[test]
+    fn attachment_notification_sender_group_and_lock() {
+        let mut c = crate::controller::Chat::default();
+        c.users.insert(
+            "s".into(),
+            User {
+                first_name: "Иван".into(),
+                last_name: "Орлов".into(),
+                ..Default::default()
+            },
+        );
+        c.channels.push(Channel {
+            id: "g".into(),
+            display_name: "Команда".into(),
+            kind: "O".into(),
+            ..Default::default()
+        });
+        use crate::controller::AttachmentType::*;
+        for (tag, what) in [(Photo, "Фотография"), (Video, "Видео"), (File, "Файл")]
+        {
+            let t = Target::Native(
+                Page::Native(1),
+                23,
+                "post".into(),
+                crate::controller::Alert {
+                    channel: "g".into(),
+                    at: 1,
+                    body: "Пример".into(),
+                    attachment: Some(tag),
+                    reply: false,
+                    user: "s".into(),
+                    enqueued: Instant::now(),
+                },
+            );
+            let full = notice_body(&t, &c, Lang(false), 0);
+            for part in [what, "Команда", "Иван Орлов", "Пример"] {
+                assert!(full.contains(part));
+            }
+            assert_eq!(notice_body(&t, &c, Lang(false), 2), "Новое сообщение");
+        }
+    }
+    #[test]
+    fn notifications_upgrade_and_restart() {
+        for old in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let cfg: Prefs = serde_json::from_value(
+                serde_json::json!({"preview_mode":old,"private":true,"locked_mode":2}),
+            )
+            .unwrap();
+            let d = Services::new(cfg, true);
+            let restored: Prefs =
+                serde_json::from_slice(&serde_json::to_vec(&d.cfg).unwrap()).unwrap();
+            assert_eq!(restored.level(false), old.unwrap_or(0));
+            assert_eq!(restored.level(true), old.unwrap_or(0).max(2));
+        }
+    }
+    #[test]
     fn private_preview_and_markup() {
         assert_eq!(
             plain("**Привет**, [план](https://example.org)\n\n`v2`"),
@@ -1292,10 +1511,37 @@ mod tests {
         );
         assert!(plain(r#"{"data":"private"}"#).is_empty());
         let mut cfg = Prefs::default();
-        assert_eq!(cfg.level(false), 2);
+        assert_eq!(cfg.level(false), 0);
+        assert_eq!(cfg.level(true), 2);
         cfg.preview_mode = Some(0);
         assert_eq!(cfg.level(true), 2);
         cfg.preview_mode = Some(3);
         assert_eq!(cfg.level(true), 3);
     }
+}
+
+#[test]
+fn local_alert_sound_is_scoped_and_persists() {
+    let mut a = Desktop::new(false);
+    a.set_chat_sound("account-one", "studio", false);
+    let mut b = Desktop::new(false);
+    b.opts = serde_json::from_slice(&serde_json::to_vec(&a.opts).unwrap()).unwrap();
+    assert!(!b.chat_sound("account-one", "studio"));
+    assert!(b.chat_sound("account-two", "studio"));
+    assert!(b.chat_sound("account-one", "other"));
+    b.set_chat_sound("account-one", "studio", true);
+    assert!(b.chat_sound("account-one", "studio"));
+    let mut c = crate::controller::Chat::default();
+    c.dm_scope = "account-one".into();
+    let member = matterflow::model::Membership {
+        notify_props: serde_json::json!({"desktop_sound":"off"}),
+        ..Default::default()
+    };
+    c.members.insert("studio".into(), member);
+    assert!(!b.allow_native_sound(&c, "studio"));
+    assert!(b.allow_native_sound(&c, "other"));
+    c.members.get_mut("studio").unwrap().notify_props["desktop_sound"] = "default".into();
+    assert!(b.allow_native_sound(&c, "studio"));
+    c.me.notify_props = serde_json::json!({"desktop_sound":"false"});
+    assert!(!b.allow_native_sound(&c, "studio"));
 }

@@ -1,0 +1,371 @@
+//! Channel reads are snapshots of server activity. Thread read state and outbound
+//! receipt plugins are deliberately independent of the sidebar's counters.
+use super::*;
+#[derive(Default, Debug, Clone, PartialEq)]
+pub(super) struct Snapshot {
+    pub channel: String,
+    pub epoch: u64,
+    pub at: i64,
+    pub total: i64,
+    pub roots: i64,
+    mentions: i64,
+    root_mentions: i64,
+}
+impl Chat {
+    pub fn mentions(&self, ch: &Channel) -> i64 {
+        self.members.get(&ch.id).map_or(0, |m| {
+            if self.collapsed(ch) {
+                m.mention_count_root.unwrap_or(m.mention_count)
+            } else {
+                m.mention_count
+            }
+        })
+    }
+    pub(super) fn activity(&self, key: &str) -> Option<Snapshot> {
+        let c = self.channels.iter().find(|c| c.id == key)?;
+        let m = self.members.get(key)?;
+        Some(Snapshot {
+            channel: key.to_string(),
+            epoch: self.epoch,
+            at: c.last_post_at,
+            total: c.total_msg_count,
+            roots: c.total_msg_count_root,
+            mentions: m.mention_count,
+            root_mentions: m.mention_count_root.unwrap_or_default(),
+        })
+    }
+}
+#[derive(Default)]
+pub(super) struct Reading {
+    pub opened: Option<Snapshot>,
+    pub loaded: bool,
+    pub last: Option<Snapshot>,
+    attempts: u8,
+    retry: Option<Instant>,
+}
+impl Controller {
+    pub fn began_reading(&mut self) {
+        self.checkpoint();
+        let c = &mut self.chat;
+        c.reading.opened = c.activity(&c.current);
+        c.reading.last = None;
+        c.reading.attempts = 0;
+        c.reading.retry = None;
+    }
+    pub(super) fn mark_read(&mut self, bottom_seen: bool) {
+        let Some(a) = self.api.clone() else { return };
+        let c = &self.chat;
+        if !self.foreground
+            || c.parked_chat
+            || c.guard_read
+            || c.extra.context
+            || c.loading
+            || !c.reading.loaded
+            || self.running("view")
+            || self.paused
+        {
+            return;
+        }
+        let Some(mut stamp) = c.activity(&c.current) else {
+            return;
+        };
+        let Some(last) = c.feed.posts.last() else {
+            return;
+        };
+        let Some(ch) = c.active() else { return };
+        let required = if c.collapsed(ch) {
+            ch.last_root_post_at
+        } else {
+            ch.last_post_at
+        };
+        if last.create_at < required {
+            return;
+        }
+        stamp.at = stamp.at.max(last.create_at);
+        // Do not mark new arrivals above a restored scroll position or after
+        // a background load. /view cannot be backdated to a previous snapshot.
+        if !bottom_seen
+            && !c
+                .reading
+                .opened
+                .as_ref()
+                .is_some_and(|s| s.epoch == stamp.epoch && s.at >= stamp.at)
+        {
+            return;
+        }
+        let r = &mut self.chat.reading;
+        if r.last.as_ref().is_some_and(|known| {
+            known.at >= stamp.at
+                && known.epoch == stamp.epoch
+                && known.total >= stamp.total
+                && known.roots >= stamp.roots
+        }) {
+            return;
+        }
+        if r.attempts >= 4 {
+            return;
+        }
+        if let Some(t) = r
+            .retry
+            .and_then(|t| t.checked_duration_since(Instant::now()))
+        {
+            self.ctx.request_repaint_after(t);
+            return;
+        }
+        self.run("view", async move {
+            let result = a.view_time(&stamp.channel).await;
+            Ok(Reply::Viewed(stamp, result))
+        });
+    }
+    pub(super) fn viewed(&mut self, stamp: Snapshot, result: Result<Option<i64>>) {
+        let same = stamp.epoch == self.chat.epoch && self.chat.current == stamp.channel;
+        match result {
+            Err(e @ (Error::Expired | Error::Terms | Error::Unauthorized)) => {
+                self.error("view", e);
+                return;
+            }
+            Err(_) | Ok(Some(i64::MIN..=-1)) => {
+                if same {
+                    self.retry_view(&result)
+                }
+                return;
+            }
+            Ok(Some(t)) if t < stamp.at => {
+                if same {
+                    self.retry_view(&result)
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(channel) = self.chat.channels.iter().find(|v| v.id == stamp.channel) else {
+            return;
+        };
+        let Some(m) = self.chat.members.get_mut(&stamp.channel) else {
+            return;
+        };
+        let latest = channel.last_post_at <= stamp.at
+            && channel.total_msg_count <= stamp.total
+            && channel.total_msg_count_root <= stamp.roots;
+        // Only absorb what had been present at request time, even if the server
+        // returned a later wall clock or a newer post arrived during the request.
+        if stamp.at >= m.last_viewed_at {
+            m.msg_count = m.msg_count.max(stamp.total.min(channel.total_msg_count));
+            m.msg_count_root = m
+                .msg_count_root
+                .max(stamp.roots.min(channel.total_msg_count_root));
+            if latest {
+                m.mention_count = 0;
+                if let Some(n) = &mut m.mention_count_root {
+                    *n = 0
+                }
+            } else if m.last_viewed_at < stamp.at {
+                m.mention_count = (m.mention_count - stamp.mentions).max(0);
+                if let Some(n) = &mut m.mention_count_root {
+                    *n = (*n - stamp.root_mentions).max(0)
+                }
+            }
+            m.last_viewed_at = stamp.at;
+        }
+        if same {
+            self.receipts.viewed(&stamp.channel, stamp.at);
+            self.chat.reading = Reading {
+                loaded: true,
+                last: Some(stamp),
+                ..Default::default()
+            };
+        }
+        // A members snapshot requested before this acknowledgement is stale.
+        if self.running("channels") {
+            self.cancel("channels");
+            self.channels();
+        }
+    }
+    fn retry_view(&mut self, result: &Result<Option<i64>>) {
+        let r = &mut self.chat.reading;
+        r.attempts += 1;
+        if matches!(result, Err(Error::Forbidden | Error::Missing)) {
+            r.attempts = 4
+        }
+        if r.attempts < 4 {
+            let seconds = match result {
+                Err(Error::Rate(s)) => *s,
+                _ => [1, 4, 15][r.attempts as usize - 1],
+            };
+            let d = Duration::from_secs(seconds.clamp(1, 3600));
+            r.retry = Some(Instant::now() + d);
+            self.ctx.request_repaint_after(d);
+        } else {
+            self.list_at = Some(Instant::now() + Duration::from_millis(650));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn session() -> Controller {
+        let mut s = Controller::new(Default::default(), false);
+        s.isolated = true;
+        s.chat.me.id = "user".into();
+        s.chat.current = "room".into();
+        s.chat.channels.push(Channel {
+            id: "room".into(),
+            kind: "D".into(),
+            name: "user__other".into(),
+            ..Default::default()
+        });
+        s.chat.members.insert(
+            "room".to_owned(),
+            Membership {
+                channel_id: "room".into(),
+                mention_count_root: Some(0),
+                ..Default::default()
+            },
+        );
+        s.chat.extra.crt = true;
+        s
+    }
+    fn item(id: &str, at: i64, root: &str) -> Post {
+        Post {
+            id: id.into(),
+            channel_id: "room".into(),
+            user_id: "other".into(),
+            create_at: at,
+            message: id.into(),
+            root_id: root.into(),
+            ..Default::default()
+        }
+    }
+    fn push(s: &mut Controller, p: Post) {
+        s.live_event(Event::Post(Box::new(p), true));
+    }
+    #[test]
+    fn sidebar_hidden_reply_and_late_view_preserve_new_mention() {
+        for late in [true, false] {
+            let mut s = session();
+            push(&mut s, item("A", 10, ""));
+            s.live_event(Event::Mention("B".into()));
+            push(&mut s, item("B", 11, "A"));
+            s.chat.extra.unread_threads = 1;
+            assert_eq!(
+                s.chat.preview_post(s.chat.active().unwrap()).unwrap().id,
+                "B" // D previews include replies even if the feed is collapsed.
+            );
+            assert_eq!(s.chat.row_time(s.chat.active().unwrap()), 11);
+            assert!(!s.chat.feed.posts.iter().any(|p| p.id == "B"));
+            let stamp = s.chat.activity("room").unwrap();
+            if !late {
+                s.viewed(stamp.clone(), Ok(Some(11)));
+                assert_eq!(s.chat.unread_count(s.chat.active().unwrap()), 0);
+            }
+            s.chat.current = "other room".into();
+            s.live_event(Event::Mention("C".into()));
+            push(&mut s, item("C", 12, ""));
+            if late {
+                s.viewed(stamp, Ok(Some(12)));
+            }
+            let ch = s.chat.active().unwrap_or(&s.chat.channels[0]);
+            assert_eq!(s.chat.unread_count(ch), 1);
+            assert_eq!(s.chat.mentions(ch), 1);
+            assert_eq!(s.chat.thread_unread(), 1);
+            assert_eq!(s.chat.preview_post(ch).unwrap().message, "C");
+        }
+    }
+    #[test]
+    fn sidebar_non_direct_reply_keeps_root_regardless_of_dm_mode() {
+        for kind in ["G", "O", "P"] {
+            for inline in [false, true] {
+                let mut s = session();
+                s.chat.channels[0].kind = kind.into();
+                s.chat.inline_dm = inline;
+                push(&mut s, item("A", 10, ""));
+                push(&mut s, item("B", 11, "A"));
+                let ch = s.chat.active().unwrap();
+                assert_eq!(s.chat.row_time(ch), 10);
+                assert_eq!(s.chat.preview_post(ch).unwrap().id, "A");
+                assert!(!s.chat.feed.posts.iter().any(|p| p.id == "B"));
+            }
+        }
+    }
+    #[test]
+    fn sidebar_edit_delete_duplicate_mode_and_access_loss() {
+        let mut s = session();
+        s.chat.inline_dm = true;
+        push(&mut s, item("A", 10, ""));
+        push(&mut s, item("B", 11, "A"));
+        let mut edited = item("B", 11, "A");
+        edited.message = "new".into();
+        edited.update_at = 15;
+        s.live_event(Event::Post(Box::new(edited), false));
+        push(&mut s, item("B", 11, "A"));
+        push(&mut s, item("past", 9, ""));
+        assert_eq!(
+            s.chat.preview_post(&s.chat.channels[0]).unwrap().message,
+            "new"
+        );
+        s.chat.deleted("room", "B");
+        push(&mut s, item("B", 11, "A"));
+        assert_eq!(s.chat.preview_post(&s.chat.channels[0]).unwrap().id, "A");
+        s.chat.remove("room");
+        assert!(s.chat.extra.snippets.is_empty());
+    }
+    #[test]
+    fn sidebar_member_timeout_old_list_and_reconnect() {
+        let mut s = session();
+        push(&mut s, item("A", 10, ""));
+        let old = s.chat.channels.clone();
+        let snapshot = s.chat.members.remove("room").unwrap();
+        s.chat.members.insert(
+            "room".to_string(),
+            Membership {
+                channel_id: "room".into(),
+                ..Default::default()
+            },
+        );
+        s.live_event(Event::Mention("C".into()));
+        push(&mut s, item("C", 12, ""));
+        s.apply(Reply::Channels(String::new(), old, Some(vec![snapshot])));
+        assert_eq!(s.chat.mentions(&s.chat.channels[0]), 1);
+        assert_eq!(s.chat.channels[0].last_post_at, 12);
+        s.apply(Reply::Channels(
+            String::new(),
+            s.chat.channels.clone(),
+            None,
+        ));
+        assert_eq!(s.chat.mentions(&s.chat.channels[0]), 1);
+        s.refresh_connection();
+        assert!(s.chat.extra.snippets.is_empty());
+        s.apply(Reply::Channels(
+            String::new(),
+            s.chat.channels.clone(),
+            Some(vec![Membership {
+                channel_id: "room".into(),
+                ..Default::default()
+            }]),
+        ));
+        assert_eq!(
+            s.chat.preview_post(&s.chat.channels[0]).unwrap().message,
+            "C"
+        );
+        s.refresh_connection();
+        s.apply(Reply::Channels(String::new(), vec![], Some(vec![])));
+        assert!(s.chat.extra.snippets.is_empty());
+    }
+    #[test]
+    fn sidebar_view_failure_limited_and_plain_channel() {
+        let mut s = session();
+        s.chat.extra.crt = false;
+        push(&mut s, item("A", 10, ""));
+        let stamp = s.chat.activity("room").unwrap();
+        for _ in 0..4 {
+            s.viewed(stamp.clone(), Err(Error::Network));
+        }
+        assert_eq!(s.chat.reading.attempts, 4);
+        assert_eq!(s.chat.unread_count(&s.chat.channels[0]), 1);
+        s.began_reading();
+        assert_eq!(s.chat.reading.attempts, 0);
+        s.viewed(stamp, Ok(Some(10)));
+        assert_eq!(s.chat.unread_count(&s.chat.channels[0]), 0);
+    }
+}

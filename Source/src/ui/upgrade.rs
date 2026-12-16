@@ -115,6 +115,9 @@ impl Manager {
             self.read_at = Some(Instant::now());
             self.policy = Policy::read();
             s.restrict_site(&self.policy);
+            for n in d.natives.values_mut() {
+                n.state.restrict_site(&self.policy);
+            }
             for a in &d.cfg.accounts {
                 if (!self.policy.allows(&a.url)
                     || express::trusted_origins(&a.trusted)
@@ -175,7 +178,7 @@ impl Manager {
     #[allow(dead_code)]
     pub fn fixture(&mut self) {
         assert!(!self.enabled);
-        self.offer = Some(("0.1.2".into(), String::new()));
+        self.offer = Some(("0.1.3".into(), String::new()));
     }
     pub fn available(&self) -> Option<&str> {
         let (v, _) = self.offer.as_ref()?;
@@ -246,9 +249,17 @@ impl Manager {
             env!("CARGO_PKG_VERSION"),
             l.t("Открыть репозиторий на GitHub", "Open repository on GitHub")
         );
-        let b = ui
-            .add(primary(if compact { "↗" } else { &label }))
-            .on_hover_text(hint);
+        let b = if compact {
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = 26.;
+                ui.spacing_mut().button_padding.y = 2.;
+                ui.add_sized([36., 26.], primary("↗"))
+            })
+            .inner
+        } else {
+            ui.add(primary(&label))
+        }
+        .on_hover_text(hint);
         b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
         qa_rect(ui, s, "qa_upgrade", b.rect);
         b.clicked() && self.visit(&v)
@@ -429,23 +440,23 @@ mod tests {
     fn shared_offer_and_policy() {
         let mut m = Manager::new(false);
         m.policy.updates = true;
-        for version in ["0.0.8", "0.1.1", "0.1.2/", "0.1", "1.1.1?x"] {
+        for version in ["0.0.8", "0.1.1", "0.1.3/", "0.1", "1.1.1?x"] {
             m.offer = Some((version.into(), String::new()));
             assert!(m.available().is_none());
         }
-        m.offer = Some(("0.1.2".into(), String::new()));
-        assert_eq!(m.available(), Some("0.1.2"));
+        m.offer = Some(("0.1.3".into(), String::new()));
+        assert_eq!(m.available(), Some("0.1.3"));
         m.opts.later = now() + 1800;
         assert!(m.available().is_none());
         m.opts.later = 0;
-        m.opts.skip = "0.1.2".into();
+        m.opts.skip = "0.1.3".into();
         assert!(m.available().is_none());
         m.opts.skip.clear();
         m.policy.updates = false;
         assert!(m.available().is_none());
-        assert!(!m.visit("0.1.2"));
+        assert!(!m.visit("0.1.3"));
         assert_eq!(
-            updates::release("0.1.2").unwrap(),
+            updates::release("0.1.3").unwrap(),
             "https://github.com/Bedmah/MatterFlow"
         );
     }

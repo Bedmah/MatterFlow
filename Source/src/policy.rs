@@ -4,6 +4,7 @@ use url::Url;
 pub struct Policy {
     pub managed: bool,
     pub updates: bool,
+    pub embedded_root: bool,
     services: Option<Vec<String>>,
     trusted: Option<Vec<String>>,
 }
@@ -50,6 +51,7 @@ impl Policy {
         Self {
             managed,
             updates: updates.unwrap_or(!managed),
+            embedded_root: !managed,
             services: list(services, managed),
             trusted: list(trusted, managed),
         }
@@ -146,12 +148,14 @@ fn read_policy() -> Result<Policy, ()> {
         }
         Ok(Some(String::from_utf16(&words).map_err(|_| ())?))
     };
-    Ok(Policy::from_values(
+    let mut policy = Policy::from_values(
         flag("Managed")?.unwrap_or(false),
         flag("AllowUpdates")?,
         string("ServiceOrigins")?,
         string("TrustedOrigins")?,
-    ))
+    );
+    policy.embedded_root = flag("AllowEmbeddedRoot")?.unwrap_or(!policy.managed);
+    Ok(policy)
 }
 #[cfg(not(windows))]
 fn read_policy() -> Result<Policy, ()> {

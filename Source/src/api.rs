@@ -1,3 +1,5 @@
+#[path = "peer_api.rs"]
+mod peer_api;
 use crate::model::*;
 use reqwest::{Client, RequestBuilder, Response, redirect};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -13,6 +15,15 @@ use zeroize::Zeroizing;
 mod oauth;
 #[path = "service.rs"]
 mod service;
+#[derive(Default)]
+pub struct WindowPage {
+    pub posts: Vec<Post>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+#[path = "tls_root.rs"]
+mod tls_root;
+pub use tls_root::CertificateIssue;
 pub type Result<T> = std::result::Result<T, Error>;
 pub const PAGE: usize = 60;
 #[derive(Clone, Debug, Default)]
@@ -96,8 +107,14 @@ fn id(s: &str) -> Result<&str> {
         Err(Error::Protocol)
     }
 }
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct Session {
+    // Missing on legacy accounts. A failed handshake or an old default false
+    // says nothing about an explicit refusal.
+    #[serde(default)]
+    pub system_only: bool,
+    #[serde(default)]
+    pub embedded_root: bool,
     pub base: String,
     pub user_id: String,
     token: String,
@@ -109,7 +126,10 @@ impl Drop for Session {
 }
 #[derive(Clone)]
 pub struct Api {
+    pub system_only: bool,
+    pub embedded_root: bool,
     pub base: String,
+    bound_base: Arc<str>,
     pub(crate) http: Client,
     pub(crate) token: Arc<Zeroizing<String>>,
     cooldown: Arc<Mutex<Option<Instant>>>,
@@ -140,10 +160,17 @@ async fn decode<T: DeserializeOwned>(r: Response) -> Result<T> {
 }
 impl Api {
     pub fn new(base: &str) -> Result<Self> {
+        Self::scoped(base, false)
+    }
+    fn scoped(base: &str, requested: bool) -> Result<Self> {
         let base = normalize(base)?;
         if !crate::policy::Policy::read().allows(&base) {
             return Err(Error::Address);
         }
+        let embedded_root = requested
+            && base.starts_with("https://")
+            && crate::policy::Policy::read().embedded_root
+            && tls_root::usable();
         let mut builder = Client::builder()
             .retry(reqwest::retry::never())
             .user_agent(concat!("MatterFlow/", env!("CARGO_PKG_VERSION")))
@@ -151,18 +178,67 @@ impl Api {
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(22))
             .http1_only();
+        if embedded_root {
+            builder = tls_root::attach(builder, &base)?;
+        }
         if base.starts_with("http://") {
             builder = builder.no_proxy()
         }
         Ok(Self {
+            bound_base: Arc::from(base.as_str()),
             base,
             http: builder.build()?,
+            embedded_root,
+            system_only: false,
             token: Arc::new(Zeroizing::new(String::new())),
             cooldown: Default::default(),
         })
     }
+    pub async fn diagnose_tls(&self) -> Option<CertificateIssue> {
+        tls_root::diagnose_failure(self.base.clone(), self.embedded_root).await
+    }
+    pub async fn with_system_first<T>(
+        mut self,
+        system_only: bool,
+        request: impl AsyncFn(&Api) -> Result<T>,
+    ) -> std::result::Result<(Self, T), (Error, Option<CertificateIssue>)> {
+        if self.embedded_root {
+            self = self.change_trust(false).map_err(|e| (e, None))?
+        }
+        self.system_only = system_only;
+        match request(&self).await {
+            Ok(t) => Ok((self, t)),
+            Err(Error::Network) => {
+                let why = self.diagnose_tls().await;
+                if system_only || why != Some(CertificateIssue::EmbeddedRoot) {
+                    return Err((Error::Network, why));
+                }
+                let candidate = self.change_trust(true).map_err(|e| (e, None))?;
+                if !candidate.embedded_root {
+                    return Err((Error::Network, Some(CertificateIssue::Blocked)));
+                }
+                match request(&candidate).await {
+                    Ok(t) => Ok((candidate, t)),
+                    Err(e) => Err((e, None)),
+                }
+            }
+            Err(e) => Err((e, None)),
+        }
+    }
+    pub fn system_client(&self) -> Result<Self> {
+        let mut a = self.change_trust(false)?;
+        a.system_only = true;
+        Ok(a)
+    }
+    fn change_trust(&self, on: bool) -> Result<Self> {
+        let mut a = Self::scoped(&self.base, on)?;
+        a.token = self.token.clone();
+        a.cooldown = self.cooldown.clone();
+        Ok(a)
+    }
     pub fn restore(s: &Session) -> Result<Self> {
         let mut api = Self::new(&s.base)?;
+        api.system_only = s.system_only;
         if api.base != s.base || s.token.is_empty() {
             return Err(Error::Vault);
         }
@@ -173,6 +249,8 @@ impl Api {
         Session {
             base: self.base.clone(),
             token: self.token.to_string(),
+            embedded_root: self.embedded_root,
+            system_only: self.system_only,
             user_id: user.id.clone(),
         }
     }
@@ -180,7 +258,11 @@ impl Api {
         format!("{}/api/v4/{}", self.base, path)
     }
     pub(crate) fn ready(&self) -> Result<()> {
-        if !crate::policy::Policy::read().allows(&self.base) {
+        if self.base != self.bound_base.as_ref() {
+            return Err(Error::Address);
+        }
+        let policy = crate::policy::Policy::read();
+        if !policy.allows(&self.base) || self.embedded_root && !policy.embedded_root {
             return Err(Error::Forbidden);
         }
         if let Some(left) = self
@@ -231,7 +313,11 @@ impl Api {
         } else {
             b.bearer_auth(self.token.as_str())
         };
-        self.check(b.send().await?).await
+        let request = b.build()?;
+        if !tls_root::same_origin(&self.base, request.url()) {
+            return Err(Error::Address);
+        }
+        self.check(self.http.execute(request).await?).await
     }
     async fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
         decode(self.request(self.http.get(self.url(p))).await?).await
@@ -243,6 +329,85 @@ impl Api {
         )
         .await
     }
+    /// Same origin and bearer as v4. No plugin-provided URLs or redirects.
+    pub async fn dm_receipt(&self, channel: &str, report: bool) -> Result<Option<(String, i64)>> {
+        let url = format!(
+            "{}/plugins/io.github.686f6c61.read-receipts/seen/{}",
+            self.base,
+            id(channel)?
+        );
+        let r = self
+            .request(if report {
+                self.http.post(url).json(&serde_json::json!({}))
+            } else {
+                self.http.get(url)
+            })
+            .await?;
+        if report || r.status().as_u16() == 204 {
+            return Ok(None);
+        }
+        let j: Value =
+            serde_json::from_slice(&bytes(r, 4096).await?).map_err(|_| Error::Protocol)?;
+        let reader = id(j["reader_id"].as_str().ok_or(Error::Protocol)?)?;
+        Ok(Some((
+            reader.into(),
+            j["last_viewed_at"]
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or(Error::Protocol)?,
+        )))
+    }
+    pub async fn mention_receipts(
+        &self,
+        posts: &[String],
+        report: bool,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        if (report && posts.is_empty()) || posts.len() > 50 || posts.iter().any(|v| id(v).is_err())
+        {
+            return Err(Error::Protocol);
+        }
+        let base = format!(
+            "{}/plugins/mention-read-receipts/api/v1/read-receipts",
+            self.base
+        );
+        let b = if report {
+            self.http
+                .post(format!("{base}/mark"))
+                .json(&serde_json::json!({"post_ids":posts}))
+        } else {
+            self.http
+                .get(format!("{base}?post_ids={}", posts.join(",")))
+        };
+        let r = self.request(b).await?;
+        if r.status().as_u16() == 204 {
+            return Ok(vec![]);
+        }
+        let j: Value = serde_json::from_slice(&bytes(r, 2 * 1024 * 1024).await?)
+            .map_err(|_| Error::Protocol)?;
+        if report {
+            return if j["status"] == "ok" {
+                Ok(vec![])
+            } else {
+                Err(Error::Protocol)
+            };
+        }
+        let receipts = j["receipts"].as_object().ok_or(Error::Protocol)?;
+        Ok(posts
+            .iter()
+            .filter_map(|p| {
+                let readers = receipts.get(p)?.as_object()?;
+                Some((
+                    p.clone(),
+                    readers
+                        .iter()
+                        .filter(|(k, t)| id(k).is_ok() && t.as_i64().is_some_and(|v| v > 0))
+                        .map(|(k, _)| k.clone())
+                        .collect(),
+                ))
+            })
+            .collect())
+    }
+
     pub async fn probe(&self) -> Result<Site> {
         let ping: Value = self.get("system/ping").await?;
         if ping["status"] != "OK" {
@@ -347,6 +512,19 @@ impl Api {
         self.post("channels/direct", json!([id(me)?, id(other)?]))
             .await
     }
+    pub async fn username(&self, name: &str) -> Result<User> {
+        if name.is_empty()
+            || name.len() > 128
+            || name == "."
+            || name == ".."
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(Error::Protocol);
+        }
+        self.get(&format!("users/username/{name}")).await
+    }
     pub async fn people(&self, term: &str) -> Result<Vec<User>> {
         let q = term.trim().trim_start_matches('@');
         if q.is_empty() {
@@ -389,12 +567,49 @@ impl Api {
         self.post("users/ids", json!(ids)).await
     }
     pub async fn view(&self, channel: &str) -> Result<()> {
-        self.post::<Value>(
-            "channels/members/me/view",
-            json!({"channel_id":id(channel)?}),
-        )
-        .await?;
-        Ok(())
+        self.view_time(channel).await.map(|_| ())
+    }
+    pub async fn view_time(&self, channel: &str) -> Result<Option<i64>> {
+        let r: Value = self
+            .post(
+                "channels/members/me/view",
+                json!({"channel_id":id(channel)?}),
+            )
+            .await?;
+        if r["status"] != "OK" {
+            return Err(Error::Protocol);
+        }
+        Ok(r["last_viewed_at_times"][channel].as_i64())
+    }
+    pub async fn latest_visible(&self, ch: &str, collapsed: bool) -> Result<Option<Post>> {
+        let mut path = format!(
+            "channels/{}/posts?page=0&per_page=1&collapsedThreads={collapsed}&skipFetchThreads=true",
+            id(ch)?
+        );
+        let mut previous = None;
+        for _ in 0..8 {
+            let list: PostList = self.get(&path).await?;
+            let edge = list.order.last().cloned();
+            if let Some(top) = list
+                .ordered()
+                .into_iter()
+                .filter(|p| p.channel_id == ch && p.sidebar_post(collapsed))
+                .max_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)))
+            {
+                return Ok(Some(top));
+            }
+            let Some(cursor) = edge.filter(|e| Some(e) != previous.as_ref()) else {
+                return Ok(None);
+            };
+            path = format!(
+                "channels/{}/posts?before={}&per_page={PAGE}&collapsedThreads={collapsed}&skipFetchThreads=true",
+                id(ch)?,
+                id(&cursor)?
+            );
+            previous = Some(cursor);
+        }
+        // A capped scan is not evidence that the conversation is empty.
+        Err(Error::Protocol)
     }
     pub async fn history(&self, channel: &str, before: Option<&str>) -> Result<Vec<Post>> {
         let mut path = format!(
@@ -430,6 +645,7 @@ impl Api {
         if let Some(max) = cfg["MaxFileSize"]
             .as_str()
             .and_then(|v| v.parse::<usize>().ok())
+            .or_else(|| cfg["MaxFileSize"].as_u64().map(|n| n as usize))
             && bytes.len() > max
         {
             return Err(Error::TooLarge);
@@ -508,9 +724,11 @@ impl Api {
         Ok(())
     }
     pub async fn react(&self, user: &str, post: &str, emoji: &str, remove: bool) -> Result<()> {
-        if !emoji
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
+        if emoji.is_empty()
+            || emoji.len() > 128
+            || !emoji
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
         {
             return Err(Error::Protocol);
         }

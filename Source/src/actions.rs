@@ -32,13 +32,22 @@ pub struct Extra {
     pub books: Option<(bool, usize, bool, Value)>,
     pub reaction_log: VecDeque<(Reaction, bool)>,
     pub categories: Vec<Category>,
+    pub category_stale: bool,
     pub prefs: Vec<Preference>,
+    pref_index: std::sync::OnceLock<HashMap<String, HashMap<String, usize>>>,
     pub presence: HashMap<String, String>,
+    pub last_active: HashMap<String, i64>,
+    pending_status: HashSet<String>,
+    fetching_status: HashSet<String>,
+    last_status: HashMap<String, Instant>,
+    last_poll: Option<std::time::SystemTime>,
+    status_due: Option<Instant>,
     pub emoji: Vec<Emoji>,
     pub recent: Vec<String>,
     pub directory: Vec<Channel>,
     pub files: Vec<FileInfo>,
     pub tracked: Vec<Thread>,
+    pub older_unread: Vec<Thread>,
     pub unread_threads: i64,
     pub more_tracked: bool,
     pub result_page: usize,
@@ -50,6 +59,10 @@ pub struct Extra {
     pub snippets: HashMap<String, Post>,
     pub jump: Option<String>,
     pub context: bool,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub arrivals: HashSet<String>,
+    pub pending_newer: bool,
     pub unread: i64,
     pub crt: bool,
     pub generation: u64,
@@ -66,16 +79,25 @@ pub struct Extra {
     pub new_slug: String,
     pub private: bool,
     pub category: Option<Category>,
+    pub folder_person: Option<Box<User>>,
+    pub folder_partial: bool,
+    pub folder_focus: bool,
     pub picker: Option<String>,
+    pub thread_picker: bool,
     pub picker_query: String,
     pub picker_group: usize,
     pub more_custom: Option<usize>,
     pub tone: usize,
     pub viewer_thread: bool,
     pub viewer: Option<(Vec<FileInfo>, usize, f32)>,
-    pub link: Option<String>,
 }
 impl Extra {
+    pub fn unread_topics(&self) -> impl Iterator<Item = &Thread> {
+        self.tracked
+            .iter()
+            .chain(&self.older_unread)
+            .filter(|v| v.unread_replies > 0 || v.unread_mentions > 0)
+    }
     pub fn clear_panel(&mut self) {
         self.result_term = None;
         self.result_next = false;
@@ -91,7 +113,9 @@ impl Extra {
     }
     pub fn team_reset(&mut self) {
         self.categories.clear();
+        self.category_stale = false;
         self.tracked.clear();
+        self.older_unread.clear();
         self.unread_threads = 0;
         self.more_tracked = false;
         self.cache.clear();
@@ -101,14 +125,27 @@ impl Extra {
         self.form = None;
         self.submission = Value::Null;
         self.category = None;
+        self.folder_person = None;
+        self.folder_partial = false;
         self.viewer = None;
         self.picker = None;
+        self.thread_picker = false;
         self.generation += 1;
     }
     pub fn pref(&self, c: &str, n: &str) -> Option<&str> {
+        let index = self.pref_index.get_or_init(|| {
+            let mut index: HashMap<String, HashMap<String, usize>> = HashMap::new();
+            for (i, p) in self.prefs.iter().enumerate() {
+                index
+                    .entry(p.category.clone())
+                    .or_default()
+                    .entry(p.name.clone())
+                    .or_insert(i);
+            }
+            index
+        });
         self.prefs
-            .iter()
-            .find(|p| p.category == c && p.name == n)
+            .get(*index.get(c)?.get(n)?)
             .map(|p| p.value.as_str())
     }
     pub fn moved(&self, ch: &str, to: &str, before: Option<&str>) -> Command {
@@ -147,6 +184,8 @@ impl Extra {
     }
 }
 pub(super) enum Update {
+    UnreadTopics(String, Vec<Thread>),
+    Folder(String, Box<Category>, Option<Error>),
     Trigger(Value, Box<Command>),
     Form(Value),
     Plugins(Vec<String>),
@@ -165,7 +204,7 @@ pub(super) enum Update {
     Files(Vec<FileInfo>),
     Thread(String, bool, Vec<Post>),
     Tracked(String, Option<String>, Threads),
-    Jump(String, String, Vec<Post>),
+    Jump(String, String, WindowPage, Option<String>, bool),
     MissingOriginal(String),
     Clipboard(Vec<u8>, String),
 }
@@ -237,54 +276,22 @@ impl Controller {
             self.chat.extra.waiting_form = Some(v)
         }
     }
-    pub fn switch(&mut self, slot: u8) {
-        if self.isolated || slot > 7 || self.running("send") || self.running("thread-send") {
-            return;
-        }
-        if !self.saved_ok
-            && let Some(a) = self.api.clone()
-        {
-            self.rt.spawn(async move {
-                let _ = a.logout().await;
-            });
-        }
-        self.store_drafts();
-        self.stop();
-        self.slot = slot;
-        self.form = Form {
-            remember: true,
-            ..Default::default()
-        };
-        self.saved_ok = false;
-        self.restore()
-    }
     pub fn cancel_download(&mut self) {
         self.cancel("download")
     }
     pub fn paste_image(&mut self, ch: String) {
+        if self.running("clipboard") {
+            return;
+        }
+        let seq = crate::ui::clipboard_sequence();
         self.run("clipboard", async move {
-            let data = tokio::task::spawn_blocking(|| -> Result<Vec<u8>> {
-                let img = arboard::Clipboard::new()
-                    .and_then(|mut b| b.get_image())
-                    .map_err(|_| Error::LocalFile)?;
-                if img.width.saturating_mul(img.height) > 16_000_000 {
-                    return Err(Error::TooLarge);
-                }
-                let mut buf = Vec::new();
-                use image::ImageEncoder;
-                image::codecs::png::PngEncoder::new(&mut buf)
-                    .write_image(
-                        &img.bytes,
-                        img.width as u32,
-                        img.height as u32,
-                        image::ExtendedColorType::Rgba8,
-                    )
-                    .map_err(|_| Error::LocalFile)?;
-                Ok(buf)
-            })
-            .await
-            .map_err(|_| Error::LocalFile)??;
-            Ok(Reply::Extra(Update::Clipboard(data, ch)))
+            let incoming = tokio::task::spawn_blocking(move || crate::ui::read_paste(seq))
+                .await
+                .map_err(|_| Error::LocalFile)??;
+            match incoming {
+                crate::ui::Pasted::Files(paths) => Ok(Reply::Picked(ch, Some(paths))),
+                crate::ui::Pasted::Image(data) => Ok(Reply::Extra(Update::Clipboard(data, ch))),
+            }
         })
     }
     pub fn suggest(&mut self, slot: &str) {
@@ -458,34 +465,255 @@ impl Controller {
         }
     }
     pub fn jump(&mut self, pid: String) {
-        if self
-            .chat
-            .feed
-            .posts
-            .iter()
-            .any(|p| p.id == pid && p.channel_id == self.chat.current && p.delete_at == 0)
-            && !self.chat.parked_chat
+        if self.chat.feed.posts.iter().any(|p| {
+            p.id == pid
+                && p.channel_id == self.chat.current
+                && p.delete_at == 0
+                && (p.root_id.is_empty() || self.chat.inline(&p.channel_id))
+        }) && !self.chat.parked_chat
             && matches!(self.chat.desk.page, Shelf::Chat)
         {
             self.cancel("jump");
+            self.close_lookup();
+            self.dismiss();
             self.chat.extra.jump = Some(pid);
             self.ctx.request_repaint();
             return;
         }
         let Some(a) = self.api.clone() else { return };
+        let flat = self
+            .chat
+            .channels
+            .iter()
+            .filter(|v| self.chat.inline_channel(v))
+            .map(|v| v.id.clone())
+            .collect::<HashSet<_>>();
+        let known = self
+            .chat
+            .channels
+            .iter()
+            .map(|v| v.id.clone())
+            .collect::<HashSet<_>>();
         self.run("jump", async move {
-            let (ch, posts) = match a.around(&pid).await {
-                Err(Error::Missing | Error::Forbidden) => {
-                    return Ok(Reply::Extra(Update::MissingOriginal(pid)));
+            let found = async {
+                let p = a.get_post(&pid).await?;
+                if p.id != pid || p.delete_at != 0 {
+                    return Err(Error::Missing);
                 }
-                result => result?,
+                let ch = p.channel_id.clone();
+                if !known.contains(&ch) {
+                    return Err(Error::Forbidden);
+                }
+                let inline = flat.contains(&ch);
+                let (center, reply) = if !inline && !p.root_id.is_empty() {
+                    let root = a.get_post(&p.root_id).await?;
+                    if root.id != p.root_id
+                        || !root.root_id.is_empty()
+                        || root.channel_id != ch
+                        || root.delete_at != 0
+                    {
+                        return Err(Error::Missing);
+                    }
+                    (root, Some(pid.clone()))
+                } else {
+                    (p, None)
+                };
+                let anchor = center.id.clone();
+                let (_, posts) = a.around_center(center, inline).await?;
+                Ok(Update::Jump(anchor, ch, posts, reply, inline))
+            }
+            .await;
+            match found {
+                Err(Error::Missing | Error::Forbidden) => {
+                    Ok(Reply::Extra(Update::MissingOriginal(pid)))
+                }
+                other => other.map(Reply::Extra),
+            }
+        });
+    }
+    pub fn save_folder(&mut self, mut cat: Category) {
+        if self.running("command") || cat.display_name.trim().is_empty() {
+            return;
+        }
+        let Some(a) = self.api.clone() else { return };
+        let team = self.chat.team.clone();
+        let me = self.chat.me.id.clone();
+        let person = self.chat.extra.folder_person.clone();
+        let retry = self.chat.extra.folder_partial;
+        cat.display_name = cat.display_name.trim().to_owned();
+        self.error = None;
+        self.run("command", async move {
+            if !cat.id.is_empty() && !retry {
+                let mut fresh = a
+                    .categories(&team)
+                    .await?
+                    .into_iter()
+                    .find(|f| f.id == cat.id && f.kind == "custom")
+                    .ok_or(Error::Missing)?;
+                fresh.display_name = cat.display_name;
+                let cmd = Command::Category(fresh);
+                a.command(&team, &me, &cmd).await?;
+                return Ok(Reply::Extra(Update::Changed(Box::new(cmd), None)));
+            }
+            if !retry {
+                let created = a.new_category(&team, &me, &cat.display_name).await?;
+                if created.id.is_empty()
+                    || created.team_id != team
+                    || created.user_id != me
+                    || created.kind != "custom"
+                {
+                    return Err(Error::Protocol);
+                }
+                let selected = std::mem::take(&mut cat.channel_ids);
+                cat = created;
+                cat.channel_ids = selected;
+            }
+            let result: Result<()> = async {
+                if let Some(u) = &person {
+                    if u.id == me {
+                        return Err(Error::Protocol);
+                    }
+                    let ch = a.direct(&me, &u.id).await?;
+                    if ch.peer(&me) != Some(&u.id) {
+                        return Err(Error::Protocol);
+                    }
+                    cat.channel_ids = vec![ch.id];
+                }
+                if !cat.channel_ids.is_empty() {
+                    let state = Extra {
+                        categories: a.categories(&team).await?,
+                        ..Default::default()
+                    };
+                    if !state
+                        .categories
+                        .iter()
+                        .any(|f| f.id == cat.id && f.kind == "custom")
+                    {
+                        return Err(Error::Missing);
+                    }
+                    let cmd = state.moved_many(&cat.channel_ids, &cat.id, None);
+                    if matches!(&cmd,Command::Move(changes) if !changes.is_empty()) {
+                        a.command(&team, &me, &cmd).await?;
+                    }
+                    if let Some(u) = &person {
+                        a.command(
+                            &team,
+                            &me,
+                            &Command::Preference(
+                                "direct_channel_show".into(),
+                                u.id.clone(),
+                                Some("true".into()),
+                            ),
+                        )
+                        .await?;
+                    }
+                    if !a.categories(&team).await?.iter().any(|f| {
+                        f.id == cat.id
+                            && cat.channel_ids.iter().all(|id| f.channel_ids.contains(id))
+                    }) {
+                        return Err(Error::Protocol);
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            Ok(Reply::Extra(Update::Folder(
+                team,
+                Box::new(cat),
+                result.err(),
+            )))
+        });
+    }
+    pub fn place_person(&mut self, person: User, key: String, local: bool) {
+        if self.running("command") || person.id == self.chat.me.id {
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        let team = self.chat.team.clone();
+        let me = self.chat.me.id.clone();
+        let existing = self
+            .chat
+            .channels
+            .iter()
+            .find(|c| c.peer(&me) == Some(&person.id))
+            .cloned();
+        let show = self.chat.extra.pref("direct_channel_show", &person.id) == Some("false")
+            || existing.is_none();
+        self.chat.users.insert(person.id.clone(), person.clone());
+        self.run("command", async move {
+            let ch = match existing {
+                Some(c) => c,
+                None => api.direct(&me, &person.id).await?,
             };
-            Ok(Reply::Extra(Update::Jump(pid, ch, posts)))
+            if ch.peer(&me) != Some(&person.id) {
+                return Err(Error::Protocol);
+            }
+            if !local {
+                let extra = Extra {
+                    categories: api.categories(&team).await?,
+                    ..Default::default()
+                };
+                if !extra.categories.iter().any(|v| {
+                    v.id == key
+                        && matches!(v.kind.as_str(), "custom" | "favorites" | "direct_messages")
+                }) {
+                    return Err(Error::Forbidden);
+                }
+                let cmd = extra.moved(&ch.id, &key, None);
+                if matches!(&cmd,Command::Move(v) if !v.is_empty()) {
+                    api.command(&team, &me, &cmd).await?;
+                }
+            }
+            if show {
+                api.command(
+                    &team,
+                    &me,
+                    &Command::Preference(
+                        "direct_channel_show".into(),
+                        person.id,
+                        Some("true".into()),
+                    ),
+                )
+                .await?;
+            }
+            Ok(Reply::Placed(team, key, ch))
         })
     }
     pub fn command(&mut self, c: Command) {
+        if matches!(&c, Command::RemoveCategory(_)) && self.chat.extra.category_stale {
+            self.categories();
+            return;
+        }
+        if let Command::RemoveCategory(id) = &c
+            && !self.chat.extra.categories.iter().any(|a| {
+                a.id == *id
+                    && a.user_id == self.chat.me.id
+                    && a.team_id == self.chat.team
+                    && a.kind == "custom"
+            })
+        {
+            self.error = Some(Error::Forbidden);
+            return;
+        }
+        if matches!(&c,Command::Move(v) if v.is_empty()) {
+            return;
+        }
         if self.running("command") {
             return;
+        }
+        if let Command::Order(ids) = &c {
+            let unique = ids.iter().collect::<HashSet<_>>();
+            if ids.len() != unique.len()
+                || ids.len() != self.chat.extra.categories.len()
+                || !self.chat.extra.categories.iter().all(|v| {
+                    v.user_id == self.chat.me.id
+                        && v.team_id == self.chat.team
+                        && unique.contains(&v.id)
+                })
+            {
+                self.categories();
+                return;
+            }
         }
         let Some(a) = self.api.clone() else { return };
         let team = self.chat.team.clone();
@@ -509,13 +737,143 @@ impl Controller {
         }
     }
     pub(super) fn presence(&mut self, ids: Vec<String>) {
-        if ids.is_empty() {
+        let e = &mut self.chat.extra;
+        for id in ids {
+            if !id.is_empty()
+                && !e.fetching_status.contains(&id)
+                && e.last_status
+                    .get(&id)
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
+            {
+                e.pending_status.insert(id);
+            }
+        }
+    }
+    pub(super) fn status_event(&mut self, id: String, status: String) {
+        if id.is_empty()
+            || !matches!(
+                status.as_str(),
+                "online" | "away" | "offline" | "dnd" | "ooo"
+            )
+        {
             return;
         }
-        if let Some(a) = self.api.clone() {
-            self.run("presence", async move {
-                Ok(Reply::Extra(Update::Presence(a.statuses(&ids).await?)))
-            })
+        let e = &mut self.chat.extra;
+        e.fetching_status.remove(&id);
+        e.last_active.remove(&id);
+        e.last_status.remove(&id);
+        if status != "online"
+            && (self.chat.users.contains_key(&id) || self.chat.found.iter().any(|u| u.id == id))
+        {
+            e.pending_status.insert(id.clone());
+        }
+        e.presence.insert(id, status);
+    }
+    fn tick_status(&mut self) {
+        let now = std::time::SystemTime::now();
+        let resumed = self
+            .chat
+            .extra
+            .last_poll
+            .replace(now)
+            .and_then(|then| now.duration_since(then).ok())
+            .is_some_and(|d| d.as_secs() >= 45);
+        if !self.chat.online {
+            return;
+        }
+        if resumed {
+            self.cancel("presence");
+            self.refresh_status();
+        }
+        if self.running("presence") || self.chat.extra.cfg["EnableUserStatuses"] == "false" {
+            return;
+        }
+        if self.foreground
+            && self
+                .chat
+                .extra
+                .status_due
+                .is_none_or(|t| t <= Instant::now())
+        {
+            let c = &self.chat;
+            let mut users = vec![c.me.id.clone()];
+            if let Panel::Profile(id) = &c.panel {
+                users.push(id.clone())
+            }
+            users.extend(
+                c.active()
+                    .and_then(|ch| ch.peer(&c.me.id))
+                    .map(String::from),
+            );
+            users.extend(
+                c.lookup
+                    .people
+                    .iter()
+                    .chain(&c.found)
+                    .take(16)
+                    .map(|u| u.id.clone()),
+            );
+            users.extend(
+                c.channels
+                    .iter()
+                    .filter_map(|ch| ch.peer(&c.me.id).map(String::from))
+                    .take(38),
+            );
+            users.extend(
+                c.results
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .chain(c.feed.posts.iter().rev().take(26))
+                    .map(|p| p.user_id.clone()),
+            );
+            self.presence(users);
+            self.chat.extra.status_due = Some(Instant::now() + Duration::from_secs(15));
+        }
+        if self.foreground
+            && let Some(t) = self.chat.extra.status_due
+        {
+            self.ctx
+                .request_repaint_after(t.saturating_duration_since(Instant::now()));
+        }
+        let Some(api) = self.api.clone() else { return };
+        let e = &mut self.chat.extra;
+        e.fetching_status.clear();
+        if e.pending_status.is_empty() {
+            return;
+        }
+        let ids = e
+            .pending_status
+            .iter()
+            .take(100)
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &ids {
+            e.pending_status.remove(id);
+            e.fetching_status.insert(id.clone());
+            e.last_status.insert(id.clone(), Instant::now());
+        }
+        self.run("presence", async move {
+            Ok(Reply::Extra(Update::Presence(api.statuses(&ids).await?)))
+        });
+    }
+    pub(super) fn refresh_status(&mut self) {
+        let e = &mut self.chat.extra;
+        e.status_due = None;
+        e.last_active.clear();
+        e.presence.clear();
+        e.last_status.clear();
+        e.fetching_status.clear();
+        e.pending_status.insert(self.chat.me.id.clone());
+        e.pending_status.extend(
+            self.chat
+                .channels
+                .iter()
+                .filter_map(|ch| ch.peer(&self.chat.me.id).map(String::from))
+                .take(250),
+        );
+        if let Panel::Profile(id) = &self.chat.panel {
+            e.pending_status.insert(id.clone());
         }
     }
     pub(super) fn settings(&mut self) {
@@ -532,7 +890,7 @@ impl Controller {
         });
         self.presence(vec![self.chat.me.id.clone()])
     }
-    pub(super) fn categories(&mut self) {
+    pub fn categories(&mut self) {
         let team = self.chat.team.clone();
         if team.is_empty() {
             return;
@@ -545,6 +903,7 @@ impl Controller {
         }
     }
     pub fn tracked(&mut self) {
+        self.cancel("older-unread");
         let team = self.chat.team.clone();
         if team.is_empty() || !self.chat.extra.crt {
             return;
@@ -616,6 +975,29 @@ impl Controller {
     }
     pub(super) fn update_extra(&mut self, u: Update) {
         match u {
+            Update::Folder(team, cat, err) => {
+                if team != self.chat.team {
+                    return;
+                }
+                let ex = &mut self.chat.extra;
+                // The create endpoint has already acknowledged the category, even if a
+                // subsequent move failed. Never paint a failed move as accepted.
+                if !ex.categories.iter().any(|v| v.id == cat.id) {
+                    let mut entry = (*cat).clone();
+                    if err.is_some() {
+                        entry.channel_ids.clear();
+                    }
+                    ex.categories.push(entry);
+                }
+                ex.folder_partial = err.is_some();
+                ex.category = err.map(|_| *cat);
+                if err.is_none() {
+                    ex.folder_person = None;
+                }
+                self.error = err;
+                self.channels();
+                self.settings();
+            }
             Update::CallState(channel, info) => {
                 if self.chat.current == channel && matches!(self.chat.panel, Panel::Info) {
                     self.chat.extra.call_state = Some((channel, info))
@@ -667,8 +1049,10 @@ impl Controller {
             }
             Update::Settings(p, c) => {
                 let ex = &mut self.chat.extra;
+                self.activity.update(&c);
                 ex.cfg = c;
                 ex.prefs = p;
+                ex.pref_index.take();
                 let pref = ex.pref("display_settings", "collapsed_reply_threads");
                 let crt = match ex.cfg["CollapsedThreads"].as_str() {
                     Some("always_on") => true,
@@ -689,6 +1073,7 @@ impl Controller {
                 if changed {
                     self.chat.extra.cache.clear();
                     self.chat.extra.snippets.clear();
+                    self.chat.preview = Default::default();
                     if !self.chat.current.is_empty() {
                         self.open(self.chat.current.clone())
                     }
@@ -696,20 +1081,27 @@ impl Controller {
                 }
             }
             Update::Clipboard(bytes, ch) => {
-                if self.chat.valid_slot(&ch) {
+                if self.chat.valid_slot(&ch) && !self.chat.outbox.contains_key(&ch) {
                     let files = self.chat.attached.entry(ch).or_default();
                     if files.len() < 10 {
                         files.push(Attachment {
+                            id: rand::random(),
                             path: "Clipboard.png".into(),
                             uploaded: None,
                             image: Some(Arc::new(bytes)),
                         })
+                    } else {
+                        self.error = Some(Error::TooLarge);
                     }
                 }
             }
             Update::Categories(t, list) => {
                 if t == self.chat.team {
+                    self.chat.extra.category_stale = false;
                     self.chat.extra.categories = list
+                        .into_iter()
+                        .filter(|f| f.user_id == self.chat.me.id && f.team_id == t)
+                        .collect()
                 }
             }
             Update::Custom(page, items) => {
@@ -727,8 +1119,24 @@ impl Controller {
                 }
             }
             Update::Presence(list) => {
+                let ex = &mut self.chat.extra;
                 for p in list {
-                    self.chat.extra.presence.insert(p.user_id, p.status);
+                    if ex.fetching_status.remove(&p.user_id) {
+                        ex.last_active.remove(&p.user_id);
+                        if p.status != "online" && p.last_activity_at > 0 {
+                            ex.last_active.insert(p.user_id.clone(), p.last_activity_at);
+                        }
+                        if matches!(
+                            p.status.as_str(),
+                            "away" | "online" | "offline" | "dnd" | "ooo"
+                        ) {
+                            ex.presence.insert(p.user_id, p.status);
+                        }
+                    }
+                }
+                for id in ex.fetching_status.drain() {
+                    ex.last_active.remove(&id);
+                    ex.presence.remove(&id);
                 }
             }
             Update::Me(u) => {
@@ -754,6 +1162,20 @@ impl Controller {
             }
             Update::Directory(ch) => self.chat.extra.directory = ch,
             Update::Files(f) => self.chat.extra.files = f,
+            Update::UnreadTopics(team, more) => {
+                if team == self.chat.team {
+                    let ex = &mut self.chat.extra;
+                    let known = ex
+                        .tracked
+                        .iter()
+                        .map(|t| t.id.as_str())
+                        .collect::<HashSet<_>>();
+                    ex.older_unread = more
+                        .into_iter()
+                        .filter(|v| !known.contains(v.id.as_str()))
+                        .collect();
+                }
+            }
             Update::Tracked(team, cursor, t) => {
                 if team != self.chat.team {
                     return;
@@ -802,6 +1224,23 @@ impl Controller {
                     && ex.tracked.len() < LIMIT
                     && t.total.is_none_or(|n| n > ex.tracked.len());
                 ex.unread_threads = t.total_unread_threads;
+                let fresh = ex
+                    .tracked
+                    .iter()
+                    .filter(|t| t.unread_replies > 0 || t.unread_mentions > 0)
+                    .count() as i64;
+                ex.older_unread
+                    .retain(|v| !ex.tracked.iter().any(|t| t.id == v.id));
+                if fresh >= ex.unread_threads {
+                    ex.older_unread.clear();
+                } else if !self.running("older-unread")
+                    && let Some(a) = self.api.clone()
+                {
+                    self.run("older-unread", async move {
+                        let v = a.unread_topics(&team).await.unwrap_or_default();
+                        Ok(Reply::Extra(Update::UnreadTopics(team, v)))
+                    });
+                }
                 self.replay_reactions();
                 self.profiles()
             }
@@ -836,25 +1275,19 @@ impl Controller {
                 self.chat.extra.more_thread = full && !self.chat.thread_ui.limited;
                 self.chat.results = merged;
                 self.replay_reactions();
-                if !older
-                    && self.chat.extra.crt
-                    && let Some(p) = self.chat.results.last()
-                    && let Some(a) = self.api.clone()
-                {
-                    let team = self.chat.team.clone();
-                    let t = p.create_at;
-                    self.run("readthread", async move {
-                        a.read_thread(&team, &root, t).await?;
-                        Ok(Reply::Checked)
-                    })
-                }
+                // The visible thread viewport, not a history fetch, advances the read marker.
                 self.profiles()
             }
             Update::MissingOriginal(pid) => {
                 self.chat.quotes.removed(&pid);
                 self.error = Some(Error::Missing);
             }
-            Update::Jump(pid, ch, posts) => {
+            Update::Jump(pid, ch, window, reply, flat) => {
+                let posts = &window.posts;
+                if flat != self.chat.inline(&ch) {
+                    self.jump(reply.unwrap_or(pid));
+                    return;
+                }
                 if !posts
                     .iter()
                     .any(|p| p.id == pid && p.delete_at == 0 && p.channel_id == ch)
@@ -868,18 +1301,16 @@ impl Controller {
                     self.error = Some(Error::Forbidden);
                     return;
                 }
-                self.cancel("panel");
-                self.cancel("page");
-                self.chat.reset_feed();
-                self.chat.current = ch;
-                self.chat.parked_chat = false;
-                self.chat.desk.page = Shelf::Chat;
-                self.chat.feed.page(posts);
+                self.activate_channel(ch, true);
+                self.chat.install_window(window);
+                self.receipts.progress.wake(false);
+                self.chat.reading.loaded = true;
                 self.replay_reactions();
-                self.chat.extra.context = true;
-                self.chat.more = true;
-                self.chat.extra.jump = Some(pid);
-                self.chat.just_opened = false;
+                self.chat.extra.jump = Some(pid.clone());
+                if let Some(target) = reply {
+                    self.thread(pid);
+                    self.chat.navigator.pending = Some(target);
+                }
                 self.profiles()
             }
             Update::Changed(c, channel) => {
@@ -893,7 +1324,7 @@ impl Controller {
                         self.reload_me()
                     }
                     Command::Status(v) => {
-                        self.chat.extra.presence.insert(self.chat.me.id.clone(), v);
+                        self.status_event(self.chat.me.id.clone(), v);
                     }
                     Command::Pin(id, pinned) => {
                         for p in self
@@ -942,8 +1373,32 @@ impl Controller {
                         self.chat.order_ack = Some(ids);
                         self.categories()
                     }
-                    Command::Move(..) | Command::Category(..) | Command::RemoveCategory(..) => {
+                    Command::RemoveCategory(id) => {
                         self.chat.extra.category = None;
+                        self.chat.extra.categories.retain(|v| v.id != id);
+                        self.categories()
+                    }
+                    Command::Move(..) | Command::Category(..) => {
+                        self.chat.extra.category = None;
+                        self.channels()
+                    }
+                    Command::ChatSound(ch, mode) => {
+                        if let Some(m) = self.chat.members.get_mut(&ch) {
+                            m.notify_props["desktop_sound"] = mode.into();
+                        }
+                        self.channels()
+                    }
+                    Command::ChatAlerts(ch, mode) => {
+                        if let Some(m) = self.chat.members.get_mut(&ch) {
+                            m.notify_props["desktop"] = mode.into();
+                        }
+                        self.channels()
+                    }
+                    Command::Mute(ch, mute) => {
+                        if let Some(m) = self.chat.members.get_mut(&ch) {
+                            m.notify_props["mark_unread"] =
+                                if mute { "mention" } else { "all" }.into();
+                        }
                         self.channels()
                     }
                     Command::Join(ch, u, yes) => {
@@ -1045,11 +1500,7 @@ impl Controller {
             v.clone_from(&p)
         }
 
-        if !p.root_id.is_empty()
-            && self.chat.extra.crt
-            && !self.chat.inline(&p.channel_id)
-            && !self.chat.extra.context
-        {
+        if !p.root_id.is_empty() && !self.chat.inline(&p.channel_id) {
             if let Some(parent) = self.chat.feed.posts.iter_mut().find(|r| r.id == p.root_id) {
                 parent.reply_count = parent.reply_count.max(1);
                 self.chat.feed.version += 1
@@ -1057,19 +1508,27 @@ impl Controller {
             self.refresh_at
                 .get_or_insert(Instant::now() + Duration::from_millis(650));
         } else {
-            self.chat.feed.upsert(p)
+            if self.chat.extra.context
+                && self
+                    .chat
+                    .feed
+                    .posts
+                    .last()
+                    .is_some_and(|last| last.create_at < p.create_at)
+                && !self.chat.feed.posts.iter().any(|q| q.id == p.id)
+            {
+                if self.chat.extra.arrivals.len() < 1000 {
+                    self.chat.extra.arrivals.insert(p.id.clone());
+                }
+                self.chat.extra.pending_newer = true;
+            } else {
+                self.chat.feed.upsert(p)
+            }
         }
     }
     pub(super) fn received(&mut self, p: &Post, new: bool) {
         let inline = self.chat.inline(&p.channel_id);
-        let summary = self
-            .api
-            .as_ref()
-            .and_then(|a| quote::parse(&self.chat, &a.base, &p.message))
-            .map_or(p.message.as_str(), |(_, body)| body)
-            .chars()
-            .take(105)
-            .collect();
+        self.remember_preview(p);
         let ch = &p.channel_id;
         let ex = &mut self.chat.extra;
         if let Some(root) = ex
@@ -1085,43 +1544,15 @@ impl Controller {
                 root.metadata = old;
             }
         }
-        if (!ex.crt || inline || p.root_id.is_empty())
-            && self.chat.channels.iter().any(|a| a.id == *ch)
-            && ex
-                .snippets
-                .get(ch)
-                .is_none_or(|last| last.create_at <= p.create_at)
-        {
-            if ex.snippets.len() >= 256
-                && !ex.snippets.contains_key(ch)
-                && let Some(key) = ex
-                    .snippets
-                    .iter()
-                    .min_by_key(|(_, p)| p.create_at)
-                    .map(|(id, _)| id.clone())
-            {
-                ex.snippets.remove(&key);
-            }
-            ex.snippets.insert(
-                ch.clone(),
-                Post {
-                    id: p.id.clone(),
-                    user_id: p.user_id.clone(),
-                    create_at: p.create_at,
-                    message: summary,
-                    ..Default::default()
-                },
-            );
-        }
         if let Some(t) = ex.cache.get_mut(ch)
-            && (!ex.crt || inline || p.root_id.is_empty())
+            && (inline || p.root_id.is_empty())
         {
             t.upsert(p.clone())
         }
         if self.chat.current == *ch {
             ex.typing.remove(&p.user_id);
         }
-        if !new || p.user_id == self.chat.me.id || ex.seen.contains(&p.id) {
+        if !new || p.system_notice() || p.user_id == self.chat.me.id || ex.seen.contains(&p.id) {
             return;
         }
         ex.seen.push_back(p.id.clone());
@@ -1143,8 +1574,7 @@ impl Controller {
             .or_else(|| self.chat.me.notify_props["desktop"].as_str())
             .unwrap_or("mention");
         if let Some(m) = m
-            && (m.last_viewed_at >= p.create_at
-                || m.notify_props["mark_unread"] == "mention" && !mention)
+            && (m.last_viewed_at >= p.create_at || m.notify_props["mark_unread"] == "mention")
         {
             return;
         }
@@ -1173,8 +1603,11 @@ impl Controller {
                     user: p.user_id.clone(),
                     at: p.create_at,
                     channel: ch.clone(),
-                    attachment: p.file_ids.as_ref().is_some_and(|v| !v.is_empty())
-                        || p.props["attachments"].is_array(),
+                    attachment: if sensitive {
+                        None
+                    } else {
+                        AttachmentType::for_post(p)
+                    },
                     body: if sensitive {
                         String::new()
                     } else {
@@ -1188,10 +1621,18 @@ impl Controller {
             }
         }
         if mention && let Some(m) = self.chat.members.get_mut(ch) {
-            m.mention_count += 1
+            m.mention_count += 1;
+            if p.root_id.is_empty()
+                && let Some(n) = &mut m.mention_count_root
+            {
+                *n += 1;
+            }
         }
     }
     pub(super) fn invalidate(&mut self) {
+        self.cancel("link");
+        self.chat.pending_link = None;
+        self.reset_receipts();
         self.cancel("quote");
         self.chat.quotes = Default::default();
         self.close_lookup();
@@ -1200,6 +1641,7 @@ impl Controller {
             "reminder",
             "findemoji",
             "worklist",
+            "schedule-list",
             "profiles",
             "groups",
             "submit",
@@ -1223,8 +1665,14 @@ impl Controller {
         self.chat.desk.more_emoji.clear();
         self.chat.desk.previews.clear();
         self.chat.desk.drafts.clear();
-        self.chat.desk.planned.clear();
+        self.chat.desk.reset_queue();
+        self.cancel("previews");
+        self.chat.preview = Default::default();
         self.chat.extra = Default::default();
+        self.chat.navigator = Default::default();
+        self.cancel("missed");
+        self.cancel("reference-groups");
+        self.cancel("reference-members");
         self.serial_session += 1;
         self.chat.pending_profiles.clear();
         self.chat.users.clear();
@@ -1234,6 +1682,7 @@ impl Controller {
         self.reload_me()
     }
     pub(super) fn tick_extra(&mut self) {
+        self.tick_status();
         if self
             .chat
             .extra
@@ -1264,6 +1713,6 @@ pub struct Alert {
     pub channel: String,
     pub at: i64,
     pub body: String,
-    pub attachment: bool,
+    pub attachment: Option<AttachmentType>,
     pub reply: bool,
 }

@@ -301,9 +301,13 @@ pub fn drag(target: Option<HWND>) -> bool {
         true
     }
 }
+#[cfg(feature = "lab")]
 pub fn native_host() -> Option<HWND> {
+    account_host("Mattermost  ·  MatterFlow")
+}
+pub fn account_host(title: &str) -> Option<HWND> {
     unsafe {
-        let h = FindWindowW(std::ptr::null(), wide("Mattermost  ·  MatterFlow").as_ptr());
+        let h = FindWindowW(std::ptr::null(), wide(title).as_ptr());
         let mut pid = 0;
         GetWindowThreadProcessId(h, &mut pid);
         (pid == std::process::id()).then_some(h)

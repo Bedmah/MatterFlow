@@ -134,10 +134,7 @@ fn clipboard_has(image: bool) -> bool {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
     }
     // Query only the standard Unicode text and DIB formats on menu opening.
-    unsafe {
-        IsClipboardFormatAvailable(13) != 0
-            || image && (IsClipboardFormatAvailable(8) != 0 || IsClipboardFormatAvailable(17) != 0)
-    }
+    unsafe { IsClipboardFormatAvailable(13) != 0 || image && paste::binary() }
 }
 #[cfg(not(windows))]
 fn clipboard_has(_: bool) -> bool {
@@ -193,11 +190,152 @@ pub(super) struct Field<'a> {
     pub submit: Option<bool>,
     pub images: bool,
 }
-impl Field<'_> {
-    pub fn show(&self, ui: &mut Ui, body: &mut String) -> Outcome {
-        self.with_room(ui, body, ui.ctx().content_rect().height() - 198.)
+
+// Keep one cursor index per original scalar. Only the painted layout changes.
+// Clipboard, drafts, undo and the transport always see the original Markdown.
+#[derive(Debug)]
+struct Glyph {
+    start: usize,
+    end: usize,
+    name: String,
+    bytes: std::ops::Range<usize>,
+}
+fn inline_icons(body: &str, list: &[Emoji]) -> Vec<Glyph> {
+    use pulldown_cmark::{Event as Md, Tag, TagEnd};
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut result = Vec::new();
+    if !body.contains(':') && body.is_ascii() {
+        return result;
     }
-    pub fn with_room(&self, ui: &mut Ui, body: &mut String, room: f32) -> Outcome {
+    let (mut byte, mut start, mut skip) = (0, 0, 0usize);
+    for (ev, r) in pulldown_cmark::Parser::new(body).into_offset_iter() {
+        match ev {
+            Md::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) => skip += 1,
+            Md::End(TagEnd::CodeBlock | TagEnd::Image | TagEnd::Link) => {
+                skip = skip.saturating_sub(1)
+            }
+            Md::Text(_) if skip == 0 && r.start >= byte => {
+                start += body[byte..r.start].chars().count();
+                byte = r.start;
+                let mut url = false;
+                while byte < r.end && result.len() < 192 {
+                    let raw = &body[byte..r.end];
+                    let g = raw.graphemes(true).next().unwrap();
+                    if raw.starts_with("://") {
+                        url = true
+                    } else if g.trim().is_empty() {
+                        url = false
+                    }
+                    let name = raw.strip_prefix(':').and_then(|v| {
+                        if url {
+                            return None;
+                        }
+                        let n = v.as_bytes().iter().take(65).position(|c| *c == b':')?;
+                        let name = &v[..n];
+                        (n > 0
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
+                            && (!rich::emoji(name).starts_with(':')
+                                || list.iter().any(|e| e.name == name)))
+                        .then_some(name)
+                    });
+                    let part = if let Some(n) = name {
+                        &raw[..n.len() + 2]
+                    } else {
+                        g
+                    };
+                    let end = start + part.chars().count();
+                    if name.is_some() || (!g.is_ascii() && emojis::get(g).is_some()) {
+                        result.push(Glyph {
+                            start,
+                            end,
+                            name: name.unwrap_or(g).to_owned(),
+                            bytes: byte..byte + part.len(),
+                        });
+                    }
+                    byte += part.len();
+                    start = end;
+                }
+                if result.len() == 192 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+fn shape(ui: &Ui, raw: &str, icons: &[Glyph], f: &FontId, width: f32) -> std::sync::Arc<Galley> {
+    let plain = TextFormat::simple(f.clone(), txt_color());
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = width;
+    let mut last = 0;
+    for v in icons {
+        job.append(&raw[last..v.bytes.start], 0., plain.clone());
+        job.append(
+            "\u{2003}",
+            0.,
+            TextFormat::simple(f.clone(), Color32::TRANSPARENT),
+        );
+        if v.end > v.start + 1 {
+            job.append(
+                &"\u{200b}".repeat(v.end - v.start - 1),
+                0.,
+                TextFormat::simple(font(0.1), Color32::TRANSPARENT),
+            );
+        }
+        last = v.bytes.end;
+    }
+    job.append(&raw[last..], 0., plain);
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+fn snap_icons(c: &mut CCursorRange, icons: &[Glyph], left: bool) {
+    for edge in [&mut c.primary, &mut c.secondary] {
+        if let Some(g) = icons
+            .iter()
+            .find(|g| g.start < edge.index && g.end > edge.index)
+        {
+            edge.index = if left { g.start } else { g.end }
+        }
+    }
+}
+pub(super) fn insert(ctx: &Context, id: Id, body: &mut String, text: &str) {
+    let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    let n = body.chars().count();
+    let c = st.cursor.char_range().unwrap_or_else(|| range(n, n));
+    let span = c.as_sorted_char_range();
+    let (a, b) = (span.start.min(n), span.end.min(n));
+    let end = a + text.chars().count();
+    if end + n - b > 65535 {
+        return;
+    }
+    let mut history = st.undoer();
+    history.add_undo(&(c, body.clone()));
+    *body = format!("{}{}{}", chars(body, 0, a), text, chars(body, b, n));
+    st.cursor.set_char_range(Some(range(end, end)));
+    history.add_undo(&(range(end, end), body.clone()));
+    st.set_undoer(history);
+    st.store(ctx, id);
+}
+impl Field<'_> {
+    pub fn show(
+        &self,
+        ui: &mut Ui,
+        body: &mut String,
+        m: &mut media::Media,
+        list: &[Emoji],
+    ) -> Outcome {
+        self.with_room(ui, body, ui.ctx().content_rect().height() - 198., m, list)
+    }
+    pub fn with_room(
+        &self,
+        ui: &mut Ui,
+        body: &mut String,
+        room: f32,
+        m: &mut media::Media,
+        list: &[Emoji],
+    ) -> Outcome {
         let start = ui.cursor().top();
         let Self {
             id,
@@ -283,9 +421,29 @@ impl Field<'_> {
             .max(line.ceil());
         // Round once at a real row boundary. Rounding each row independently
         // accumulates several spare pixels at fractional Windows scale factors.
-        let measured = ui.fonts_mut(|fonts| {
-            fonts.layout(body.clone(), f.clone(), txt_color(), (width - 12.).max(8.))
-        });
+        let mut icons = inline_icons(body, list);
+        let measured = shape(ui, body, &icons, &f, (width - 12.).max(8.));
+        if focused
+            && !composing
+            && !icons.is_empty()
+            && let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), id)
+            && let Some(mut cur) = st.cursor.char_range()
+        {
+            snap_icons(&mut cur, &icons, false);
+            if cur.is_empty()
+                && let Some(v) = icons.iter().find(|v| {
+                    ui.input(|i| {
+                        !i.modifiers.any()
+                            && ((i.key_pressed(Key::Backspace) && cur.primary.index == v.end)
+                                || (i.key_pressed(Key::Delete) && cur.primary.index == v.start))
+                    })
+                })
+            {
+                cur = range(v.start, v.end);
+            }
+            st.cursor.set_char_range(Some(cur));
+            st.store(ui.ctx(), id);
+        }
         let full = measured.size().y.ceil().max(line.ceil());
         let overflow = full > limit;
         let height = if overflow {
@@ -339,11 +497,22 @@ impl Field<'_> {
         let out = scroll.show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.;
+            let mut first = true;
+            let mut layouter = |ui: &Ui, txt: &dyn TextBuffer, w: f32| {
+                if first && (w - (width - 12.).max(8.)).abs() < 0.1 && !overflow {
+                    first = false;
+                    return measured.clone();
+                }
+                first = false;
+                icons = inline_icons(txt.as_str(), list);
+                shape(ui, txt.as_str(), &icons, &f, w)
+            };
             let mut out = TextEdit::multiline(body)
+                .layouter(&mut layouter)
                 .id(id)
                 .hint_text(small(hint))
                 .desired_width((width - 12.).max(8.))
-                .font(f)
+                .font(f.clone())
                 .desired_rows(1)
                 .frame(false)
                 .margin(Margin::symmetric(6, 0))
@@ -361,6 +530,27 @@ impl Field<'_> {
             {
                 cursor = CCursorRange::one(out.galley.cursor_from_pos(p - out.galley_pos));
                 out.state.cursor.set_char_range(Some(cursor));
+            }
+            let initial = cursor;
+            snap_icons(
+                &mut cursor,
+                &icons,
+                ui.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::Backspace)),
+            );
+            let snapped = cursor != initial;
+            if snapped {
+                out.state.cursor.set_char_range(Some(cursor));
+                out.cursor_range = Some(cursor);
+                ui.ctx().request_repaint();
+            }
+            for v in &icons {
+                let mut k = CCursor::new(v.start);
+                k.prefer_next_row = true;
+                let here = out.galley.pos_from_cursor(k);
+                let at = out.galley_pos + vec2(here.left() + 0.5 * f.size, here.center().y);
+                if ui.is_rect_visible(Rect::from_center_size(at, Vec2::splat(line))) {
+                    popup::draw_glyph(ui, m, list, &v.name, at, f.size.min(line - 1.));
+                }
             }
             let span = cursor.as_sorted_char_range();
             let (a, b) = (span.start.min(n), span.end.min(n));
@@ -409,7 +599,9 @@ impl Field<'_> {
                     }
                     Op::Format(k) => after = Some(edit(body, a, b, k)),
                     Op::Paste(plain) => {
-                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                        if images && !plain && paste::binary() {
+                            image = true;
+                        } else if let Ok(mut cb) = arboard::Clipboard::new() {
                             if let Ok(text) = cb.get_text() {
                                 let text = text.replace("\r\n", "\n");
                                 let end = a + text.chars().count();
@@ -437,7 +629,7 @@ impl Field<'_> {
                 r.request_focus();
                 ui.ctx().request_repaint();
             }
-            if cmd.is_some() || r.secondary_clicked() {
+            if snapped || cmd.is_some() || r.secondary_clicked() {
                 out.state.store(ui.ctx(), id)
             }
             let drag = r.dragged_by(PointerButton::Primary);
@@ -542,7 +734,7 @@ fn growing_editor_scroll_and_drag() {
                         submit: Some(false),
                         images: false,
                     }
-                    .show(ui, &mut body);
+                    .show(ui, &mut body, &mut media::Media::default(), &[]);
                 });
             },
         );
@@ -603,4 +795,26 @@ fn growing_editor_scroll_and_drag() {
         range.as_sorted_char_range().len()
     );
     assert!(moved > drag && !range.is_empty());
+}
+
+#[test]
+fn tokens_are_atomic_and_code_and_links_stay_literal() {
+    let wire = "Привет :custom_1: 👨‍💻 :smile: `:smile:` https://s.invalid/\n\n```\n:smile:\n```\n[тест](https://a.org/:smile:) :not_known:";
+    let list = [Emoji {
+        id: "custom".into(),
+        name: "custom_1".into(),
+    }];
+    let v = inline_icons(wire, &list);
+    assert_eq!(
+        v.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+        ["custom_1", "👨‍💻", "smile"]
+    );
+    let at = v[0].start + 1;
+    let mut cur = range(at, at);
+    snap_icons(&mut cur, &v, true);
+    assert_eq!(cur.primary.index, v[0].start);
+    let mut cur = range(at, at);
+    snap_icons(&mut cur, &v, false);
+    assert_eq!(cur.primary.index, v[0].end);
+    assert_eq!(chars(wire, v[0].start, v[0].end), ":custom_1:");
 }

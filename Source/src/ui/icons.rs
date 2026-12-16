@@ -128,6 +128,39 @@ pub(super) fn mark(ui: &Ui, at: Pos2, name: &str, size: f32, color: Color32) {
     if !ui.clip_rect().expand(size).contains(at) {
         return;
     }
+    if name == "support" {
+        let unit = size / 24.;
+        let stroke = Stroke::new(unit * 1.95, color);
+        let pos = |x: f32, y: f32| at + vec2(x - 12., y - 12.) * unit;
+        let mut arch = vec![pos(3., 14.)];
+        for i in 0..=22 {
+            let a = std::f32::consts::PI * i as f32 / 22.;
+            arch.push(pos(12. - 9. * a.cos(), 11.4 - 9. * a.sin()));
+        }
+        arch.push(pos(21., 16.));
+        ui.painter().add(Shape::line(arch, stroke));
+        for x in [3., 16.6] {
+            ui.painter().rect_stroke(
+                Rect::from_min_max(pos(x, 11.5), pos(x + 4.4, 18.3)),
+                2,
+                stroke,
+                StrokeKind::Middle,
+            );
+        }
+        ui.painter().add(Shape::line(
+            vec![
+                pos(20.8, 17.),
+                pos(20.3, 19.),
+                pos(19., 20.5),
+                pos(17., 21.2),
+                pos(12., 21.2),
+            ],
+            stroke,
+        ));
+        ui.painter()
+            .circle_filled(pos(12., 21.2), 1.35 * unit, color);
+        return;
+    }
     let Some(index) = KEYS.iter().position(|v| *v == name) else {
         debug_assert!(false, "{name}");
         return;

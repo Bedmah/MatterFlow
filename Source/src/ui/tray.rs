@@ -31,23 +31,12 @@ thread_local! {
  static ACTIVE:Cell<bool>=const{Cell::new(false)};
 }
 pub(super) fn profile_label(d: &Services, p: Page) -> String {
-    if p == Page::Mattermost {
-        return "Mattermost".into();
-    }
-    let Some(i) = d.cfg.accounts.iter().position(|a| a.id == p) else {
-        return "eXpress".into();
-    };
-    let alias = d.name(p).trim();
-    if alias.is_empty()
-        || alias == "eXpress"
-        || alias.len() > 60
-        || alias
-            .chars()
-            .any(|c| !c.is_alphabetic() && !c.is_ascii_digit() && !" -_".contains(c))
-    {
-        format!("eXpress · {}", i + 1)
+    let base = if p.web() { "eXpress" } else { "Mattermost" };
+    let name = d.label(p);
+    if name == base {
+        name
     } else {
-        format!("eXpress · {} · {alias}", i + 1)
+        format!("{base} · {name}")
     }
 }
 pub(super) fn deadline(cmd: u32, now: &jiff::Zoned) -> i64 {

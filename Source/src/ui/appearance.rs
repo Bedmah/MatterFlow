@@ -1,0 +1,383 @@
+//! An optional locally distributed mask. No downloads, URLs for assets or executable content.
+use super::*;
+use crate::controller::conversation;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::time::SystemTime;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    format: u8,
+    enabled: bool,
+    server: String,
+    name: String,
+    name_en: String,
+    width: u32,
+    height: u32,
+    sha256: String,
+    #[serde(default)]
+    previous_sha256: Option<String>,
+    #[serde(default)]
+    legacy_sha256: Option<String>,
+    #[serde(default)]
+    repeat_width: Option<u16>,
+    dark: [u8; 3],
+    light: [u8; 3],
+    opacity: [u8; 2],
+}
+type Version = [(SystemTime, u64); 2];
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = path.symlink_metadata().ok()?;
+    (m.is_file() && m.file_type().is_file()).then_some((m.modified().ok()?, m.len()))
+}
+fn revision(dir: &Path) -> Option<Version> {
+    let [config, alpha] = [
+        stamp(&dir.join("appearance.json"))?,
+        stamp(&dir.join("pattern.a8"))?,
+    ];
+    if !(32..=4096).contains(&config.1) || !(1..=4_194_304).contains(&alpha.1) {
+        return None;
+    }
+    Some([config, alpha])
+}
+fn local(dir: &Path, name: &str, size: u64) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    std::fs::File::open(dir.join(name))
+        .ok()?
+        .take(size + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() == size as usize).then_some(data)
+}
+fn allowed(requested: &str, active: &str) -> bool {
+    requested
+        .trim()
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        && active.starts_with("https://")
+        && matterflow::api::normalize(requested).is_ok_and(|v| v == active)
+}
+struct Ready {
+    info: Manifest,
+    texture: TextureHandle,
+    path: PathBuf,
+    version: Version,
+}
+struct Loaded {
+    info: Manifest,
+    image: ColorImage,
+    path: PathBuf,
+    version: Version,
+}
+fn directory() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("MatterFlow")
+            .join("Appearance"),
+    )
+}
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn read(dir: PathBuf, base: &str) -> Option<Loaded> {
+    matterflow::files::local(&dir).ok()?;
+    let version = revision(&dir)?;
+    let info: Manifest =
+        serde_json::from_slice(&local(&dir, "appearance.json", version[0].1)?).ok()?;
+    if info.format != 1
+        || !info.enabled
+        || info
+            .repeat_width
+            .is_some_and(|w| !(240..=1600).contains(&w))
+        || info
+            .previous_sha256
+            .as_ref()
+            .is_some_and(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+        || info
+            .legacy_sha256
+            .as_ref()
+            .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || !allowed(&info.server, base)
+        || [&info.name, &info.name_en].iter().any(|label| {
+            label.trim().is_empty()
+                || label.chars().count() > 40
+                || label.chars().any(char::is_control)
+        })
+        || !(16..=4096).contains(&info.width)
+        || !(16..=4096).contains(&info.height)
+        || info.width as u64 * info.height as u64 != version[1].1
+        || info.opacity.iter().any(|i| *i > 35)
+    {
+        return None;
+    }
+    let data = local(&dir, "pattern.a8", version[1].1)?;
+    if format!("{:x}", Sha256::digest(&data)) != info.sha256 || revision(&dir) != Some(version) {
+        return None;
+    }
+    let pixels = data.into_iter().map(Color32::from_white_alpha).collect();
+    let image = ColorImage::new([info.width as usize, info.height as usize], pixels);
+    Some(Loaded {
+        info,
+        image,
+        path: dir,
+        version,
+    })
+}
+#[derive(Default)]
+pub(super) struct Package {
+    generation: u64,
+    mismatch: bool,
+    session: Option<(u8, u64, String, String)>,
+    pending: Option<Receiver<(Option<Loaded>, bool)>>,
+    ready: Option<Ready>,
+    checked: Option<u64>,
+}
+impl Package {
+    pub fn sync(&mut self, ui: &Ui, s: &Controller) {
+        let version = REVISION.load(std::sync::atomic::Ordering::Acquire);
+        let Some(base) = s.api.as_ref().map(|api| &api.base).filter(|b| {
+            b.starts_with("https://")
+                && !s.paused
+                && !s.chat.me.id.is_empty()
+                && !s.chat.dm_scope.is_empty()
+        }) else {
+            *self = Default::default();
+            return;
+        };
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|(slot, session, url, key)| {
+                self.generation == version
+                    && *slot == s.slot
+                    && *session == s.serial_session
+                    && url == base
+                    && key == &s.chat.dm_scope
+            })
+        {
+            *self = Default::default();
+            if conversation::scope(base, &s.chat.me.id) != s.chat.dm_scope {
+                return;
+            }
+            let Some(dir) = directory() else { return };
+            self.generation = version;
+            let host = base.clone();
+            let ctx = ui.ctx().clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.session = Some((
+                s.slot,
+                s.serial_session,
+                host.clone(),
+                s.chat.dm_scope.clone(),
+            ));
+            self.pending = Some(rx);
+            s.rt.spawn_blocking(move || {
+                let data = read(dir, &host);
+                let mismatch = data.is_none()
+                    && directory()
+                        .and_then(|d| manifest(&d))
+                        .is_some_and(|v| v.enabled && !allowed(&v.server, &host));
+                if tx.send((data, mismatch)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+        }
+        if let Some(rx) = &self.pending
+            && let Ok(value) = rx.try_recv()
+        {
+            self.pending = None;
+            self.mismatch = value.1;
+            self.ready = value.0.map(|v| Ready {
+                info: v.info,
+                path: v.path,
+                version: v.version,
+                texture: ui.ctx().load_texture(
+                    "local-pattern",
+                    v.image,
+                    TextureOptions::LINEAR_REPEAT,
+                ),
+            });
+        }
+        let frame = ui.ctx().cumulative_frame_nr();
+        if let Some(entry) = &self.ready
+            && self.checked != Some(frame)
+        {
+            self.checked = Some(frame);
+            if revision(&entry.path) != Some(entry.version) {
+                self.ready = None;
+            }
+        }
+    }
+    pub fn mismatch(&self) -> bool {
+        self.mismatch
+    }
+    pub fn waiting(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn available(&self, style: &Style) -> bool {
+        self.ready.as_ref().is_some_and(|p| {
+            style.package.as_ref().is_some_and(|id| {
+                id == &p.info.sha256
+                    || Some(id) == p.info.previous_sha256.as_ref()
+                    || Some(id) == p.info.legacy_sha256.as_ref()
+            })
+        })
+    }
+    pub fn choice(&self, light: bool, l: Lang) -> Option<(String, Style)> {
+        let v = &self.ready.as_ref()?.info;
+        let st = Style {
+            pattern: None,
+            package: Some(v.sha256.clone()),
+            opacity: v.opacity[light as usize].min(10),
+            ..Style::preset(light, 0)
+        };
+        Some((
+            if l.0 {
+                v.name_en.clone()
+            } else {
+                v.name.clone()
+            },
+            st,
+        ))
+    }
+    pub fn paint(&self, p: &Painter, r: Rect, style: &Style, light: bool, preview: f32) {
+        let Some(v) = self.ready.as_ref().filter(|_| self.available(style)) else {
+            return;
+        };
+        let tint = color(if light { v.info.light } else { v.info.dark })
+            .gamma_multiply(style.opacity.min(35) as f32 / 100.);
+        let original = v.texture.size_vec2();
+        if let Some(width) = v.info.repeat_width {
+            let ppp = p.pixels_per_point();
+            let px = (width as f32 * preview * ppp * style.scale.clamp(60, 160) as f32 / 100.)
+                .round()
+                .max(1.);
+            let uv =
+                Rect::from_min_size(Pos2::ZERO, r.size() * ppp / (original * (px / original.x)));
+            p.image(v.texture.id(), r, uv, tint);
+            return;
+        }
+        let factor = (r.size() / original).min_elem() * style.scale.clamp(60, 160) as f32 / 100.;
+        let area = Rect::from_center_size(r.center(), original * factor);
+        p.image(
+            v.texture.id(),
+            area,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            tint,
+        );
+    }
+}
+fn manifest(dir: &Path) -> Option<Manifest> {
+    let v = revision(dir)?;
+    serde_json::from_slice(&local(dir, "appearance.json", v[0].1)?).ok()
+}
+fn mount(from: &Path, dest: &Path, base: &str) -> Option<bool> {
+    matterflow::files::local(from).ok()?;
+    matterflow::files::local(dest).ok()?;
+    let cfg = manifest(from)?;
+    let canonical = matterflow::api::normalize(&cfg.server).ok()?;
+    let verified = read(from.to_path_buf(), &canonical)?;
+    let data = local(from, "pattern.a8", verified.version[1].1)?;
+    let config = local(from, "appearance.json", verified.version[0].1)?;
+    let parent = dest.parent()?;
+    std::fs::create_dir_all(parent).ok()?;
+    if !parent.symlink_metadata().ok()?.is_dir() {
+        return None;
+    }
+    let stage = parent.join(format!("pack-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&stage).ok()?;
+    let save = || {
+        std::fs::write(stage.join("pattern.a8"), data).ok()?;
+        std::fs::write(stage.join("appearance.json"), config).ok()?;
+        read(stage.clone(), &canonical)?;
+        let backup = parent.join(format!("Appearance-{:016x}.bak", rand::random::<u64>()));
+        let prior = dest.try_exists().ok()?;
+        if prior {
+            if !dest.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            std::fs::rename(dest, &backup).ok()?;
+        }
+        if std::fs::rename(&stage, dest).is_err() {
+            if prior {
+                let _ = std::fs::rename(&backup, dest);
+            }
+            return None;
+        }
+        REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Some(canonical == base)
+    };
+    let result = save();
+    if result.is_none() {
+        for f in ["appearance.json", "pattern.a8"] {
+            let _ = std::fs::remove_file(stage.join(f));
+        }
+        let _ = std::fs::remove_dir(stage);
+    }
+    result
+}
+pub(super) fn choose(base: &str) -> Option<Option<bool>> {
+    let file = rfd::FileDialog::new()
+        .add_filter("appearance.json", &["json"])
+        .pick_file()?;
+    Some((|| {
+        if file.file_name()?.to_str()? != "appearance.json" {
+            return None;
+        }
+        mount(file.parent()?, &directory()?, base)
+    })())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn appearance_origin_and_mask() {
+        let origin = "https://chat.example.invalid:9443/base";
+        assert!(allowed("HTTPS://CHAT.example.invalid:9443/base/", origin));
+        for wrong in [
+            "https://chat.example.invalid/base",
+            "https://chat.example.invalid:9443/Base",
+            "https://chat.example.invalid:9443/base2",
+            "https://chat.example.invalid.copy.invalid:9443/base",
+            "http://chat.example.invalid:9443/base",
+            "https://chat.example.invalid:9443/base?x",
+            "chat.example.invalid:9443/base",
+        ] {
+            assert!(!allowed(wrong, origin));
+        }
+        assert!(!allowed(origin, ""));
+        let dir = std::env::temp_dir().join(format!("mf-local-mask-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let mask = vec![95u8; 256];
+        let path = dir.join("pattern.a8");
+        let settings = dir.join("appearance.json");
+        let mut meta = serde_json::json!({"format":1,"enabled":true,"server":origin,"width":16,"height":16,"sha256":format!("{:x}",Sha256::digest(&mask)),"dark":[100,180,210],"light":[41,54,112],"opacity":[12,8],"name":"Sample","name_en":"Sample"});
+        assert!(read(dir.clone(), origin).is_none());
+        std::fs::write(&path, &mask).unwrap();
+        std::fs::write(&settings, meta.to_string()).unwrap();
+        assert!(read(dir.clone(), origin).is_some());
+        assert!(read(dir.clone(), "https://chat.example.invalid:9443").is_none());
+        let mounted = dir.join("Appearance");
+        assert_eq!(mount(&dir, &mounted, origin), Some(true));
+        assert_eq!(mount(&dir, &mounted, "https://other.invalid"), Some(false));
+        assert!(read(mounted.clone(), origin).is_some());
+        assert!(allowed(
+            "https://CHAT.example.invalid:443/",
+            "https://chat.example.invalid"
+        ));
+        std::fs::write(&path, [72; 256]).unwrap();
+        assert_eq!(mount(&dir, &mounted, origin), None);
+        assert!(read(mounted.clone(), origin).is_some());
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.path().is_dir() {
+                std::fs::remove_dir_all(entry.path()).unwrap();
+            }
+        }
+        assert!(read(dir.clone(), origin).is_none());
+        std::fs::write(&path, &mask).unwrap();
+        meta["enabled"] = false.into();
+        std::fs::write(&settings, meta.to_string()).unwrap();
+        assert!(read(dir.clone(), origin).is_none());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(settings).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

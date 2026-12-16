@@ -928,6 +928,8 @@ fn lost_response(s: &mut controller::Controller, room: &str, tag: &str) {
     drop(input);
 }
 fn main() -> eframe::Result {
+    // Compile-check the desktop entry points without binding this fixture to the installed client.
+    let _ = (ui::paste_hook, ui::protocol::launch);
     let out = PathBuf::from(std::env::var_os("FLOW_QA_OUT").unwrap());
     assert!(out.is_dir());
     eframe::run_native(

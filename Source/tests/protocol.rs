@@ -407,3 +407,32 @@ async fn scheduled_posts_follow_server_contract() {
     a.remove_work(&saved, true).await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn sidebar_preview_uses_cursor_past_system_posts() {
+    let (listener, api) = local().await;
+    let server = async {
+        let (s, _) = request(
+            &listener,
+            "GET",
+            &format!(
+                "channels/{CH}/posts?page=0&per_page=1&collapsedThreads=true&skipFetchThreads=true"
+            ),
+        )
+        .await;
+        let item = |id: &str, at: i64, kind: &str, root: &str| json!({"id":id,"create_at":at,"channel_id":CH,"user_id":USER,"message":"ok","type":kind,"root_id":root});
+        let response =
+            json!({"order":[USER],"posts":{(USER):item(USER,222,"system_leave_channel","")}});
+        reply(s, 200, "", &response.to_string()).await;
+        let (s,_)=request(&listener,"GET",&format!("channels/{CH}/posts?before={USER}&per_page=60&collapsedThreads=true&skipFetchThreads=true")).await;
+        let response = json!({"order":["r","s","b"],"posts":{"r":item("r",220,"","parent"),"s":item("s",218,"system_join_channel",""),"b":item("b",134,"custom_notice","")}});
+        reply(s, 200, "", &response.to_string()).await;
+    };
+    let (_, r) = timeout(Duration::from_secs(5), async {
+        tokio::join!(server, api.latest_visible(CH, true))
+    })
+    .await
+    .unwrap();
+    let p = r.unwrap().unwrap();
+    assert_eq!((p.id.as_str(), p.create_at), ("b", 134));
+}

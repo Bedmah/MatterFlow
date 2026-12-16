@@ -10,8 +10,10 @@ pub fn scope(base: &str, user: &str) -> String {
 }
 impl Chat {
     pub fn peer_dialog(&self, ch: &Channel) -> bool {
-        ch.peer(&self.me.id)
-            .is_some_and(|p| !p.is_empty() && p != self.me.id)
+        ch.kind == "D"
+            && ch
+                .peer(&self.me.id)
+                .is_some_and(|v| !v.is_empty() && v != self.me.id)
     }
     pub fn inline_channel(&self, ch: &Channel) -> bool {
         self.inline_dm && self.peer_dialog(ch)
@@ -41,7 +43,7 @@ impl Chat {
 impl Controller {
     pub fn park_thread(&mut self) {
         if let Panel::Thread(id) = &self.chat.panel
-            && self.chat.active().is_some_and(|c| self.chat.peer_dialog(c))
+            && self.chat.active().is_some()
         {
             self.chat.parked_threads.insert(
                 self.chat.current.clone(),
@@ -71,7 +73,7 @@ impl Controller {
             .map(|ch| ch.id.clone())
             .collect::<HashSet<_>>();
         self.chat.extra.cache.retain(|ch, _| !ids.contains(ch));
-        self.chat.extra.snippets.retain(|ch, _| !ids.contains(ch));
+        // DM previews include replies in both layouts. Only the timeline changes.
         if !ids.contains(&self.chat.current) {
             return;
         }
@@ -84,7 +86,7 @@ impl Controller {
         self.cancel("jump");
         let c = &mut self.chat;
         let mut anchor = c.last_visible.clone();
-        let collapsed = c.extra.crt && !on;
+        let collapsed = !on;
         if collapsed {
             if let Some((id, y)) = &mut anchor
                 && let Some(p) = c.feed.posts.iter().find(|p| p.id == *id)
@@ -107,16 +109,15 @@ impl Controller {
         {
             // Refill around the visible row, even when it is far outside the latest page.
             self.run("restorepoint", async move {
-                let (channel, mut posts) = api.around(&id).await?;
+                let (channel, mut posts) = api.around_mode(&id, !collapsed).await?;
                 if collapsed {
-                    posts.retain(|p| p.root_id.is_empty())
+                    posts.posts.retain(|p| p.root_id.is_empty())
                 }
                 Ok(Reply::Work(WorkReply::History(channel, posts, id, y)))
             })
         }
         if !self.chat.extra.context {
             if on
-                && self.chat.extra.crt
                 && let Some(a) = self.api.clone()
                 && let Some(oldest) = self.chat.feed.posts.first()
             {
@@ -168,6 +169,36 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserve_non_direct_thread_when_changing_dm_mode() {
+        let mut s = Controller::new(egui::Context::default(), false);
+        s.isolated = true;
+        s.chat.me.id = "me".into();
+        s.chat.extra.crt = true;
+        for kind in ["G", "O", "P"] {
+            let ch = Channel {
+                id: kind.into(),
+                kind: kind.into(),
+                name: "me__other".into(),
+                ..Default::default()
+            };
+            s.chat.channels.push(ch);
+            s.chat.current = kind.into();
+            s.chat.panel = Panel::Thread("root".into());
+            s.chat.thread_ui.detached = true;
+            for on in [true, false] {
+                s.collection(Panel::Settings);
+                s.set_inline_dm(on);
+                s.leave_preferences();
+                assert!(
+                    matches!(&s.chat.panel,Panel::Thread(v) if v=="root"),
+                    "lost {kind}"
+                );
+                assert!(s.chat.thread_ui.detached);
+                assert!(!s.chat.inline(kind));
+            }
+        }
+    }
     #[test]
     fn direct_mode_roundtrip() {
         let mut s = Controller::new(egui::Context::default(), false);

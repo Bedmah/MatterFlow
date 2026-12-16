@@ -192,8 +192,8 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
         .auto_shrink([false, false])
         .show_rows(ui, 49., rows.len(), |ui, range| {
             for row in &rows[range] {
-                let (r, b) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 49.), Sense::click());
+                let (r, b) = ui
+                    .allocate_exact_size(vec2(ui.available_width(), 49.), Sense::click_and_drag());
                 if b.hovered() {
                     ui.painter()
                         .rect_filled(r.shrink2(vec2(4., 2.)), 9, field_color());
@@ -225,6 +225,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
                     }
                     Row::Chat(i) => {
                         let ch = &c.channels[i];
+                        nav::Chats::begin(&b, c, vec![ch.id.clone()], None);
                         let name = ch.title(&c.me.id, &c.users);
                         if let Some(peer) = ch.peer(&c.me.id).and_then(|id| c.users.get(id)) {
                             m.face(ui, at, 16., peer, c.extra.presence.get(&peer.id))
@@ -241,7 +242,10 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
                     }
                     Row::Person(i) => {
                         let u = &v.people[i];
-                        m.face(ui, at, 16., u, None);
+                        if u.id != c.me.id {
+                            nav::Chats::begin(&b, c, vec![], Some(u));
+                        }
+                        m.face(ui, at, 16., u, c.extra.presence.get(&u.id));
                         if s.isolated && i == 0 {
                             ui.ctx()
                                 .data_mut(|d| d.insert_temp(Id::new("qa_newuser"), b.rect));

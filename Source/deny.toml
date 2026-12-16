@@ -7,3 +7,9 @@ allow = [
     "OFL-1.1", "Ubuntu-font-1.0",
 ]
 private = { ignore = true }
+# SVG rendering at build time. Include the license texts in the installer.
+exceptions = [
+    { crate = "arrayref@0.3.9", allow = ["BSD-2-Clause"] },
+    { crate = "tiny-skia@0.11.4", allow = ["BSD-3-Clause"] },
+    { crate = "tiny-skia-path@0.11.4", allow = ["BSD-3-Clause"] },
+]

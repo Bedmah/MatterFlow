@@ -16,7 +16,7 @@ cargo deny check advisories licenses
 cargo build --release --locked --no-default-features --bin matterflow
 ```
 
-Для локальной сборки установщика 0.1.1 из каталога Source выполните в PowerShell
+Для локальной сборки установщика 0.1.2 из каталога Source выполните в PowerShell
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToString("N"))
@@ -28,3 +28,9 @@ $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToStr
 Скрипт release.ps1 рассчитан только на первый импорт 0.1.0. Для следующих версий используйте build.ps1. Скрипт сверяет Cargo.toml и version.txt. Номер для EXE и интерфейса задаётся в Cargo.toml. Обновляйте также Cargo.lock, CHANGELOG и обе версии README.
 
 Примеры с lab предназначены для одноразового сервера и синтетических пользователей. Не запускайте их с рабочими учётными данными. Для обычной сборки опустите lab.
+
+### Ресурсы фона
+
+В `build.rs` из шести локальных SVG в `assets/backgrounds` создаются одноканальные маски 256, 640 и 1280 пикселей. Для преобразования при сборке используется resvg. Клиент загружает подходящую маску по размеру и DPI. Фотографии и отдельные локальные пакеты оформления не участвуют в сборке.
+
+Публичный установщик собирается с `--release --locked --no-default-features --bin matterflow`. Карта сетевых назначений и ограничения хранения данных описаны в [NETWORK.md](NETWORK.md) и [PRIVACY.md](PRIVACY.md).

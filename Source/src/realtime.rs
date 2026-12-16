@@ -26,10 +26,15 @@ pub enum Event {
     Deleted(String, String),
     Removed(String),
     Reload,
+    Viewed(String),
+    Categories,
     Dialog(Value),
     Reaction(Reaction, bool),
     Profile(Box<User>),
     Presence(String, String),
+    Acknowledgement(crate::peer_progress::Ack, bool),
+    Boundary(String, String, i64),
+    ReadersChanged(String, String),
     Typing(String, String),
     Settings,
     Threads,
@@ -78,6 +83,18 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
                 Event::Post(Box::new(post), kind == "posted")
             }
         }
+        "post_acknowledgement_added" | "post_acknowledgement_removed" => {
+            let Some(a) = data["acknowledgement"]
+                .as_str()
+                .and_then(|v| serde_json::from_str::<crate::peer_progress::Ack>(v).ok())
+            else {
+                return Ok(None);
+            };
+            if !ch().is_empty() && ch() != a.channel_id {
+                return Ok(None);
+            }
+            Event::Acknowledgement(a, kind == "post_acknowledgement_added")
+        }
         "channel_deleted" => Event::Removed(ch()),
         "user_removed" if data["user_id"] == me || dest["user_id"] == me => Event::Removed(ch()),
         "leave_team" if data["user_id"] == me => Event::Revoked,
@@ -104,6 +121,27 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         "user_updated" => Event::Profile(Box::new(
             serde_json::from_value(data["user"].clone()).map_err(|_| Error::Protocol)?,
         )),
+        "custom_io.github.686f6c61.read-receipts_read" if dest["user_id"] == me => {
+            let (Some(channel), Some(reader), Some(at)) = (
+                data["channel_id"].as_str(),
+                data["reader_id"].as_str(),
+                data["last_viewed_at"].as_i64(),
+            ) else {
+                return Ok(None);
+            };
+            if at < 0 || reader == me {
+                return Ok(None);
+            }
+            Event::Boundary(channel.into(), reader.into(), at)
+        }
+        "custom_mention-read-receipts_read_receipt_updated" => {
+            let (Some(channel), Some(post)) =
+                (dest["channel_id"].as_str(), data["post_id"].as_str())
+            else {
+                return Ok(None);
+            };
+            Event::ReadersChanged(channel.into(), post.into())
+        }
         "status_change" => Event::Presence(
             data["user_id"].as_str().unwrap_or_default().into(),
             data["status"].as_str().unwrap_or_default().into(),
@@ -117,9 +155,8 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         "sidebar_category_updated"
         | "sidebar_category_created"
         | "sidebar_category_deleted"
-        | "sidebar_category_order_updated"
-        | "channel_viewed"
-        | "channel_member_updated" => Event::Reload,
+        | "sidebar_category_order_updated" => Event::Categories,
+        "channel_viewed" | "channel_member_updated" => Event::Viewed(ch()),
         "draft_created" | "draft_updated" | "draft_deleted" => Event::Work(false),
         "scheduled_post_created" | "scheduled_post_updated" | "scheduled_post_deleted" => {
             Event::Work(true)
@@ -175,6 +212,7 @@ async fn connect(api: &Api) -> Result<Socket> {
     Ok(ws)
 }
 async fn pump(
+    settings: &crate::activity::Settings,
     api: &Api,
     me: &str,
     tx: &mpsc::Sender<Event>,
@@ -187,10 +225,24 @@ async fn pump(
     let mut next = None;
     let mut hello = false;
     let mut pinged = false;
+    let mut policy = crate::activity::Activity::default();
+    let mut sample = tokio::time::interval(Duration::from_secs(2));
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut received = Instant::now();
+    let mut supported = true;
+    let mut serial = 20_u64;
     loop {
         let wait = if !hello || pinged { 10 } else { 25 };
         let recv = tokio::select! {
-        msg=timeout(Duration::from_secs(wait),ws.next())=>msg,
+        msg=tokio::time::timeout_at(received+Duration::from_secs(wait),ws.next())=>msg,
+        _=sample.tick(),if supported&&hello&&!pinged=>{
+            if let Some(active)=policy.sample(settings){
+                serial+=1;
+                let pkt=json!({"action":"user_update_active_status","seq":serial,"data":{"user_is_active":active,"manual":false}});
+                timeout(Duration::from_secs(4),ws.send(Message::Text(pkt.to_string().into()))).await.map_err(|_|Error::Timeout)?.map_err(|_|Error::Network)?;
+            }
+            continue;
+        },
         Some((channel,root))=typing.recv(),if hello&&!pinged=>{
         let pkt=json!({"action":"user_typing","seq":10,"data":{"channel_id":channel,"parent_id":root}});
         timeout(Duration::from_secs(4),ws.send(Message::Text(pkt.to_string().into()))).await.map_err(|_|Error::Timeout)?.map_err(|_|Error::Network)?;
@@ -206,11 +258,13 @@ async fn pump(
                 .await
                 .map_err(|_| Error::Timeout)?
                 .map_err(|_| Error::Network)?;
+                received = Instant::now();
                 pinged = true;
                 continue;
             }
             _ => return Err(Error::Network),
         };
+        received = Instant::now();
         pinged = false;
         match msg {
             Message::Ping(_) => {
@@ -224,6 +278,10 @@ async fn pump(
                 let v: Value = serde_json::from_str(&s).map_err(|_| Error::Protocol)?;
                 if v["seq_reply"].as_i64().unwrap_or(0) > 0 {
                     if v["status"] == "FAIL" {
+                        if v["seq_reply"].as_u64().unwrap_or_default() > 20 {
+                            supported = false;
+                            continue;
+                        }
                         return Err(Error::Unauthorized);
                     }
                     continue;
@@ -269,12 +327,22 @@ pub async fn listen_active(
     me: String,
     tx: mpsc::Sender<Event>,
     wake: impl Fn(),
+    typing: mpsc::Receiver<(String, String)>,
+) {
+    listen_with_presence(Default::default(), api, me, tx, wake, typing).await
+}
+pub async fn listen_with_presence(
+    settings: crate::activity::Settings,
+    api: Api,
+    me: String,
+    tx: mpsc::Sender<Event>,
+    wake: impl Fn(),
     mut typing: mpsc::Receiver<(String, String)>,
 ) {
     let mut attempt = 0;
     loop {
         let start = Instant::now();
-        let mut err = pump(&api, &me, &tx, &wake, &mut typing)
+        let mut err = pump(&settings, &api, &me, &tx, &wake, &mut typing)
             .await
             .err()
             .unwrap_or(Error::Network);

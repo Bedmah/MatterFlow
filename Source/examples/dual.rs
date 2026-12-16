@@ -1159,6 +1159,8 @@ impl eframe::App for Lab {
     }
 }
 fn main() -> eframe::Result {
+    // Compile-check the desktop entry points without binding this fixture to the installed client.
+    let _ = (ui::paste_hook, ui::protocol::launch);
     let log = server();
     let opts = eframe::NativeOptions {
         centered: true,
@@ -1182,7 +1184,7 @@ fn main() -> eframe::Result {
                 app.dock = ui::services::Services::new(old, true);
                 app.dock.webs.get_mut(&Page::Express).unwrap().root =
                     std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
-                        .join("MatterFlowDev/mf7/test-web");
+                        .join("MatterFlowLab/legacy/test-web");
             }
             app.dock
                 .webs

@@ -15,6 +15,11 @@ pub struct Desk {
     pub filter: String,
     pub drafts: Vec<WorkingPost>,
     pub planned: Vec<WorkingPost>,
+    pub queue_view: Option<(String, String)>,
+    pub schedule_issue: Option<Error>,
+    pub schedule_at: Option<Instant>,
+    pub loaded: bool,
+    last_due: i64,
     pub dialog: Option<Plan>,
     pub previews: HashMap<String, Option<Post>>,
     pub last_channels: Vec<String>,
@@ -48,6 +53,7 @@ pub struct Plan {
     pub quote: Option<String>,
     pub picker: u8,
     pub reveal: bool,
+    pub move_only: bool,
 }
 pub fn now() -> i64 {
     jiff::Timestamp::now().as_millisecond()
@@ -132,6 +138,7 @@ impl Plan {
             quote: None,
             picker: 0,
             reveal: false,
+            move_only: false,
             post,
             scheduled,
             action,
@@ -176,10 +183,75 @@ pub(super) enum WorkReply {
     Done(String, bool, bool, String, String, Vec<std::path::PathBuf>),
     ReadAll(String),
     Preview(String, String, Option<Box<Post>>),
-    History(String, Vec<Post>, String, f32),
+    History(String, WindowPage, String, f32),
     Emoji(String, Vec<Emoji>),
 }
+impl Desk {
+    pub fn queue<'a>(
+        &'a self,
+        channel: &'a str,
+        root: &'a str,
+    ) -> impl Iterator<Item = &'a WorkingPost> {
+        self.planned
+            .iter()
+            .filter(move |p| p.channel_id == channel && (root.is_empty() || p.root_id == root))
+    }
+    pub fn observe_schedule(&mut self, delay: u64) {
+        let at = Instant::now() + Duration::from_millis(delay);
+        self.schedule_at = Some(self.schedule_at.map_or(at, |v| v.min(at)));
+    }
+    pub fn reset_queue(&mut self) {
+        self.planned.clear();
+        self.queue_view = None;
+        self.schedule_issue = None;
+        self.schedule_at = None;
+        self.loaded = false;
+        self.last_due = 0;
+    }
+}
+fn own_rows(rows: &mut Vec<WorkingPost>, user: &str) {
+    let mut seen = HashSet::new();
+    rows.retain(|p| {
+        p.fields.get("user_id").and_then(|v| v.as_str()) == Some(user)
+            && (p.processed_at == 0 || !p.error_code.is_empty())
+            && seen.insert(p.id.clone())
+    });
+    rows.sort_by_key(|p| p.scheduled_at);
+}
+fn same_job(a: &WorkingPost, b: &WorkingPost) -> bool {
+    a.channel_id == b.channel_id
+        && a.root_id == b.root_id
+        && a.message == b.message
+        && a.scheduled_at == b.scheduled_at
+        && a.file_ids.as_deref().unwrap_or_default() == b.file_ids.as_deref().unwrap_or_default()
+        && ["repeat_type", "repeat_timezone"]
+            .iter()
+            .all(|k| a.fields.get(*k) == b.fields.get(*k))
+}
 impl Controller {
+    pub fn show_queue(&mut self, root: &str) {
+        self.chat.desk.queue_view = Some((self.chat.current.clone(), root.to_owned()));
+        self.fetch_work(true);
+    }
+    fn queue_tick(&mut self) {
+        if self.api.is_none() || self.chat.team.is_empty() || !self.chat.enabled("ScheduledPosts") {
+            return;
+        }
+        let busy = self.running("schedule-list") || self.running("worksave");
+        let d = &mut self.chat.desk;
+        if !d.loaded && d.schedule_issue.is_none() && d.schedule_at.is_none() && !busy {
+            d.observe_schedule(100)
+        }
+        if let Some(time) = d.schedule_at {
+            if time > Instant::now() {
+                self.ctx
+                    .request_repaint_after(time.saturating_duration_since(Instant::now()))
+            } else if !busy {
+                self.fetch_work(true)
+            }
+        }
+    }
+
     pub fn shelf(&mut self, page: Shelf) {
         self.dismiss();
         self.chat.desk.filter.clear();
@@ -205,6 +277,22 @@ impl Controller {
             return;
         }
         let Some(api) = self.api.clone() else { return };
+        if scheduled {
+            if self.running("worksave") {
+                self.chat.desk.observe_schedule(400);
+                return;
+            }
+            self.chat.desk.schedule_at = None;
+            if self.running("schedule-list") {
+                self.chat.desk.observe_schedule(700);
+                return;
+            }
+            self.run("schedule-list", async move {
+                let rows = api.working_posts(&team, true).await?;
+                Ok(Reply::Work(WorkReply::List(team, true, rows)))
+            });
+            return;
+        }
         self.chat.desk.failed = false;
         self.run("worklist", async move {
             let rows = api.working_posts(&team, scheduled).await?;
@@ -247,7 +335,7 @@ impl Controller {
         let compose = d.from_composer;
         let origin = d.original.clone();
         if scheduled && op != Operation::Cancel {
-            if p.recurring() {
+            if p.recurring() && op == Operation::Now {
                 return;
             }
             p.scheduled_at = if op == Operation::Now {
@@ -270,46 +358,108 @@ impl Controller {
         } else {
             Vec::new()
         };
+        if !scheduled && !files.is_empty() {
+            self.error = Some(Error::LocalFile);
+            return;
+        }
         let paths = files.iter().map(|f| f.path.clone()).collect();
         let meter = self.progress.reset();
         let team = self.chat.team.clone();
         self.error = None;
-        self.run("worksave", async move {
-            if op == Operation::Cancel {
-                api.remove_work(&p, scheduled).await?;
-            } else {
-                for f in files {
-                    let progress = meter.clone();
-                    let id = if let Some(id) = f.uploaded {
-                        id
-                    } else if let Some(b) = f.image {
-                        api.upload(&p.channel_id, "Clipboard.png", (*b).clone())
-                            .await?
-                    } else {
-                        api.upload_path(&p.channel_id, &f.path, move |n, m| progress.set(n, m))
-                            .await?
-                    };
-                    p.file_ids.get_or_insert_default().push(id);
-                }
-                let stamp = now();
-                p.update_at = stamp;
-                if p.create_at == 0 {
-                    p.create_at = stamp;
-                }
-                if p.fields.get("props").is_none() {
-                    p.fields.insert("props".into(), serde_json::json!({}));
-                }
-                api.save_work(&p, scheduled).await?;
+        {
+            let me = self.chat.me.id.clone();
+            if scheduled
+                && !p.id.is_empty()
+                && !self.chat.desk.planned.iter().any(|j| {
+                    j.id == p.id
+                        && j.channel_id == p.channel_id
+                        && j.root_id == p.root_id
+                        && j.update_at == p.update_at
+                })
+            {
+                self.error = Some(Error::Missing);
+                return;
             }
-            Ok(Reply::Work(WorkReply::Done(
-                team,
-                scheduled,
-                compose,
-                slot(&p.channel_id, &p.root_id),
-                origin,
-                paths,
-            )))
-        });
+            let ids = self
+                .chat
+                .desk
+                .planned
+                .iter()
+                .map(|j| j.id.clone())
+                .collect::<HashSet<_>>();
+            if scheduled {
+                self.cancel("schedule-list");
+            }
+            self.run("worksave", async move {
+                let result: Result<()> = async {
+                    if op == Operation::Cancel {
+                        api.remove_work(&p, scheduled).await?;
+                    } else {
+                        for f in files {
+                            let progress = meter.clone();
+                            let id = if let Some(id) = f.uploaded {
+                                id
+                            } else if let Some(b) = f.image {
+                                api.upload(&p.channel_id, "Clipboard.png", (*b).clone())
+                                    .await?
+                            } else {
+                                api.upload_path(&p.channel_id, &f.path, move |n, m| {
+                                    progress.set(n, m)
+                                })
+                                .await?
+                            };
+                            p.file_ids.get_or_insert_default().push(id);
+                        }
+                        if op == Operation::Now {
+                            p.scheduled_at = now();
+                        }
+                        p.update_at = now();
+                        if p.create_at == 0 {
+                            p.create_at = p.update_at
+                        }
+                        p.fields.entry("props").or_insert(serde_json::json!({}));
+                        api.save_work(&p, scheduled).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(e) = result {
+                    if !scheduled || !e.uncertain() {
+                        return Err(e);
+                    }
+                    let mut rows = api.working_posts(&team, true).await.map_err(|_| e)?;
+                    own_rows(&mut rows, &me);
+                    // A vanished row is not proof of delivery. Never recreate or resend it.
+                    let confirmed = match op {
+                        Operation::Now => false,
+                        Operation::Cancel => !rows.iter().any(|j| j.id == p.id),
+                        Operation::Save => {
+                            rows.iter()
+                                .filter(|j| {
+                                    if p.id.is_empty() {
+                                        !ids.contains(&j.id) && same_job(j, &p)
+                                    } else {
+                                        j.id == p.id && same_job(j, &p)
+                                    }
+                                })
+                                .count()
+                                == 1
+                        }
+                    };
+                    if !confirmed {
+                        return Err(e);
+                    }
+                }
+                Ok(Reply::Work(WorkReply::Done(
+                    team,
+                    scheduled,
+                    compose,
+                    slot(&p.channel_id, &p.root_id),
+                    origin,
+                    paths,
+                )))
+            });
+        }
     }
     pub fn latest(&mut self, root: String) {
         if self.running("previewreply") || self.chat.desk.previews.contains_key(&root) {
@@ -343,8 +493,9 @@ impl Controller {
         if let Some((id, y)) = anchor
             && let Some(a) = self.api.clone()
         {
+            let flat = self.chat.inline(&ch);
             self.run("restorepoint", async move {
-                let (channel, posts) = a.around(&id).await?;
+                let (channel, posts) = a.around_mode(&id, flat).await?;
                 Ok(Reply::Work(WorkReply::History(channel, posts, id, y)))
             });
         }
@@ -398,19 +549,41 @@ impl Controller {
         }
     }
     pub(super) fn work_tick(&mut self) {
+        self.queue_tick();
         self.desk_tick()
     }
     pub(super) fn completed_work(&mut self, w: WorkReply) {
         let c = &mut self.chat;
         match w {
-            WorkReply::List(team, scheduled, rows) if team == c.team => {
+            WorkReply::List(team, scheduled, mut rows) if team == c.team => {
                 if scheduled {
-                    c.desk.planned = rows
+                    own_rows(&mut rows, &c.me.id);
+                    c.desk.schedule_issue = None;
+                    c.desk.loaded = true;
+                    if let Some(at) = rows
+                        .iter()
+                        .filter(|v| v.error_code.is_empty())
+                        .map(|v| v.scheduled_at)
+                        .find(|at| *at > now() || *at > c.desk.last_due)
+                    {
+                        let wait = at.saturating_sub(now()).max(0) as u64;
+                        if wait == 0 {
+                            c.desk.last_due = at
+                        }
+                        c.desk.observe_schedule(
+                            wait.min(86400000) + if wait == 0 { 15000 } else { 2200 },
+                        );
+                    }
+                    c.desk.planned = rows;
+                    self.ctx.request_repaint();
                 } else {
                     c.desk.drafts = rows
                 }
             }
             WorkReply::Done(team, scheduled, compose, ch, origin, paths) => {
+                if c.team != team {
+                    return;
+                }
                 c.desk.dialog = None;
                 if compose
                     && c.drafts.get(&ch) == origin
@@ -425,11 +598,11 @@ impl Controller {
                     c.attached.remove(&ch);
                 }
                 if c.team == team {
-                    self.shelf(if scheduled {
-                        Shelf::Scheduled
+                    if scheduled {
+                        self.fetch_work(true)
                     } else {
-                        Shelf::Drafts
-                    });
+                        self.shelf(Shelf::Drafts)
+                    }
                     self.chat.desk.note = Some(
                         if scheduled {
                             "Расписание обновлено"
@@ -451,8 +624,8 @@ impl Controller {
                 c.anchor = Some((id, delta));
                 c.just_opened = false;
                 c.go_end = false;
-                c.feed.page(posts);
-                c.more = true;
+                c.install_window(posts);
+                self.receipts.progress.wake(false);
                 self.profiles()
             }
             WorkReply::Emoji(term, mut list) if term == c.desk.emoji_term => {
@@ -466,6 +639,40 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_scope_consistency() {
+        let mut d = Desk::default();
+        let job = |id: &str, who: &str, ch: &str, root: &str, at: i64| {
+            WorkingPost{id:id.into(),channel_id:ch.into(),root_id:root.into(),scheduled_at:at,fields:serde_json::json!({"user_id":who,"props":{"priority":"important"},"repeat_type":"weekly","repeat_timezone":"UTC"}).as_object().unwrap().clone(),..Default::default()}
+        };
+        let a = job("p", "me", "d", "", 110);
+        let mut x = job("e", "me", "d", "r", 60);
+        x.processed_at = 500;
+        x.error_code = "failed".into();
+        let mut y = x.clone();
+        y.error_code.clear();
+        y.id = "z".into();
+        let mut rows = vec![
+            a.clone(),
+            job("s", "other", "d", "", 50),
+            job("f", "me", "g", "", 90),
+            a.clone(),
+            x,
+            y,
+        ];
+        own_rows(&mut rows, "me");
+        d.planned = rows;
+        assert_eq!(
+            d.queue("d", "").map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            ["e", "p"]
+        );
+        assert_eq!(d.queue("d", "r").count(), 1);
+        assert_eq!(d.queue("g", "").count(), 1);
+        let b = Plan::change(a.clone(), true, Operation::Save);
+        assert!(same_job(&a, &b.post) && b.post.recurring());
+        d.reset_queue();
+        assert!(d.planned.is_empty());
+    }
     #[test]
     fn time_roundtrip() {
         assert_eq!(

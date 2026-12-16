@@ -34,10 +34,19 @@ impl Api {
     pub async fn preferences(&self) -> Result<Vec<Preference>> {
         self.get("users/me/preferences").await
     }
+    pub async fn new_category(&self, team: &str, user: &str, name: &str) -> Result<Category> {
+        let uid = id(user)?;
+        let team = id(team)?;
+        self.post(&format!("users/{uid}/teams/{team}/channels/categories"), json!({"user_id":uid,"team_id":team,"type":"custom","display_name":name,"channel_ids":[]})).await
+    }
     pub async fn categories(&self, team: &str) -> Result<Vec<Category>> {
         let mut board: Sidebar = self
             .get(&format!("users/me/teams/{}/channels/categories", id(team)?))
             .await?;
+        let mut ids = std::collections::HashSet::new();
+        board
+            .categories
+            .retain(|v| v.team_id == team && !v.id.is_empty() && ids.insert(v.id.clone()));
         board.categories.sort_by_key(|c| {
             board
                 .order
@@ -275,7 +284,7 @@ impl Api {
         let delete = |s: &str| self.http.delete(self.url(s));
         let post = |s: &str, data: Value| self.http.post(self.url(s)).json(&data);
         let b=match c{
- Command::Category(v) if v.id.is_empty()=>post(&categories()?,json!({"user_id":uid,"team_id":id(team)?,"type":"custom","display_name":v.display_name,"channel_ids":[]})),
+ Command::Category(v) if v.id.is_empty()=>post(&categories()?,json!({"user_id":uid,"team_id":id(team)?,"type":"custom","display_name":v.display_name,"channel_ids":v.channel_ids})),
  Command::Category(v)=>put(&format!("{}/{}",categories()?,key(&v.id)?),json!(v)),
  Command::Move(list)=>put(&categories()?,json!(list)),
  Command::RemoveCategory(cid)=>delete(&format!("{}/{}",categories()?,key(cid)?)),
@@ -286,6 +295,8 @@ impl Api {
  if value.is_some(){put("users/me/preferences",body)}else{post("users/me/preferences/delete",body)}
  },
  Command::Join(ch,u,yes)=>if *yes{post(&format!("channels/{}/members",id(ch)?),json!({"user_id":id(u)?}))}else{delete(&format!("channels/{}/members/{}",id(ch)?,id(u)?))},
+ Command::ChatSound(ch,mode)=>{if !matches!(mode.as_str(),"default"|"on"|"off"){return Err(Error::Protocol)}put(&format!("channels/{}/members/{uid}/notify_props",id(ch)?),json!({"desktop_sound":mode}))},
+ Command::ChatAlerts(ch,mode)=>{if !matches!(mode.as_str(),"default"|"all"|"mention"|"none"){return Err(Error::Protocol)}put(&format!("channels/{}/members/{uid}/notify_props",id(ch)?),json!({"desktop":mode}))},
  Command::Mute(ch,on)=>put(&format!("channels/{}/members/{uid}/notify_props",id(ch)?),json!({"channel_id":ch,"user_id":uid,"mark_unread":if *on{"mention"}else{"all"}})),
  Command::Create(title,slug,private)=>return self.post("channels",json!({"team_id":id(team)?,"display_name":title,"name":slug,"type":if *private{"P"}else{"O"}})).await.map(Some),
  Command::Group(users)=>{let mut all=users.clone();all.push(uid.to_owned());return self.post("channels/group",json!(all)).await.map(Some)},
@@ -322,6 +333,44 @@ impl Api {
             path.push_str(&format!("&before={}", id(cursor)?));
         }
         self.get(&path).await
+    }
+    pub async fn unread_topics(&self, team: &str) -> Result<Vec<Thread>> {
+        let mut list = vec![];
+        let mut before = String::new();
+        loop {
+            let mut path = format!(
+                "users/me/teams/{}/threads?per_page=100&unread=true",
+                id(team)?
+            );
+            if !before.is_empty() {
+                path.push_str(&format!("&before={}", id(&before)?));
+            }
+            let page: Threads = self.get(&path).await?;
+            let posts = page.threads.unwrap_or_default();
+            let len = posts.len();
+            let Some(last) = posts.last() else { break };
+            if last.id == before {
+                break;
+            }
+            before = last.id.clone();
+            for mut v in posts {
+                if v.unread_mentions > 0 || v.unread_replies > 0 {
+                    v.participants = None;
+                    v.post = v.post.map(|p| Post {
+                        channel_id: p.channel_id,
+                        ..Default::default()
+                    });
+                    list.push(v);
+                }
+            }
+            if len < 100
+                || list.len() >= page.total_unread_threads.max(0) as usize
+                || list.len() > 10000
+            {
+                break;
+            }
+        }
+        Ok(list)
     }
     pub async fn read_thread(&self, team: &str, root: &str, at: i64) -> Result<()> {
         self.request(self.http.put(self.url(&format!(
@@ -402,16 +451,77 @@ impl Api {
     pub async fn get_post(&self, p: &str) -> Result<Post> {
         self.get(&format!("posts/{}", id(p)?)).await
     }
-    pub async fn around(&self, p: &str) -> Result<(String, Vec<Post>)> {
-        let center = self.get_post(p).await?;
+    /// Resolve replies to roots before requesting the same timeline on both sides.
+    // Seek by the server's ordered IDs. A non-empty response with no visible
+    // roots is still a page. Resume from its raw edge, never from a filtered ID.
+    pub async fn window_page(
+        &self,
+        ch: &str,
+        edge: Option<&str>,
+        forward: bool,
+        crt: bool,
+    ) -> Result<WindowPage> {
+        let mut cursor = edge.map(str::to_owned);
+        let mut result = WindowPage::default();
+        for _ in 0..8 {
+            let mut path = format!(
+                "channels/{}/posts?per_page={PAGE}&collapsedThreads={crt}&collapsedThreadsExtended={crt}",
+                id(ch)?
+            );
+            if let Some(ref p) = cursor {
+                path.push_str(if forward { "&after=" } else { "&before=" });
+                path.push_str(id(p)?);
+            }
+            let list: PostList = self.get(&path).await?;
+            let next = if forward {
+                list.order.first()
+            } else {
+                list.order.last()
+            }
+            .cloned();
+            if next.is_none() || next == cursor {
+                return Ok(result);
+            }
+            result.posts = list
+                .ordered()
+                .into_iter()
+                .filter(|p| {
+                    p.channel_id == ch && p.delete_at == 0 && (!crt || p.root_id.is_empty())
+                })
+                .collect();
+            cursor = next;
+            if !result.posts.is_empty() {
+                break;
+            }
+        }
+        if forward {
+            result.after = cursor
+        } else {
+            result.before = cursor
+        }
+        Ok(result)
+    }
+    pub async fn around_center(&self, center: Post, flat: bool) -> Result<(String, WindowPage)> {
         let ch = center.channel_id.clone();
-        let path = format!("channels/{}/posts?per_page=30&after={}", id(&ch)?, id(p)?);
-        let (mut before, after) =
-            tokio::try_join!(self.history(&ch, Some(p)), self.get::<PostList>(&path))?;
-        before.push(center);
-        before.extend(after.ordered());
-        before.retain(|v| v.channel_id == ch);
-        Ok((ch, before))
+        let cursor = id(&center.id)?;
+        if center.delete_at != 0 || (!flat && !center.root_id.is_empty()) {
+            return Err(Error::Missing);
+        }
+        let (mut window, after) = tokio::try_join!(
+            self.window_page(&ch, Some(cursor), false, !flat),
+            self.window_page(&ch, Some(cursor), true, !flat)
+        )?;
+        window.posts.push(center);
+        window.posts.extend(after.posts);
+        window.after = after.after;
+        Ok((ch, window))
+    }
+    pub async fn around_mode(&self, pid: &str, flat: bool) -> Result<(String, WindowPage)> {
+        let p = self.get_post(pid).await?;
+        if p.id != pid {
+            return Err(Error::Protocol);
+        }
+        self.around_center(p, flat).await
     }
     pub async fn channel_page(
         &self,
@@ -419,19 +529,7 @@ impl Api {
         before: Option<&str>,
         crt: bool,
     ) -> Result<Vec<Post>> {
-        let mut path = format!(
-            "channels/{}/posts?per_page={PAGE}&collapsedThreads={crt}&collapsedThreadsExtended={crt}",
-            id(ch)?
-        );
-        if let Some(b) = before {
-            path.push_str(&format!("&before={}", id(b)?))
-        }
-        let list: PostList = self.get(&path).await?;
-        Ok(list
-            .ordered()
-            .into_iter()
-            .filter(|v| v.channel_id == ch)
-            .collect())
+        Ok(self.window_page(ch, before, false, crt).await?.posts)
     }
     pub async fn post_files(
         &self,
@@ -597,6 +695,9 @@ impl Api {
                     "posts/scheduled/team/{team}?includeDirectChannels=true"
                 ))
                 .await?;
+            if !rows.contains_key(team) {
+                return Err(Error::Protocol);
+            }
             [team, "directChannels"]
                 .into_iter()
                 .flat_map(|k| rows.remove(k).flatten().unwrap_or_default())
@@ -658,5 +759,33 @@ impl Api {
         };
         self.request(self.http.delete(self.url(&route))).await?;
         Ok(())
+    }
+}
+
+impl Api {
+    pub async fn mention_groups(&self, user: Option<&str>, page: usize) -> Result<Vec<GroupRef>> {
+        let path = match user {
+            Some(uid) => format!("users/{}/groups", id(uid)?),
+            None => format!(
+                "groups?filter_allow_reference=true&include_member_count=true&per_page=100&page={page}"
+            ),
+        };
+        let mut value: Value = self.get(&path).await?;
+        if value.is_object() {
+            value = value["groups"].take();
+        }
+        serde_json::from_value(value).map_err(|_| Error::Protocol)
+    }
+    pub async fn group_people(&self, group: &str, page: usize) -> Result<Vec<User>> {
+        let mut value: Value = self
+            .get(&format!(
+                "groups/{}/members?per_page=60&page={page}",
+                id(group)?
+            ))
+            .await?;
+        if value.is_object() {
+            value = value["members"].take();
+        }
+        serde_json::from_value(value).map_err(|_| Error::Protocol)
     }
 }

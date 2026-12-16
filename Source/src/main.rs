@@ -3,15 +3,35 @@ mod controller;
 #[path = "../assets/mark.rs"]
 mod mark;
 mod ui;
-fn main() -> eframe::Result {
-    if std::env::var_os("MATTERFLOW_DIAGNOSTICS").is_some() {
-        use tracing_subscriber::{Layer, prelude::*};
-        let layer = tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(tracing_subscriber::filter::filter_fn(|m| {
-                m.target().starts_with("matterflow::")
-            }));
-        let _ = tracing_subscriber::registry().with(layer).try_init();
+fn main() -> std::process::ExitCode {
+    // A panic payload or a platform error may contain personal data.
+    // The distributed GUI has no stdout/stderr diagnostic channel.
+    #[cfg(not(debug_assertions))]
+    std::panic::set_hook(Box::new(|_| {}));
+    if run().is_ok() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+            let text: Vec<_> =
+                "Не удалось открыть окно MatterFlow. / Cannot open the MatterFlow window.\0"
+                    .encode_utf16()
+                    .collect();
+            let title: Vec<_> = "MatterFlow\0".encode_utf16().collect();
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                title.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+        std::process::ExitCode::FAILURE
+    }
+}
+fn run() -> eframe::Result {
+    if !ui::protocol::launch() {
+        return Ok(());
     }
     let icon = eframe::egui::IconData {
         rgba: mark::rgba(64),
@@ -20,6 +40,7 @@ fn main() -> eframe::Result {
     };
     let options = eframe::NativeOptions {
         centered: true,
+        event_loop_builder: Some(ui::paste_hook()),
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1040., 710.])
             .with_min_inner_size([700., 510.])

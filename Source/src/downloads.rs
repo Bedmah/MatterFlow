@@ -152,9 +152,14 @@ impl History {
         )?;
         std::fs::create_dir_all(path.parent()?).ok()?;
         let tmp = path.with_extension(format!("{:032x}.tmp", rand::random::<u128>()));
-        std::fs::write(&tmp, &data)
-            .and_then(|_| std::fs::rename(tmp, path))
-            .ok()
+        if std::fs::write(&tmp, &data)
+            .and_then(|_| std::fs::rename(&tmp, path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(tmp);
+            return None;
+        }
+        Some(())
     }
 }
 #[cfg(test)]

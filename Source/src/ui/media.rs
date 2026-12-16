@@ -281,7 +281,7 @@ impl Media {
         if let Some(color) = status.and_then(|s| match s.as_str() {
             "online" => Some(ok_color()),
             "away" => Some(Color32::from_rgb(240, 175, 63)),
-            "dnd" => Some(bad_color()),
+            "dnd" | "ooo" => Some(bad_color()),
             _ => None,
         }) {
             let pos = center + Vec2::splat(r * 0.72);

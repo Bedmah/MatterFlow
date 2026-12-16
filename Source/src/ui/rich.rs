@@ -7,6 +7,7 @@ pub(super) struct Body {
     pub job: LayoutJob,
     pub icons: Vec<(usize, String)>,
     pub links: Vec<(Range<usize>, String)>,
+    pub mentions: Vec<(Range<usize>, String)>,
     pub code: Vec<String>,
 }
 impl Body {
@@ -51,7 +52,7 @@ pub(super) fn emoji(name: &str) -> String {
         "thumbsdown" => "-1",
         other => other,
     };
-    if let Some(e) = emojis::get_by_shortcode(lookup) {
+    if let Some(e) = emojis::get_by_shortcode(crate::controller::quick::display(lookup)) {
         return e
             .skin_tones()
             .and_then(|mut it| it.nth(shade))
@@ -173,6 +174,7 @@ pub(super) fn render(text: &str, width: f32) -> Body {
     job.wrap.max_width = width;
     let mut fmt = TextFormat::simple(font(15.), txt_color());
     let mut stack = Vec::new();
+    let mut mentions = Vec::new();
     let mut links = Vec::new();
     let mut code = Vec::<String>::new();
     let mut block = false;
@@ -181,10 +183,12 @@ pub(super) fn render(text: &str, width: f32) -> Body {
     let mut lists = Vec::new();
     let mut chars = 0;
     let mut icons = Vec::new();
-    for evt in Parser::new_ext(
+    for (evt, span) in Parser::new_ext(
         text,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
-    ) {
+    )
+    .into_offset_iter()
+    {
         if pending && !matches!(evt, E::End(_)) && !job.text.is_empty() {
             job.append("\n", 0., fmt.clone());
             chars += 1;
@@ -213,7 +217,10 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                     }
                     Tag::List(n) => lists.push(n),
                     Tag::Item => {
-                        let prefix = if let Some(Some(n)) = lists.last_mut() {
+                        // CommonMark treats a solitary '+' as an empty list item.
+                        let prefix = if text[span].trim() == "+" {
+                            "+".to_owned()
+                        } else if let Some(Some(n)) = lists.last_mut() {
                             let v = format!("{n}. ");
                             *n += 1;
                             v
@@ -311,7 +318,31 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                 for word in body.split_inclusive(char::is_whitespace) {
                     let mut f = fmt.clone();
                     let clean = word.trim_end();
-                    if clean.starts_with(['@', '#']) {
+                    if link.is_none() && word.contains('@') && !safe(clean) {
+                        let hits = crate::controller::navigation::names(word);
+                        if !hits.is_empty() {
+                            let mut offset = 0;
+                            for (bytes, name) in hits {
+                                let prefix = &word[offset..bytes.start];
+                                chars += prefix.chars().count();
+                                job.append(prefix, 0., fmt.clone());
+                                let value = &word[bytes.clone()];
+                                let end = chars + value.chars().count();
+                                mentions.push((chars..end, name));
+                                let mut pin = fmt.clone();
+                                pin.color = acc_color();
+                                pin.background = selected_color().gamma_multiply(0.55);
+                                job.append(value, 0., pin);
+                                chars = end;
+                                offset = bytes.end;
+                            }
+                            let tail = &word[offset..];
+                            chars += tail.chars().count();
+                            job.append(tail, 0., fmt.clone());
+                            continue;
+                        }
+                    }
+                    if clean.starts_with('#') {
                         f.color = acc_color();
                         f.background = selected_color()
                     }
@@ -385,9 +416,15 @@ pub(super) fn render(text: &str, width: f32) -> Body {
     Body {
         job,
         links,
+        mentions,
         code,
         icons,
     }
+}
+pub(super) fn preview(ui: &mut Ui, body: &str, m: &mut media::Media, list: &[Emoji]) {
+    let b = render(body, ui.available_width());
+    let r = ui.add(Label::new(b.job.clone()).wrap().selectable(false));
+    paint(ui, &r, &b, m, list);
 }
 pub(super) fn paint(ui: &Ui, r: &Response, b: &Body, m: &mut media::Media, list: &[Emoji]) {
     if b.icons.is_empty() || !ui.is_rect_visible(r.rect) {
@@ -497,6 +534,26 @@ mod tests {
             lines[1].chars().position(|v| v == '│')
         );
         assert!(lines[1].ends_with("200"));
+    }
+    #[test]
+    fn plus_and_scheduled_preview() {
+        for raw in ["+", "+ ", "++", "+1", "C++", "+\n+\n+", "\n+\r\n"] {
+            let b = render(raw, 300.);
+            assert_eq!(b.job.text.trim(), raw.trim(), "{raw:?}");
+        }
+        for raw in ["+ item", "- item", "* item"] {
+            assert_eq!(render(raw, 300.).job.text, "• item")
+        }
+        assert_eq!(render("1. item", 300.).job.text, "1. item");
+        assert_eq!(render("> +", 300.).job.text, "▏ +");
+        assert_eq!(render("[+](https://example.test/)", 300.).job.text, "+");
+        assert_eq!(render("```\n+\n```", 300.).job.text.trim(), "+");
+        let b = render(":tangerine: :1c-git-compare: `:tangerine:`", 300.);
+        assert_eq!(
+            b.icons.iter().map(|v| v.1.as_str()).collect::<Vec<_>>(),
+            ["🍊", "1c-git-compare"]
+        );
+        assert!(b.job.text.contains(":tangerine:"));
     }
     #[test]
     fn emoji_slots() {
