@@ -361,7 +361,30 @@ impl Viewer {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, s: &mut Controller, m: &mut media::Media, l: Lang) {
+    fn shade(&self, ctx: &Context) -> f32 {
+        if ctx.style().animation_time <= 0. {
+            return if self.closing.is_some() { 0. } else { 1. };
+        }
+        let time = self
+            .closing
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.since)
+            .as_secs_f32();
+        let entering = 1. - (1. - time / 0.14).clamp(0., 1.).powi(3);
+        entering
+            * self.closing.map_or(1., |v| {
+                (1. - v.elapsed().as_secs_f32() / 0.12).max(0.).powi(2)
+            })
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        s: &mut Controller,
+        m: &mut media::Media,
+        l: Lang,
+        wheel_zoom: bool,
+    ) {
         let ctx = ui.ctx().clone();
         let t = |a, b| l.t(a, b);
         let rect = ui.max_rect();
@@ -416,7 +439,7 @@ impl Viewer {
                             } else {
                                 36.
                             };
-                        if modifiers.ctrl || modifiers.command {
+                        if wheel_zoom || modifiers.ctrl || modifiers.command {
                             factor *= (d * 0.004).clamp(-1., 1.).exp()
                         } else {
                             wheel += d;
@@ -443,11 +466,7 @@ impl Viewer {
         if moved {
             self.idle = now
         }
-        let opacity = self
-            .closing
-            .map_or((self.since.elapsed().as_secs_f32() / 0.14).min(1.), |v| {
-                (1. - v.elapsed().as_secs_f32() / 0.12).max(0.)
-            });
+        let opacity = self.shade(&ctx);
         if opacity < 1. {
             ctx.request_repaint()
         }
@@ -940,15 +959,11 @@ impl App {
                     }
                     CentralPanel::default()
                         .frame(Frame::NONE.fill(Color32::from_gray(14)))
-                        .show(sub, |ui| v.show(ui, s, m, lang));
+                        .show(sub, |ui| v.show(ui, s, m, lang, self.dock.cfg.wheel_zoom));
                 },
             );
         } else {
-            let shade = v
-                .closing
-                .map_or((v.since.elapsed().as_secs_f32() / 0.14).min(1.), |t| {
-                    (1. - t.elapsed().as_secs_f32() / 0.12).max(0.)
-                });
+            let shade = v.shade(ctx);
             Modal::new(Id::new("photo"))
                 .backdrop_color(Color32::from_black_alpha((235. * shade) as u8))
                 .frame(Frame::NONE)
@@ -956,12 +971,12 @@ impl App {
                     let area = ctx.content_rect().size();
                     ui.set_max_size(area);
                     ui.set_min_size(area);
-                    v.show(ui, s, m, lang);
+                    v.show(ui, s, m, lang, self.dock.cfg.wheel_zoom);
                 });
         }
-        if v.closing
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(120))
-        {
+        if v.closing.is_some_and(|t| {
+            ctx.style().animation_time <= 0. || t.elapsed() >= Duration::from_millis(120)
+        }) {
             s.chat.extra.viewer = None;
             if v.jump {
                 s.jump(v.entries[v.at].post.clone())
@@ -976,6 +991,84 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wheel_zoom_opt_in_and_ctrl_do_not_change_ui_scale() {
+        for (on, ctrl) in [(false, false), (true, false), (false, true), (true, true)] {
+            let ctx = Context::default();
+            theme(&ctx);
+            let mut s = Controller::new(ctx.clone(), false);
+            s.isolated = true;
+            s.chat.current = "room".into();
+            let mut files = Vec::new();
+            for n in 0..2 {
+                let file = FileInfo {
+                    id: format!("file{n}"),
+                    mime_type: "image/png".into(),
+                    ..Default::default()
+                };
+                files.push(file.clone());
+                s.chat.feed.upsert(Post {
+                    id: format!("p{n}"),
+                    create_at: n + 1,
+                    channel_id: "room".into(),
+                    metadata: Some(Metadata {
+                        files: Some(vec![file]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            s.chat.extra.viewer = Some((files, 0, 1.));
+            let mut viewer = Viewer::open(&s, &ctx).unwrap();
+            viewer.picture = Some(FrameSet {
+                frames: vec![(
+                    Arc::new(ColorImage::filled([64, 64], Color32::RED)),
+                    Duration::ZERO,
+                )],
+                index: 0,
+                deadline: Instant::now(),
+                textures: vec![],
+            });
+            let mut media = media::Media::default();
+            for d in [-1., 1.] {
+                let mods = if ctrl {
+                    Modifiers::CTRL
+                } else {
+                    Modifiers::NONE
+                };
+                let raw = RawInput {
+                    screen_rect: Some(place(0., 0., 900., 640.)),
+                    events: vec![
+                        Event::PointerMoved(pos2(385., 280.)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Line,
+                            delta: vec2(0., d),
+                            modifiers: mods,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        viewer.show(ui, &mut s, &mut media, Lang(false), on);
+                        assert_eq!(ctx.input(|i| i.smooth_scroll_delta), Vec2::ZERO);
+                    });
+                });
+                assert_eq!(ctx.zoom_factor(), 1.);
+                if !on && !ctrl {
+                    assert_eq!(viewer.at, 1);
+                    assert_eq!(viewer.zoom, 1.);
+                    break;
+                }
+                assert_eq!(viewer.at, 0);
+                if d < 0. {
+                    assert!(viewer.zoom < 1.)
+                } else {
+                    assert!((viewer.zoom - 1.).abs() < 0.001)
+                }
+            }
+        }
+    }
     #[test]
     fn larger_preview_respects_canvas_and_dpi() {
         assert_eq!(fit_scale(vec2(1200., 700.), vec2(600., 350.), 1.25), 2.);

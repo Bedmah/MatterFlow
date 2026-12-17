@@ -8,16 +8,41 @@ pub struct Timeline {
     pub posts: Vec<Post>,
     pub version: u64,
     removed: VecDeque<String>,
+    // Only the position remains. Deleted text and attachments never enter the render list.
+    markers: VecDeque<(String, i64, String)>,
 }
 impl Timeline {
+    pub fn markers<'a>(
+        &'a self,
+        root: Option<&'a str>,
+        inline: bool,
+    ) -> impl Iterator<Item = i64> + 'a {
+        let root = root.unwrap_or("");
+        self.markers
+            .iter()
+            .filter_map(move |(_, at, owner)| (inline || owner == root).then_some(*at))
+    }
+    pub fn deleted_reply(&mut self, p: &Post) {
+        if !self.removed.contains(&p.id) && !self.posts.iter().any(|v| v.id == p.id) {
+            self.markers
+                .push_back((p.id.clone(), p.create_at, p.root_id.clone()));
+        }
+        self.delete(p.id.clone());
+    }
     pub fn delete(&mut self, id: String) {
         if self.removed.contains(&id) {
             return;
         }
-        self.posts.retain(|p| p.id != id);
+        if let Some(i) = self.posts.iter().position(|p| p.id == id) {
+            let removed = self.posts.remove(i);
+            self.markers
+                .push_back((removed.id, removed.create_at, removed.root_id));
+        }
         self.removed.push_back(id);
-        if self.removed.len() > LIMIT {
-            self.removed.pop_front();
+        if self.removed.len() > LIMIT
+            && let Some(old) = self.removed.pop_front()
+        {
+            self.markers.retain(|(key, ..)| *key != old);
         }
         self.version += 1;
     }

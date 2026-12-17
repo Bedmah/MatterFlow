@@ -102,12 +102,14 @@ fn deployed(parent: &Path, base: &str) -> Option<Loaded> {
     })
 }
 struct Ready {
+    managed: bool,
     info: Manifest,
     texture: TextureHandle,
     path: PathBuf,
     version: Version,
 }
 struct Loaded {
+    managed: bool,
     info: Manifest,
     image: ColorImage,
     path: PathBuf,
@@ -159,20 +161,38 @@ fn read(dir: PathBuf, base: &str) -> Option<Loaded> {
     let pixels = data.into_iter().map(Color32::from_white_alpha).collect();
     let image = ColorImage::new([info.width as usize, info.height as usize], pixels);
     Some(Loaded {
+        managed: directory().is_some_and(|manual| manual != dir),
         info,
         image,
         path: dir,
         version,
     })
 }
+// A previous installer may have provisioned a package that the same user
+// also imported manually. Preserve its automatic default without replacing
+// the manually selected files. Do all disk access on the loader thread.
+fn from_profile(dir: &Path, base: &str) -> Option<Loaded> {
+    let parent = dir.parent()?;
+    if let Some(mut item) = read(dir.to_owned(), base) {
+        let config = local(dir, "appearance.json", item.version[0].1)?;
+        let sibling = parent.join(format!("Style-{:x}", Sha256::digest(&config)));
+        item.managed = matterflow::files::local(&sibling).is_ok()
+            && revision(&sibling).is_some_and(|rev| {
+                rev[1].1 == item.version[1].1
+                    && local(&sibling, "appearance.json", rev[0].1).as_ref() == Some(&config)
+            });
+        return Some(item);
+    }
+    deployed(parent, base)
+}
 #[derive(Default)]
 pub(super) struct Package {
     generation: u64,
     mismatch: bool,
-    session: Option<(u8, u64, String, String)>,
+    session: Option<(u8, u64, String, String, String)>,
     pending: Option<Receiver<(Option<Loaded>, bool)>>,
     ready: Option<Ready>,
-    checked: Option<u64>,
+    checked: Option<std::time::Instant>,
 }
 impl Package {
     pub fn sync(&mut self, ui: &Ui, s: &Controller) {
@@ -189,12 +209,13 @@ impl Package {
         if !self
             .session
             .as_ref()
-            .is_some_and(|(slot, session, url, key)| {
+            .is_some_and(|(slot, session, url, key, user)| {
                 self.generation == version
                     && *slot == s.slot
                     && *session == s.serial_session
                     && url == base
                     && key == &s.chat.dm_scope
+                    && user == &s.chat.me.id
             })
         {
             *self = Default::default();
@@ -211,10 +232,14 @@ impl Package {
                 s.serial_session,
                 host.clone(),
                 s.chat.dm_scope.clone(),
+                s.chat.me.id.clone(),
             ));
             self.pending = Some(rx);
             s.rt.spawn_blocking(move || {
-                let data = read(dir.clone(), &host).or_else(|| deployed(dir.parent()?, &host));
+                let data = from_profile(&dir, &host).or_else(|| {
+                    let path = std::env::current_exe().ok()?.parent()?.join("Appearance");
+                    read(path, &host)
+                });
                 let mismatch = data.is_none()
                     && directory()
                         .and_then(|d| manifest(&d))
@@ -230,6 +255,7 @@ impl Package {
             self.pending = None;
             self.mismatch = value.1;
             self.ready = value.0.map(|v| Ready {
+                managed: v.managed,
                 info: v.info,
                 path: v.path,
                 version: v.version,
@@ -240,23 +266,44 @@ impl Package {
                 ),
             });
         }
-        let frame = ui.ctx().cumulative_frame_nr();
+        let now = std::time::Instant::now();
         if let Some(entry) = &self.ready
-            && self.checked != Some(frame)
+            && self
+                .checked
+                .is_none_or(|t| now.duration_since(t).as_secs() >= 2)
         {
-            self.checked = Some(frame);
+            self.checked = Some(now);
             if revision(&entry.path) != Some(entry.version) {
                 self.ready = None;
             }
         }
     }
-    pub fn managed(&self) -> bool {
-        self.ready.as_ref().is_some_and(|p| {
-            p.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("Style-"))
+    // Do not expose a cached package across slots, logins or service changes.
+    pub fn team<'a>(&self, s: &'a Controller) -> Option<&'a Team> {
+        let p = self.ready.as_ref()?;
+        let (slot, serial, url, key, user) = self.session.as_ref()?;
+        if s.paused
+            || s.slot != *slot
+            || s.serial_session != *serial
+            || &s.api.as_ref()?.base != url
+            || s.chat.me.id.is_empty()
+            || &s.chat.dm_scope != key
+            || user != &s.chat.me.id
+            || self.generation != REVISION.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        s.chat.teams.iter().find(|t| {
+            t.id == s.chat.team
+                && t.name.eq_ignore_ascii_case(&p.info.name_en)
+                && !t.name.is_empty()
+                && t.name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
         })
+    }
+    pub fn managed(&self) -> bool {
+        self.ready.as_ref().is_some_and(|p| p.managed)
     }
     pub fn mismatch(&self) -> bool {
         self.mismatch
@@ -424,7 +471,12 @@ mod tests {
         ] {
             assert!(deployed(&dir, other).is_none());
         }
+        let manual = dir.join("Appearance");
+        assert_eq!(mount(&dir, &manual, alias), Some(true));
+        assert!(from_profile(&manual, alias).unwrap().managed);
+        assert!(from_profile(&manual, "https://mirror.example.invalid.fake").is_none());
         std::fs::write(managed.join("appearance.json"), format!("{config} ")).unwrap();
+        assert!(!from_profile(&manual, alias).unwrap().managed);
         assert!(deployed(&dir, alias).is_none());
         let mounted = dir.join("Appearance");
         assert_eq!(mount(&dir, &mounted, origin), Some(true));

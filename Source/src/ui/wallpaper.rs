@@ -233,6 +233,34 @@ pub(super) struct Cache {
     owner: String,
 }
 impl Cache {
+    pub(super) fn community<'a>(&self, s: &'a Controller) -> Option<&'a str> {
+        let team = self.local.team(s)?;
+        // A manually imported package alone cannot advertise an arbitrary channel.
+        if self.local.managed() {
+            return Some(&team.name);
+        }
+        let joined = s
+            .chat
+            .channels
+            .iter()
+            .any(|c| c.team_id == team.id && c.name == "matterflow");
+        joined.then_some(team.name.as_str())
+    }
+    pub(super) fn offer_default(&self, s: &Controller, cfg: &services::Prefs, light: bool) -> bool {
+        let key = scope(s, light);
+        self.local.managed()
+            && self.local.team(s).is_some()
+            && !cfg.wallpapers.contains_key(&key)
+            && !cfg.local_overlays.contains_key(&key)
+    }
+    pub(super) fn decline_default(&self, s: &Controller, cfg: &mut services::Prefs) {
+        for light in [false, true] {
+            if self.offer_default(s, cfg, light) {
+                cfg.wallpapers
+                    .insert(scope(s, light), Style::preset(light, 0));
+            }
+        }
+    }
     pub fn cancel(&mut self) {
         self.edit = None;
         self.chooser = None;
@@ -463,7 +491,7 @@ impl Cache {
                 txt_color(),
             );
         }
-        if cfg.classic {
+        if cfg.classic && !self.local.available(&st) {
             ui.label(small(t(
                 "В классическом виде останется однотонный фон.",
                 "Classic view uses a solid background.",
@@ -717,11 +745,8 @@ impl Cache {
                     cfg.local_overlays.insert(key, st.clone());
                 } else {
                     cfg.local_overlays.remove(&key);
-                    if st == Style::preset(light, 0) && !self.local.managed() {
-                        cfg.wallpapers.remove(&key);
-                    } else {
-                        cfg.wallpapers.insert(key, st.clone());
-                    }
+                    // An explicit default remains a choice even while a package is absent.
+                    cfg.wallpapers.insert(key, st.clone());
                 }
                 leave = true;
             }

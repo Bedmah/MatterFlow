@@ -29,6 +29,7 @@ pub mod express;
 mod feed;
 mod lookup;
 mod media;
+mod motion;
 mod nav;
 mod panel;
 mod paste;
@@ -115,7 +116,7 @@ fn bad_color() -> Color32 {
 }
 fn ok_color() -> Color32 {
     if IS_LIGHT.get() {
-        Color32::from_rgb(14, 135, 94)
+        Color32::from_rgb(10, 110, 78)
     } else {
         Color32::from_rgb(89, 208, 169)
     }
@@ -286,7 +287,13 @@ fn palette(ctx: &Context, light: bool) {
         Visuals::dark()
     };
     v.window_corner_radius = 12.into();
-    v.menu_corner_radius = 10.into();
+    v.menu_corner_radius = 12.into();
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 16,
+        spread: 0,
+        color: Color32::from_black_alpha(if light { 28 } else { 60 }),
+    };
     v.window_stroke = Stroke::new(1_f32, line_color());
     v.widgets.inactive.corner_radius = 8.into();
     v.widgets.hovered.corner_radius = 8.into();
@@ -517,6 +524,13 @@ impl App {
         {
             palette(ctx, self.light);
         }
+        motion::begin(
+            ctx,
+            self.dock.cfg.animations,
+            self.desktop.hidden
+                && self.dock.detached.is_empty()
+                && !self.state.chat.thread_ui.detached,
+        );
         if let Some(texture) = &self.brand {
             ctx.data_mut(|d| {
                 let key = Id::new("mm_brand");
@@ -565,6 +579,7 @@ impl App {
             self.preferences(ctx);
             self.dock.cfg.sync_quick(&mut self.state);
             self.choice_sheet(ctx);
+            self.channel_invite(ctx);
         }
     }
 }
@@ -718,6 +733,69 @@ mod tests {
         }
     }
     #[test]
+    fn sidebar_context_read_keeps_open_chat_and_draft() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        app.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        let c = &mut app.state.chat;
+        c.me.id = "self".into();
+        c.current = "a".repeat(26);
+        for id in ["a", "b"] {
+            let key = id.repeat(26);
+            c.channels.push(Channel {
+                id: key.clone(),
+                kind: "O".into(),
+                name: id.into(),
+                display_name: id.into(),
+                total_msg_count: i64::from(id == "b"),
+                total_msg_count_root: i64::from(id == "b"),
+                ..Default::default()
+            });
+            c.members.insert(
+                key.clone(),
+                Membership {
+                    channel_id: key,
+                    ..Default::default()
+                },
+            );
+        }
+        *c.drafts.text(&c.current) = "draft".into();
+        ctx.data_mut(|d| d.insert_temp(Id::new("qa_name"), "b".to_string()));
+        let target = |key: &str| {
+            ctx.data(|d| d.get_temp::<Rect>(Id::new(key)))
+                .unwrap_or_else(|| panic!("missing {key}"))
+                .center()
+        };
+        for (key, button) in [
+            ("qa_channel", PointerButton::Secondary),
+            ("qa_sidebar_read", PointerButton::Primary),
+        ] {
+            for _ in 0..5 {
+                frame(&ctx, &mut app, vec![], Modifiers::NONE);
+            }
+            let pos = target(key);
+            for pressed in [true, false] {
+                frame(
+                    &ctx,
+                    &mut app,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    Modifiers::NONE,
+                );
+            }
+        }
+        assert!(app.state.running("sidebar-read"));
+        assert_eq!(app.state.chat.current, "a".repeat(26));
+        assert_eq!(app.state.chat.drafts.get(&app.state.chat.current), "draft");
+    }
+    #[test]
     fn typing_footer_geometry() {
         fn locate(s: &egui::Shape, what: &str) -> Option<egui::Pos2> {
             match s {
@@ -752,6 +830,9 @@ mod tests {
             let mut previous = None;
             for i in 0..8 {
                 app.state.chat.online = true;
+                if i == 4 {
+                    app.state.qa_download();
+                }
                 if i >= 4 {
                     app.state
                         .chat
@@ -779,12 +860,17 @@ mod tests {
                     assert!(code.x > width - 260. && code.x < width - 30.);
                     if let Some(y) = previous {
                         assert_eq!(input.y, y);
+                        assert!(app.state.running("download"));
                         let y = at("печатает").unwrap().y;
                         let history = ctx
                             .data(|d| d.get_temp::<Rect>(Id::new("qa_main_scroll")))
                             .unwrap();
                         assert!(
-                            y >= history.bottom() + 3. && y + 17. <= input.y && y > input.y - 85.,
+                            y >= history.bottom() - 30.
+                                && y + 15. <= history.bottom() + 1.
+                                && history.bottom() > input.y - 44.
+                                && y + 17. <= input.y
+                                && y > input.y - 85.,
                             "{y} vs {input:?}, {history:?}"
                         )
                     }

@@ -150,6 +150,8 @@ fn menu(
     cmd: &mut Option<Op>,
 ) {
     let t = |a, b| l.t(a, b);
+    ui.set_width(218_f32.min((ui.ctx().content_rect().width() - 28.).max(152.)));
+    ui.spacing_mut().item_spacing.y = 2.;
     for (label, enabled, event) in [
         (t("Отменить", "Undo"), undo, Op::Undo),
         (t("Повторить", "Redo"), redo, Op::Redo),
@@ -167,19 +169,45 @@ fn menu(
         ),
         (t("Выделить всё", "Select all"), true, Op::All),
     ] {
-        if ui.add_enabled(enabled, Button::new(label)).clicked() {
+        if matches!(event, Op::Cut) {
+            ui.separator();
+        }
+        let key = match event {
+            Op::Undo => "Ctrl+Z",
+            Op::Redo => "Ctrl+Y",
+            Op::Cut => "Ctrl+X",
+            Op::Copy => "Ctrl+C",
+            Op::Paste(false) => "Ctrl+V",
+            Op::All => "Ctrl+A",
+            _ => "",
+        };
+        if ui
+            .add_enabled(
+                enabled,
+                Button::new(label)
+                    .shortcut_text(key)
+                    .min_size(vec2(ui.available_width(), 30.)),
+            )
+            .clicked()
+        {
             *cmd = Some(event);
             ui.close()
         }
     }
-    ui.menu_button(t("Форматирование", "Formatting"), |ui| {
-        for (k, (_, ru, en)) in FORMATS.iter().enumerate() {
-            if ui.button(t(ru, en)).clicked() {
-                *cmd = Some(Op::Format(k));
-                ui.close_kind(UiKind::Menu);
+    ui.separator();
+    kit::submenu(
+        ui,
+        "bold",
+        t("Форматирование", "Formatting"),
+        |ui| {
+            for (k, (_, ru, en)) in FORMATS.iter().enumerate() {
+                if ui.button(t(ru, en)).clicked() {
+                    *cmd = Some(Op::Format(k));
+                    ui.close_kind(UiKind::Menu);
+                }
             }
-        }
-    });
+        },
+    );
 }
 pub(super) struct Field<'a> {
     pub id: Id,

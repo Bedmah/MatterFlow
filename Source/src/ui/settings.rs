@@ -120,6 +120,19 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
         ),
         &mut cfg.link_cards,
     );
+    kit::setting(
+        ui,
+        "image",
+        t(
+            "Масштабировать фото колёсиком",
+            "Zoom photos with the mouse wheel",
+        ),
+        t(
+            "Без Ctrl. Для перелистывания используйте стрелки",
+            "Without Ctrl. Use the arrow keys to browse",
+        ),
+        &mut cfg.wheel_zoom,
+    );
     sample(ui, l, cfg.classic, flat, cfg.link_cards);
 }
 use services::Page;
@@ -527,6 +540,7 @@ mark(ui,r.right_center()-vec2(17.,0.),"chevron-right",15.,dim_color());
 if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone())}
     ui.add_space(6.);
     for (i,(icon,label)) in rows.iter().enumerate(){
+    if matches!(i,3|6|9){ui.separator();}
     let b=kit::row(ui,icon,label,"");
     if i==4{qa_rect(ui,s,"qa_comfort",b.rect)}
  if i==1{qa_rect(ui,s,"qa_appearance",b.rect)}
@@ -539,6 +553,8 @@ if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone(
    1=>{
     kit::section(ui,t("Язык","Language"));
     ui.horizontal(|ui|{ui.selectable_value(&mut self.lang.0,false,"Русский");ui.selectable_value(&mut self.lang.0,true,"English");});
+    kit::section(ui,t("Интерфейс","Interface"));
+    motion::setting(ui,l,&mut cfg.animations);
     kit::section(ui,t("При запуске и закрытии","Startup and closing"));
     self.desktop.general(ui,l,s.isolated);
     kit::toggle(ui,cfg.native.get_mut(&s.slot).map(|a| &mut a.auto).unwrap_or(&mut cfg.mm_auto),t("Запускать Mattermost","Start Mattermost"));
@@ -553,14 +569,25 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
     kit::toggle(ui,&mut cfg.compact_rows,t("Компактный список чатов","Compact chat list"));
     kit::section(ui,t("Масштаб интерфейса","Interface zoom"));
     ui.horizontal_wrapped(|ui|{
+        ui.spacing_mut().slider_width=(ui.available_width()-174.).clamp(92.,340.);
         let old=cfg.interface_zoom;
         ui.add(Slider::new(&mut cfg.interface_zoom,60..=200).step_by(5.).suffix("%"));
         if ui.button(t("Сбросить","Reset")).clicked(){cfg.interface_zoom=100}
         if old!=cfg.interface_zoom{ctx.set_zoom_factor(cfg.interface_zoom as f32/100.);}
     });
     kit::section(ui,t("Размер сообщения","Message size"));
-    ui.add(Slider::new(&mut cfg.text_size,13..=20));
-    Frame::NONE.fill(field_color()).inner_margin(12).corner_radius(12).show(ui,|ui|{ui.label(RichText::new(t("Так выглядит текст переписки","A preview of the message text")).size(cfg.text_size as f32));});
+    ui.horizontal_wrapped(|ui|{
+        ui.spacing_mut().slider_width=(ui.available_width()-174.).clamp(92.,340.);
+        ui.add(Slider::new(&mut cfg.text_size,13..=20));
+    });
+    ui.add_space(6.);
+    Frame::NONE.fill(bg_color()).inner_margin(14).corner_radius(12).show(ui,|ui|{
+        ui.set_width(ui.available_width());
+        Frame::NONE.fill(field_color()).inner_margin(Margin::symmetric(12,8)).corner_radius(10).show(ui,|ui|{
+            ui.set_max_width(ui.available_width().min(336.));
+            ui.label(RichText::new(t("Так выглядит текст переписки","A preview of the message text")).size(cfg.text_size as f32));
+        });
+    });
    }
    3=>{
     kit::toggle(ui,&mut cfg.classic_nav,t("Классические категории","Classic categories"));
@@ -578,7 +605,7 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
     kit::toggle(ui,&mut cfg.ctrl_enter,t("Отправлять по Ctrl+Enter","Send with Ctrl+Enter"));
     kit::section(ui,t("Отображение имён","Display names"));
     for (i,v) in [t("Согласно Mattermost","Mattermost default"),t("Имя и фамилия","Full name"),t("Никнейм","Nickname"),t("Логин","Username")].iter().enumerate(){
-     ui.radio_value(&mut cfg.names,i as u8,*v);}
+     if kit::choice(ui,cfg.names==i as u8,v).clicked(){cfg.names=i as u8;}}
     kit::toggle(ui,&mut cfg.transliterate,t("Кириллица для знакомых имён","Transliterate known Russian names"));
     ui.label(small(t("Только на этом устройстве. Сервер определяет видимость имён.","Only on this device. Name visibility depends on the server.")));
    }
@@ -628,9 +655,9 @@ if ui.add_enabled(!q.history.is_empty()||!s.chat.extra.recent.is_empty(),button(
     self.desktop.alert_settings(ui,l,cfg,&self.dock.webs,s.chat.online,page==9);
     if page==6{
     ui.collapsing(t("Какие сообщения присылает Mattermost","Mattermost delivery preferences"),|ui|{
-    let mut mode=s.chat.me.notify_props["desktop"].as_str().unwrap_or("").to_owned();
+    let mode=s.chat.me.notify_props["desktop"].as_str().unwrap_or("").to_owned();
     for (key,label) in [("all",t("Все сообщения","All messages")),("mention",t("Личные и упоминания","DMs and mentions")),("none",t("Выключены","Off"))]{
-    if ui.radio_value(&mut mode,key.to_owned(),label).changed(){s.command(Command::Notify(mode.clone()))}
+    if kit::choice(ui,mode==key,label).clicked() && mode!=key{s.command(Command::Notify(key.to_owned()))}
     }});
     }
    }
@@ -638,11 +665,11 @@ if ui.add_enabled(!q.history.is_empty()||!s.chat.extra.recent.is_empty(),button(
     if kit::person(ui,&me.title(),&format!("@{}",me.username),&me.id,true).clicked(){s.profile(&me.id.clone());}
     ui.label(small(&s.api.as_ref().unwrap().base));
     if kit::row(ui,"settings-2",t("Управление аккаунтами","Manage accounts"),"Mattermost").clicked(){services=true;}
-    if ui.add(button(t("Выйти из аккаунта","Sign out"))).clicked(){s.confirm_logout=true;close=true;}
+    if kit::command(ui,"log-out",t("Выйти из аккаунта","Sign out"),true,false).clicked(){s.confirm_logout=true;close=true;}
    }
    10=>{
     kit::toggle(ui,&mut cfg.shortcuts,t("Переключать сервисы по Ctrl+1…9","Switch services with Ctrl+1…9"));
-    for (key,caption) in [("Ctrl+K",t("Глобальный поиск","Global search")),("Ctrl+F",t("Поиск по чату","Search chat")),("Ctrl+Shift+F",t("Поиск в обсуждении","Search thread")),("Alt+↑ / ↓",t("Сменить папку","Switch folder")),("Alt+←",t("Вернуться в чат","Previous chat")),("Shift+Enter",t("Новая строка","Line break")),("Esc",t("На уровень назад","Go back")),("Ctrl+± / 0",t("Масштаб активного окна","Zoom active window"))]{ui.horizontal(|ui|{ui.add_sized([138.,30.],Label::new(title(key,14.)));ui.label(caption);});}
+    for (key,caption) in [("Ctrl+K",t("Глобальный поиск","Global search")),("Ctrl+F",t("Поиск по чату","Search chat")),("Ctrl+Shift+F",t("Поиск в обсуждении","Search thread")),("Alt+↑ / ↓",t("Сменить папку","Switch folder")),("Alt+←",t("Вернуться в чат","Previous chat")),("Shift+Enter",t("Новая строка","Line break")),("Esc",t("На уровень назад","Go back")),("Ctrl+± / 0",t("Масштаб активного окна","Zoom active window"))]{kit::shortcut(ui,caption,key);}
    }
    11=>{
     if s.chat.extra.plugins.iter().any(|p|p=="playbooks")&&kit::row(ui,"list","Playbooks","").clicked(){s.playbooks(true,0,None)}

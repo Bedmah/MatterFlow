@@ -18,3 +18,10 @@
 **/window.json
 **/updates.json
 **/THIRD_PARTY_NOTICES.txt
+
+**/Appearance/
+**/Style-*/
+**/appearance.json
+**/pattern.a8
+**/TASKS_*.md
+**/CONTINUE.md

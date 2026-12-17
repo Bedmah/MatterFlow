@@ -182,6 +182,7 @@ pub struct Chat {
     pub quotes: quote::Cache,
     pub parked_chat: bool,
     pub retired_alerts: Vec<(String, Option<String>)>,
+    pending_reads: std::collections::VecDeque<reading::ManualRead>,
     pub list_focus: bool,
     pub pending_edit: Option<(String, String)>,
     pub thread_ui: ThreadUi,
@@ -419,7 +420,17 @@ impl Chat {
             self.pending_edit = None;
         }
         if self.current == ch {
-            self.feed.delete(id.into());
+            self.navigator.remove(id);
+            self.extra.arrivals.remove(id);
+            if let Some(p) = self
+                .results
+                .iter()
+                .find(|p| p.id == id && p.channel_id == ch && !p.root_id.is_empty())
+            {
+                self.feed.deleted_reply(p);
+            } else {
+                self.feed.delete(id.into());
+            }
         }
         if self.extra.snippets.get(ch).is_some_and(|p| p.id == id) {
             self.extra.snippets.remove(ch);
@@ -500,6 +511,7 @@ enum Reply {
     Reacted(Reaction, bool),
     Receipts(receipts::Response),
     Viewed(reading::Snapshot, Result<Option<i64>>),
+    ManualRead(reading::ManualRead, Result<()>, Result<()>),
     Previews(Vec<previews::Entry>),
     Results(Vec<Post>, usize, bool, Option<String>),
     People(Vec<User>),
@@ -1151,6 +1163,9 @@ impl Controller {
             None
         };
         let crt = !self.chat.inline(&ch);
+        if !older {
+            self.chat.reading.fetching = self.chat.activity(&ch);
+        }
         self.chat.loading = true;
         self.run("page", async move {
             let part = a.window_page(&ch, before.as_deref(), false, crt).await?;
@@ -1942,6 +1957,32 @@ impl Controller {
                             incoming.insert(id, previous);
                         }
                     }
+                    // A late list response cannot roll back an acknowledged /view.
+                    // Restrict this to the identical activity in the open channel.
+                    if let Some(ack) = self.chat.reading.last.as_ref()
+                        && ack.epoch == self.chat.epoch
+                        && let Some(m) = incoming.get_mut(&ack.channel)
+                        && let Some(old) = self.chat.members.get(&ack.channel)
+                        && old.last_viewed_at >= ack.at
+                        && self
+                            .chat
+                            .reading
+                            .acknowledged
+                            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+                        && m.last_viewed_at <= old.last_viewed_at
+                        && channels.iter().any(|c| {
+                            c.id == ack.channel
+                                && c.last_post_at <= ack.at
+                                && c.total_msg_count <= ack.total
+                                && c.total_msg_count_root <= ack.roots
+                        })
+                    {
+                        m.msg_count = old.msg_count;
+                        m.msg_count_root = old.msg_count_root;
+                        m.mention_count = old.mention_count;
+                        m.mention_count_root = old.mention_count_root;
+                        m.last_viewed_at = old.last_viewed_at;
+                    }
                     self.chat.members = incoming;
                 }
                 self.chat.channels = channels;
@@ -2047,6 +2088,7 @@ impl Controller {
                 let mut posts = window.posts;
                 self.chat.history_failed = false;
                 self.chat.reading.loaded = true;
+                self.chat.reading.fetched = self.chat.reading.fetching.take();
                 // Decide the row independently of the timeline's DM presentation.
                 let roots = self.chat.active().is_none_or(|v| !self.chat.peer_dialog(v));
                 if let Some(latest) = posts.iter().rev().find(|p| p.sidebar_post(roots)) {
@@ -2135,7 +2177,8 @@ impl Controller {
             }
             Reply::Deleted(ch, id) => {
                 self.chat.deleted(&ch, &id);
-
+                self.list_at
+                    .get_or_insert(Instant::now() + Duration::from_millis(250));
                 self.chat.delete = None;
             }
             Reply::PersonLink(u, direct) => {
@@ -2168,6 +2211,9 @@ impl Controller {
             }
             Reply::Receipts(r) => self.received_receipts(r),
             Reply::Viewed(stamp, result) => self.viewed(stamp, result),
+            Reply::ManualRead(item, channel, threads) => {
+                self.finish_manual_read(item, channel, threads)
+            }
             Reply::Previews(rows) => self.receive_previews(rows),
             Reply::People(users) => {
                 self.presence(users.iter().map(|u| u.id.clone()).collect());
@@ -2434,17 +2480,16 @@ impl Controller {
                 }
             }
             Event::Deleted(ch, id) => {
-                if self.chat.current == ch {
-                    self.chat.navigator.remove(&id);
-                }
                 self.cancel("quote");
                 self.chat.deleted(&ch, &id);
-                if matches!(self.chat.panel, Panel::Pinned) {
-                    if ch == self.chat.current && self.running("panel") {
+                self.list_at
+                    .get_or_insert(Instant::now() + Duration::from_millis(250));
+                if ch == self.chat.current {
+                    self.refresh_at
+                        .get_or_insert(Instant::now() + Duration::from_millis(350));
+                    if matches!(self.chat.panel, Panel::Pinned) && self.running("panel") {
                         self.reload_pins()
                     }
-                } else {
-                    self.cancel("panel")
                 }
             }
             Event::Removed(ch) => {
@@ -2719,6 +2764,9 @@ impl Drop for Controller {
 
 #[cfg(test)]
 impl Controller {
+    pub(crate) fn qa_download(&mut self) {
+        self.run("download", std::future::pending());
+    }
     pub(crate) fn qa_post(&mut self, p: &Post, http: bool) {
         if http {
             self.apply(Reply::Sent(

@@ -27,6 +27,7 @@ struct LayoutKey {
 pub(super) struct LayoutCache {
     key: LayoutKey,
     rows: Vec<Row>,
+    deletions: Vec<f32>,
     height: f32,
     bottom: bool,
     anchor: Option<(String, f32)>,
@@ -285,15 +286,14 @@ pub(super) fn highlight_strength(ctx: &Context, c: &Chat, id: &str) -> Option<(f
     if fade <= 0. {
         return None;
     }
+    if ctx.style().animation_time <= 0. {
+        ctx.request_repaint_after(Duration::from_secs_f32((2.5 - elapsed).max(0.)));
+        return Some((1., 0.));
+    }
     let alpha = fade * fade * (3. - 2. * fade);
-    // Two soft beats, without touching measured row heights or scroll anchors.
-    let glow = if ctx.style().animation_time > 0. {
-        let phase = (elapsed / 0.86).clamp(0., 1.);
-        (phase * std::f32::consts::TAU).sin().powi(2) * (1. - 0.7 * phase)
-    } else {
-        0.
-    };
-    let delay = if elapsed < 0.86 || fade < 1. {
+    // One brief settling accent, then a static reading interval.
+    let glow = (1. - elapsed / 0.24).clamp(0., 1.).powi(2);
+    let delay = if glow > 0. || fade < 1. {
         16
     } else {
         ((1.85 - elapsed).max(0.) * 1000.) as u64 + 1
@@ -494,7 +494,7 @@ impl LayoutCache {
             channel: root.unwrap_or(&c.current).into(),
             epoch: c.epoch,
             version: if root.is_some() {
-                thread_version(posts)
+                thread_version(posts).wrapping_add(c.feed.version.rotate_left(32))
             } else {
                 c.feed.version
             },
@@ -536,6 +536,10 @@ impl LayoutCache {
             Default::default()
         };
         self.rows.clear();
+        self.deletions.clear();
+        let mut removed = c.feed.markers(root, key.inline_dm).collect::<Vec<_>>();
+        removed.sort_unstable();
+        let mut markers = removed.into_iter().peekable();
         self.height = if key.history_retry || (root.is_some() && posts.len() >= LIMIT) {
             46.
         } else {
@@ -550,6 +554,11 @@ impl LayoutCache {
             if root == Some(&p.id) || key.hide && membership(&p.kind) {
                 prev = None;
                 continue;
+            }
+            while markers.next_if(|at| *at <= p.create_at).is_some() {
+                self.deletions.push(self.height + 15.);
+                self.height += 30.;
+                prev = None;
             }
             let date = stamp(p.create_at, true);
             let new_day = date != day;
@@ -704,7 +713,12 @@ impl LayoutCache {
             self.height += h;
             prev = Some(p);
         }
-        self.height += 12.;
+        for _ in markers {
+            self.deletions.push(self.height + 15.);
+            self.height += 30.;
+        }
+        // The typing gutter travels with the final message, not the viewport.
+        self.height += 30.;
         self.key = key;
         true
     }
@@ -947,6 +961,157 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
         }
     }
 }
+// egui 0.33 treats any pressed button as a selection gesture. Only filter the
+// response passed to text selection. Menus, mentions and links need the real one.
+fn paint_selectable(ui: &mut Ui, label: Label) -> (Response, std::sync::Arc<Galley>) {
+    let (pos, g, r) = label
+        .selectable(true)
+        .sense(Sense::click_and_drag())
+        .layout_in_ui(ui);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), g.text()));
+    if ui.is_rect_visible(r.rect) {
+        let mut selection = r.clone();
+        if ui.input(|i| {
+            i.pointer.secondary_down() || i.pointer.button_pressed(PointerButton::Secondary)
+        }) {
+            selection.sense = Sense::hover();
+            selection
+                .flags
+                .remove(egui::response::Flags::IS_POINTER_BUTTON_DOWN_ON);
+        }
+        let visuals = ui.style().interact(&r);
+        let underline = if r.has_focus() || r.highlighted() {
+            Stroke::new(1_f32, visuals.text_color())
+        } else {
+            Stroke::NONE
+        };
+        egui::text_selection::LabelSelectionState::label_text_selection(
+            ui,
+            &selection,
+            pos,
+            g.clone(),
+            visuals.text_color(),
+            underline,
+        );
+    }
+    (r, g)
+}
+
+// A single, viewport-local selection. Never leave a copy string per post.
+#[derive(Clone)]
+struct Fragment {
+    post: Id,
+    widget: Id,
+    seen: u64,
+    range: egui::text_selection::CCursorRange,
+    value: std::sync::Arc<str>,
+}
+fn slot(ctx: &Context) -> Id {
+    Id::new(("selected_message", ctx.viewport_id()))
+}
+fn post_key(base: &str, c: &Chat, p: &Post) -> Id {
+    Id::new((
+        base,
+        &c.me.id,
+        &c.dm_scope,
+        &p.channel_id,
+        &p.id,
+        p.update_at,
+        c.extra.generation,
+    ))
+}
+pub(super) fn message_label(ui: &mut Ui, label: Label, base: &str, c: &Chat, p: &Post) -> Response {
+    let (r, g) = paint_selectable(ui, label);
+    if !ui.is_rect_visible(r.rect) {
+        return r;
+    }
+    let ctx = ui.ctx();
+    let key = slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let (pressed, escape) = ui.input(|i| (i.pointer.primary_pressed(), i.key_pressed(Key::Escape)));
+    let mut previous = ctx.data(|d| d.get_temp::<Fragment>(key));
+    if let Some(old) = &previous
+        && (escape
+            || old.seen.saturating_add(1) < frame
+            || (pressed
+                && old.seen != frame
+                && !Popup::is_any_open(ctx)
+                && !ctx.input(|i| i.modifiers.shift)))
+    {
+        ctx.data_mut(|d| d.remove::<Fragment>(key));
+        previous = None;
+    }
+    let previous = previous.filter(|v| v.widget == r.id);
+    let dragging =
+        r.dragged_by(PointerButton::Primary) || r.drag_stopped_by(PointerButton::Primary);
+    let gesture = r.hovered() && pressed || dragging || r.double_clicked() || r.triple_clicked();
+    if !gesture && previous.is_none() {
+        return r;
+    }
+    let post = post_key(base, c, p);
+    let previous = previous.filter(|v| v.post == post);
+    let mut cursor = previous
+        .as_ref()
+        .map(|v| egui::text_selection::TextCursorState::from(v.range))
+        .unwrap_or_default();
+    if gesture && let Some(point) = ui.input(|i| i.pointer.interact_pos()) {
+        let at = g.cursor_from_pos(point - r.rect.min);
+        cursor.pointer_interaction(ui, &r, at, &g, dragging);
+    }
+    if let Some(mut range) = cursor.range(&g) {
+        let os = ctx.os();
+        ui.input(|i| {
+            for event in &i.events {
+                range.on_event(os, event, &g, r.id);
+            }
+        });
+        if previous.as_ref().is_some_and(|v| v.range == range) {
+            if let Some(mut v) = previous {
+                v.seen = frame;
+                ctx.data_mut(|d| d.insert_temp(key, v));
+            }
+        } else {
+            let value = range.slice_str(g.text()).into();
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    key,
+                    Fragment {
+                        post,
+                        widget: r.id,
+                        seen: frame,
+                        range,
+                        value,
+                    },
+                )
+            });
+        }
+    }
+    r
+}
+fn selected_fragment(ctx: &Context, post: Id) -> Option<Fragment> {
+    let key = slot(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<Fragment>(key))
+        .filter(|f| f.post == post && !f.range.is_empty() && f.seen.saturating_add(1) >= frame)
+}
+fn copy_fragment(ui: &mut Ui, post: Id, l: Lang) -> Option<Response> {
+    let f = selected_fragment(ui.ctx(), post)?;
+    let b = kit::command(
+        ui,
+        "clipboard",
+        l.t("Копировать выделенное", "Copy selection"),
+        false,
+        false,
+    );
+    if b.clicked() {
+        ui.ctx().copy_text(f.value.to_string());
+        let key = slot(ui.ctx());
+        ui.ctx().data_mut(|d| d.remove::<Fragment>(key));
+        ui.close();
+    }
+    Some(b)
+}
+
 pub(super) fn menu(
     ui: &mut Ui,
     c: &Chat,
@@ -960,6 +1125,8 @@ pub(super) fn menu(
     let picks = c.quick.top(jiff::Timestamp::now().as_second());
     let size = ((ui.ctx().content_rect().width() - 36.) / 8.).clamp(23., 34.);
     let cols = if c.quick.favorites.len() > 5 { 8 } else { 7 };
+    ui.set_width(size * cols as f32);
+    ui.spacing_mut().item_spacing.y = 2.;
     let mut emit = None;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(0., 3.);
@@ -1073,7 +1240,13 @@ pub(super) fn menu(
                             if own { selected_color() } else { field_color() },
                         );
                     }
-                    popup::glyph(ui, m, c, name, center, 21.);
+                    let k = motion::level(
+                        ui.ctx(),
+                        b.id.with("hover"),
+                        b.hovered() && !b.is_pointer_button_down_on(),
+                        true,
+                    );
+                    popup::glyph(ui, m, c, name, center - vec2(0., k), 21. + 2. * k);
                     if own {
                         ui.painter().circle_filled(
                             rect.center_bottom() - vec2(0., 3.),
@@ -1103,212 +1276,229 @@ pub(super) fn menu(
     }
 
     ui.separator();
-    let mut item = |title: &str, choice: Action| {
-        let b = ui.button(title);
-        #[cfg(feature = "lab")]
-        if matches!(choice, Action::Quote(_) | Action::Edit(..)) {
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(
-                    Id::new(if matches!(choice, Action::Quote(_)) {
-                        "qa_quote"
+    // Keep reactions visible even when the file actions need a scrollbar.
+    ScrollArea::vertical()
+        .id_salt(("message-actions", &p.id))
+        .max_height((ui.ctx().content_rect().height() - 2. * size - 64.).max(80.))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let mut item = |title: &str, choice: Action| {
+                let icon = match &choice {
+                    Action::Thread(_) => "messages-square",
+                    Action::Quote(_) => "reply",
+                    Action::Jump(_) => "corner-down-left",
+                    Action::Call(Command::Pin(_, true)) => "pin",
+                    Action::Call(Command::Pin(_, false)) => "pin-off",
+                    Action::Edit(..) => "pencil",
+                    Action::Delete(_) => "trash-2",
+                    _ => "bookmark",
+                };
+                let b = kit::command(ui, icon, title, matches!(&choice, Action::Delete(_)), false);
+                #[cfg(feature = "lab")]
+                if matches!(choice, Action::Quote(_) | Action::Edit(..)) {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(
+                            Id::new(if matches!(choice, Action::Quote(_)) {
+                                "qa_quote"
+                            } else {
+                                "qa_edit"
+                            }),
+                            b.rect,
+                        )
+                    });
+                }
+                if b.clicked() {
+                    *action = Some(choice);
+                    ui.close()
+                }
+            };
+            let inline = c.inline(&p.channel_id);
+            if !inline {
+                item(
+                    if p.reply_count > 0 || !p.root_id.is_empty() {
+                        t("Открыть обсуждение", "Open thread")
                     } else {
-                        "qa_edit"
-                    }),
-                    b.rect,
-                )
-            });
-        }
-        if b.clicked() {
-            *action = Some(choice);
-            ui.close()
-        }
-    };
-    let inline = c.inline(&p.channel_id);
-    if !inline {
-        item(
-            if p.reply_count > 0 || !p.root_id.is_empty() {
-                t("Открыть обсуждение", "Open thread")
-            } else {
-                t("Ответить в обсуждении", "Reply in thread")
-            },
-            Action::Thread(root(p)),
-        );
-    }
+                        t("Ответить в обсуждении", "Reply in thread")
+                    },
+                    Action::Thread(root(p)),
+                );
+            }
 
-    item(
-        if inline {
-            t("Ответить", "Reply")
-        } else {
-            t("Ответить с цитатой", "Quote reply")
-        },
-        Action::Quote(p.id.clone()),
-    );
-    if !inline && !p.root_id.is_empty() {
-        item(t("К исходному", "Go to original"), Action::Jump(root(p)))
-    }
-    let saved = c.extra.pref("flagged_post", &p.id).is_some();
-    item(
-        if saved {
-            t("Из сохранённых", "Unsave")
-        } else {
-            t("Сохранить", "Save")
-        },
-        Action::Call(Command::Preference(
-            "flagged_post".into(),
-            p.id.clone(),
-            (!saved).then(|| "true".into()),
-        )),
-    );
-    item(
-        if p.is_pinned {
-            t("Открепить", "Unpin")
-        } else {
-            t("Закрепить", "Pin")
-        },
-        Action::Call(Command::Pin(p.id.clone(), !p.is_pinned)),
-    );
-    if p.user_id == c.me.id && !p.kind.starts_with("system_") && p.delete_at == 0 {
-        let limit = c.extra.cfg["PostEditTimeLimit"]
-            .as_str()
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(-1);
-        if limit < 0 || planner::now().saturating_sub(p.create_at) < limit.saturating_mul(1000) {
             item(
-                t("Редактировать", "Edit"),
-                Action::Edit(p.id.clone(), p.message.clone()),
+                if inline {
+                    t("Ответить", "Reply")
+                } else {
+                    t("Ответить с цитатой", "Quote reply")
+                },
+                Action::Quote(p.id.clone()),
             );
-        }
-        item(t("Удалить…", "Delete…"), Action::Delete(p.id.clone()))
-    }
-    if !p.id.is_empty()
-        && p.delete_at == 0
-        && !p.kind.starts_with("system_")
-        && !matches!(p.kind.as_str(), "reminder" | "ephemeral")
-    {
-        ui.menu_button(t("Напомнить", "Remind me"), |ui| {
-            ui.set_width(260.);
-            ui.spacing_mut().item_spacing.y = 2.;
-            let now = planner::now();
-            let tz = planner::reminder_zone(&c.me);
-            for (name, at) in [
-                (t("Через 30 минут", "In 30 minutes"), Some(now + 1_800_000)),
-                (t("Через час", "In an hour"), Some(now + 3_600_000)),
-                (t("Через 2 часа", "In 2 hours"), Some(now + 7_200_000)),
-                (
-                    t("Завтра в 09:00", "Tomorrow at 09:00"),
-                    planner::tomorrow_at_nine(now, &tz),
-                ),
-            ] {
-                if let Some(ms) = at {
-                    let when = planner::in_zone(ms, &tz);
-                    let date = when.strftime("%d.%m").to_string();
-                    let time = when.strftime("%H:%M").to_string();
-                    let (r, b) = kit::line(ui, 34.);
-                    let edge = r.right_center() - vec2(10., 0.);
-                    truncated(
+            if !inline && !p.root_id.is_empty() {
+                item(t("К исходному", "Go to original"), Action::Jump(root(p)))
+            }
+            let saved = c.extra.pref("flagged_post", &p.id).is_some();
+            item(
+                if saved {
+                    t("Из сохранённых", "Unsave")
+                } else {
+                    t("Сохранить", "Save")
+                },
+                Action::Call(Command::Preference(
+                    "flagged_post".into(),
+                    p.id.clone(),
+                    (!saved).then(|| "true".into()),
+                )),
+            );
+            item(
+                if p.is_pinned {
+                    t("Открепить", "Unpin")
+                } else {
+                    t("Закрепить", "Pin")
+                },
+                Action::Call(Command::Pin(p.id.clone(), !p.is_pinned)),
+            );
+            if p.user_id == c.me.id && !p.kind.starts_with("system_") && p.delete_at == 0 {
+                let limit = c.extra.cfg["PostEditTimeLimit"]
+                    .as_str()
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(-1);
+                if limit < 0
+                    || planner::now().saturating_sub(p.create_at) < limit.saturating_mul(1000)
+                {
+                    item(
+                        t("Редактировать", "Edit"),
+                        Action::Edit(p.id.clone(), p.message.clone()),
+                    );
+                }
+                item(t("Удалить…", "Delete…"), Action::Delete(p.id.clone()))
+            }
+            if !p.id.is_empty()
+                && p.delete_at == 0
+                && !p.kind.starts_with("system_")
+                && !matches!(p.kind.as_str(), "reminder" | "ephemeral")
+            {
+                kit::submenu(ui, "clock-3", t("Напомнить", "Remind me"), |ui| {
+                    ui.set_width(260.);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let now = planner::now();
+                    let tz = planner::reminder_zone(&c.me);
+                    for (name, at) in [
+                        (t("Через 30 минут", "In 30 minutes"), Some(now + 1_800_000)),
+                        (t("Через час", "In an hour"), Some(now + 3_600_000)),
+                        (t("Через 2 часа", "In 2 hours"), Some(now + 7_200_000)),
+                        (
+                            t("Завтра в 09:00", "Tomorrow at 09:00"),
+                            planner::tomorrow_at_nine(now, &tz),
+                        ),
+                    ] {
+                        if let Some(ms) = at {
+                            let when = planner::in_zone(ms, &tz);
+                            let date = when.strftime("%d.%m").to_string();
+                            let time = when.strftime("%H:%M").to_string();
+                            let (r, b) = kit::line(ui, 34.);
+                            let edge = r.right_center() - vec2(10., 0.);
+                            truncated(
+                                ui,
+                                r.left_center() + vec2(10., 0.),
+                                name,
+                                font(14.),
+                                txt_color(),
+                                r.width() - 126.,
+                            );
+                            ui.painter().text(
+                                edge - vec2(55., 0.),
+                                Align2::RIGHT_CENTER,
+                                &date,
+                                font(13.),
+                                dim_color(),
+                            );
+                            ui.painter().text(
+                                edge,
+                                Align2::RIGHT_CENTER,
+                                &time,
+                                semibold(14.),
+                                acc_color(),
+                            );
+                            b.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    WidgetType::Button,
+                                    true,
+                                    format!("{name}  {date}  {time}"),
+                                )
+                            });
+                            if b.clicked() {
+                                *action = Some(Action::Remind(p.id.clone(), Some(ms)));
+                                ui.close()
+                            }
+                        }
+                    }
+                    ui.separator();
+                    let (r, custom) = kit::line(ui, 36.);
+                    let label = t("Выбрать дату и время…", "Choose date and time…");
+                    mark(
                         ui,
-                        r.left_center() + vec2(10., 0.),
-                        name,
-                        font(14.),
-                        txt_color(),
-                        r.width() - 126.,
+                        r.left_center() + vec2(18., 0.),
+                        "calendar-clock",
+                        17.,
+                        acc_color(),
                     );
-                    ui.painter().text(
-                        edge - vec2(55., 0.),
-                        Align2::RIGHT_CENTER,
-                        &date,
-                        font(13.),
-                        dim_color(),
-                    );
-                    ui.painter().text(
-                        edge,
-                        Align2::RIGHT_CENTER,
-                        &time,
+                    text(
+                        ui,
+                        r.left_center() + vec2(35., 0.),
+                        label,
                         semibold(14.),
                         acc_color(),
                     );
-                    b.widget_info(|| {
-                        WidgetInfo::labeled(
-                            WidgetType::Button,
-                            true,
-                            format!("{name}  {date}  {time}"),
-                        )
-                    });
-                    if b.clicked() {
-                        *action = Some(Action::Remind(p.id.clone(), Some(ms)));
+                    custom.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                    if custom.clicked() {
+                        *action = Some(Action::Remind(p.id.clone(), None));
                         ui.close()
                     }
-                }
+                });
             }
             ui.separator();
-            let (r, custom) = kit::line(ui, 36.);
-            let label = t("Выбрать дату и время…", "Choose date and time…");
-            mark(
-                ui,
-                r.left_center() + vec2(18., 0.),
-                "calendar-clock",
-                17.,
-                acc_color(),
-            );
-            text(
-                ui,
-                r.left_center() + vec2(35., 0.),
-                label,
-                semibold(14.),
-                acc_color(),
-            );
-            custom.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-            if custom.clicked() {
-                *action = Some(Action::Remind(p.id.clone(), None));
+            let selected = copy_fragment(ui, post_key(base, c, p), l).is_some();
+            let caption = if selected {
+                t("Копировать весь текст", "Copy entire message")
+            } else {
+                t("Копировать текст", "Copy text")
+            };
+            if kit::command(ui, "copy", caption, false, false).clicked() {
+                ui.ctx().copy_text(p.message.clone());
                 ui.close()
             }
-        });
-    }
-    ui.separator();
-    if ui.button(t("Копировать текст", "Copy text")).clicked() {
-        ui.ctx().copy_text(p.message.clone());
-        ui.close()
-    }
-    let selection = Id::new((
-        "selected_message",
-        base,
-        &c.me.id,
-        &p.id,
-        p.update_at,
-        c.extra.generation,
-    ));
-    if let Some(text) = ui.ctx().data(|d| d.get_temp::<String>(selection))
-        && ui
-            .button(t("Копировать выделенное", "Copy selection"))
-            .clicked()
-    {
-        ui.ctx().copy_text(text);
-        ui.close()
-    }
-    if let Some(link) = c.permalink(base, &p.id)
-        && ui.button(t("Копировать ссылку", "Copy link")).clicked()
-    {
-        ui.ctx().copy_text(link);
-        ui.close()
-    }
-    for f in p.files() {
-        if c.downloads.get(&f.id).is_some()
-            && ui
-                .button(format!(
-                    "{} · {}",
-                    t("Открыть папку", "Show in folder"),
-                    f.name
-                ))
+            if let Some(link) = c.permalink(base, &p.id)
+                && kit::command(
+                    ui,
+                    "link",
+                    t("Копировать ссылку", "Copy link"),
+                    false,
+                    false,
+                )
                 .clicked()
-        {
-            *action = Some(Action::Reveal(f.id.clone()));
-            ui.close()
-        }
-        if ui.button(format!("↓ {}", f.name)).clicked() {
-            *action = Some(Action::Download(f.clone()));
-            ui.close()
-        }
-    }
+            {
+                ui.ctx().copy_text(link);
+                ui.close()
+            }
+            for f in p.files() {
+                if c.downloads.get(&f.id).is_some()
+                    && kit::command(
+                        ui,
+                        "folder-open",
+                        &format!("{} · {}", t("Открыть папку", "Show in folder"), f.name),
+                        false,
+                        false,
+                    )
+                    .clicked()
+                {
+                    *action = Some(Action::Reveal(f.id.clone()));
+                    ui.close()
+                }
+                if kit::command(ui, "arrow-down", &f.name, false, false).clicked() {
+                    *action = Some(Action::Download(f.clone()));
+                    ui.close()
+                }
+            }
+        });
 }
 pub(super) fn file_size(f: &FileInfo, l: Lang) -> String {
     let n = f.size.max(0) as f64;
@@ -1710,23 +1900,41 @@ pub(super) fn footer(
                     Sense::click(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let fill = match (own, res.hovered(), IS_LIGHT.get()) {
-                (true, true, _) => acc_color(),
-                (true, false, _) => selected_color(),
-                (false, true, _) => line_color(),
-                (false, false, true) => surface_color(),
-                _ => field_color(),
+            let key_id = res.id.with(&p.id);
+            let k = motion::level(ui.ctx(), key_id.with("own"), own, false);
+            let down = motion::level(
+                ui.ctx(),
+                key_id.with("press"),
+                res.is_pointer_button_down_on(),
+                true,
+            );
+            let plain = if IS_LIGHT.get() {
+                surface_color()
+            } else {
+                field_color()
+            };
+            let fill = if res.hovered() {
+                if own { acc_color() } else { line_color() }
+            } else {
+                motion::mix(plain, selected_color(), k)
             };
             ui.painter().rect_filled(rect, 13, fill);
-            if own {
+            if k > 0. {
                 ui.painter().rect_stroke(
                     rect,
                     13,
-                    Stroke::new(1_f32, acc_color()),
+                    Stroke::new(1_f32, acc_color().gamma_multiply(k)),
                     StrokeKind::Inside,
                 );
             }
-            popup::glyph(ui, m, c, key, rect.left_center() + vec2(15., 0.), 18.);
+            popup::glyph(
+                ui,
+                m,
+                c,
+                key,
+                rect.left_center() + vec2(15., 0.),
+                18. - 1.8 * down + 4. * k * (1. - k),
+            );
             text(
                 ui,
                 rect.left_center() + vec2(29., 0.),
@@ -1961,39 +2169,9 @@ impl App {
         } else {
             s.chat.loading
         };
-        // A fixed strip keeps the scroll viewport and the editor still when typing starts.
-        let mut bounds = ui.available_rect_before_wrap();
+        let bounds = ui.available_rect_before_wrap();
         if thread {
             qa_rect(ui, s, "qa_replies_bounds", bounds);
-        }
-        if bounds.height() >= 82. {
-            let strip = 30.;
-            bounds.max.y -= strip;
-            if s.chat.online
-                && let Some(who) = s.chat.typing_names(root.as_deref().unwrap_or(""))
-            {
-                let y = bounds.bottom() + strip * 0.5;
-                let indicator = Rect::from_min_max(
-                    bounds.left_bottom(),
-                    bounds.right_bottom() + vec2(0., strip),
-                );
-                let mut line = ui.new_child(UiBuilder::new().max_rect(indicator));
-                line.shrink_clip_rect(indicator);
-                let ui = &line;
-                let x = bounds.left() + margin(bounds.width()).max(14.);
-                for i in 0..3 {
-                    ui.painter()
-                        .circle_filled(pos2(x + 5. * i as f32, y), 1.6, acc_color());
-                }
-                truncated(
-                    ui,
-                    pos2(x + 18., y),
-                    &format!("{} {}", who, t("печатает…", "typing…")),
-                    font(13.),
-                    acc_color(),
-                    (bounds.right() - x - 34.).max(1.),
-                );
-            }
         }
         // The parent can already contain the thread title, root and bottom editor.
         // set_max_height on that Ui resets its cursor to the start of the panel.
@@ -2015,7 +2193,23 @@ impl App {
         } else {
             s.chat.history_failed
         };
-        if posts.is_empty() && !available && !failed {
+        if posts.is_empty()
+            && !available
+            && !failed
+            && s.chat
+                .feed
+                .markers(root.as_deref(), !thread && s.chat.inline(&s.chat.current))
+                .next()
+                .is_none()
+        {
+            if !loading && !thread {
+                let focused = ui.input(|i| i.focused && i.viewport().minimized != Some(true))
+                    && !Popup::is_any_open(ui.ctx())
+                    && ui.ctx().memory(|m| m.top_modal_layer().is_none())
+                    && self.viewer.is_none()
+                    && self.media.movie.is_none();
+                s.visible_posts(false, &[], focused, true);
+            }
             ui.centered_and_justified(|ui| {
                 if loading {
                     ui.spinner();
@@ -2143,6 +2337,17 @@ impl App {
                     );
                 }
             }
+            for &y in &layout.deletions {
+                if y + 15. >= v.min.y && y - 15. <= v.max.y {
+                    ui.painter().text(
+                        pos2(mid, origin.y + y),
+                        Align2::CENTER_CENTER,
+                        t("(сообщение удалено)", "(message deleted)"),
+                        font(13.),
+                        dim_color(),
+                    );
+                }
+            }
             let first = layout.rows.partition_point(|r| r.y + r.h <= v.min.y);
             visible = layout
                 .rows
@@ -2191,6 +2396,9 @@ impl App {
                 }
                 let y = top + row.h - row.inner_h - row.footer_h;
                 if row.system {
+                    if row.index + 1 == posts.len() {
+                        in_view.push(row.index);
+                    }
                     let event = event_text(p, &s.chat, l);
                     let mut job = egui::text::LayoutJob::simple_singleline(
                         event.replace('\n', " "),
@@ -2472,11 +2680,8 @@ impl App {
                         rich::highlight(&mut job, &s.chat.thread_ui.query)
                     }
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let r = text_ui.add(
-                        Label::new(galley.clone())
-                            .selectable(true)
-                            .sense(Sense::click_and_drag()),
-                    );
+                    let r =
+                        message_label(&mut text_ui, Label::new(galley.clone()), base, &s.chat, p);
                     if s.isolated && ui.is_rect_visible(r.rect) {
                         qa_rect(
                             ui,
@@ -2484,34 +2689,6 @@ impl App {
                             if row.own { "qa_my_post" } else { "qa_post" },
                             r.rect.intersect(ui.clip_rect()),
                         );
-                    }
-                    let sel = Id::new((
-                        "selected_message",
-                        base,
-                        &s.chat.me.id,
-                        &p.id,
-                        p.update_at,
-                        s.chat.extra.generation,
-                    ));
-                    if r.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-                        ui.ctx().data_mut(|d| d.remove::<String>(sel));
-                    }
-                    if r.dragged_by(PointerButton::Primary)
-                        && let Some((a, b)) = ui
-                            .input(|i| Some((i.pointer.press_origin()?, i.pointer.interact_pos()?)))
-                    {
-                        let from = galley.cursor_from_pos(a - r.rect.min).index;
-                        let to = galley.cursor_from_pos(b - r.rect.min).index;
-                        let part = galley
-                            .job
-                            .text
-                            .chars()
-                            .skip(from.min(to))
-                            .take(from.abs_diff(to))
-                            .collect::<String>();
-                        if !part.is_empty() {
-                            ui.ctx().data_mut(|d| d.insert_temp(sel, part));
-                        }
                     }
                     rich::paint(
                         &text_ui,
@@ -2661,6 +2838,13 @@ impl App {
                     .id(id.with("post_context"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .open_memory(secondary.then_some(SetOpenCommand::Bool(true)));
+                let context = if (secondary || context.is_open())
+                    && selected_fragment(ui.ctx(), post_key(base, &s.chat, p)).is_some()
+                {
+                    context.gap(16.)
+                } else {
+                    context
+                };
                 let open = egui::Popup::menu(&r)
                     .id(id.with("popup"))
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside);
@@ -2719,9 +2903,7 @@ impl App {
                     ),
                 ] {
                     let id = Id::new(("latest", &s.chat.dm_scope, thread, &s.chat.current, kind));
-                    let opacity = ui
-                        .ctx()
-                        .animate_bool_with_time(id.with("alpha"), show, 0.12);
+                    let opacity = motion::level(ui.ctx(), id.with("alpha"), show, false);
                     if opacity <= 0. || y < origin.y + v.min.y + 22. {
                         continue;
                     }
@@ -2786,6 +2968,27 @@ impl App {
             },
             out.inner_rect,
         );
+        // Only paint in the unoccupied tail. Scrolling history uses the full viewport.
+        if bounds.height() >= 82.
+            && s.chat.online
+            && out.content_size.y - out.state.offset.y <= out.inner_rect.height() + 1.
+            && let Some(who) = s.chat.typing_names(root.as_deref().unwrap_or(""))
+        {
+            let y = out.inner_rect.bottom() - 14.;
+            let x = bounds.left() + margin(bounds.width()).max(14.);
+            for i in 0..3 {
+                ui.painter()
+                    .circle_filled(pos2(x + 5. * i as f32, y), 1.6, acc_color());
+            }
+            truncated(
+                ui,
+                pos2(x + 18., y),
+                &format!("{} {}", who, t("печатает…", "typing…")),
+                font(13.),
+                acc_color(),
+                (bounds.right() - x - 72.).max(1.),
+            );
+        }
         if latest {
             let ch = s.chat.current.clone();
             s.chat.desk.anchors.remove(&ch);
@@ -2911,48 +3114,36 @@ impl App {
                     s.attach_to(ch.clone(), path)
                 }
             }
-            if s.running(lane) {
-                ui.add(
-                    ProgressBar::new(if thread {
-                        s.thread_progress.fraction()
-                    } else {
-                        s.progress.fraction()
+            // Transfers must not change the height of the bottom panel.
+            let downloading = !thread && s.running("download");
+            let saved = if !thread && !downloading {
+                s.chat
+                    .download_notice(std::time::Instant::now())
+                    .and_then(|(id, remain)| {
+                        ctx.request_repaint_after(remain);
+                        s.chat.downloads.get(&id).is_some().then_some(id)
                     })
-                    .desired_height(3.),
+            } else {
+                None
+            };
+            let mut transfer_clicked = false;
+            if s.running(lane) || downloading {
+                let fraction = if downloading {
+                    s.saving.fraction()
+                } else if thread {
+                    s.thread_progress.fraction()
+                } else {
+                    s.progress.fraction()
+                };
+                let start = ui.cursor().left_top() - vec2(0., 6.);
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        start,
+                        vec2(ui.available_width() * fraction.clamp(0., 1.), 3.),
+                    ),
+                    2,
+                    acc_color(),
                 );
-            }
-            if !thread && s.running("download") {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.add(
-                        ProgressBar::new(s.saving.fraction())
-                            .desired_width(140.)
-                            .show_percentage(),
-                    );
-                    if ui.add(button(t("Отмена", "Cancel"))).clicked() {
-                        s.cancel_download()
-                    }
-                });
-            }
-            if !thread && let Some((id, remain)) = s.chat.download_notice(std::time::Instant::now())
-            {
-                ctx.request_repaint_after(remain);
-                ui.horizontal(|ui| {
-                    if s.chat.downloads.get(&id).is_some() {
-                        ui.label(small(t("Скачано", "Downloaded")));
-                        if ui
-                            .add(button(t("Открыть папку", "Show in folder")))
-                            .clicked()
-                        {
-                            s.reveal(&id)
-                        }
-                    } else {
-                        s.chat.saved_file = None
-                    }
-                    if ui.add(button("×")).clicked() {
-                        s.chat.saved_file = None
-                    }
-                });
             }
             if let Some(id) = s.chat.drafts.1.get(&ch).cloned() {
                 let (r, _) =
@@ -3370,21 +3561,53 @@ impl App {
                                         ui.close()
                                     }
                                 };
-                                let options = tool(
-                                    ui,
-                                    if scheduled && width > 295. {
-                                        "calendar-clock"
-                                    } else {
-                                        "ellipsis"
-                                    },
-                                    t("Время отправки и редактор", "Send options and editor"),
-                                    36.,
-                                );
-                                let open = options.clicked()
+                                let options = if downloading {
+                                    let pct = (s.saving.fraction() * 100.).round();
+                                    let button = tool(
+                                        ui,
+                                        "x",
+                                        &format!(
+                                            "{} · {pct}% · {}",
+                                            t("Скачивание", "Downloading"),
+                                            t("Отменить", "Cancel")
+                                        ),
+                                        36.,
+                                    );
+                                    ui.painter().circle_stroke(
+                                        button.rect.center(),
+                                        14.,
+                                        Stroke::new(1.5_f32, acc_color()),
+                                    );
+                                    button
+                                } else if saved.is_some() {
+                                    tool(
+                                        ui,
+                                        "folder-open",
+                                        t("Скачано · Открыть папку", "Downloaded · Show in folder"),
+                                        36.,
+                                    )
+                                } else {
+                                    tool(
+                                        ui,
+                                        if scheduled && width > 295. {
+                                            "calendar-clock"
+                                        } else {
+                                            "ellipsis"
+                                        },
+                                        t("Время отправки и редактор", "Send options and editor"),
+                                        36.,
+                                    )
+                                };
+                                transfer_clicked =
+                                    (downloading || saved.is_some()) && options.clicked();
+                                let open = options.clicked() && !transfer_clicked
                                     || r.secondary_clicked()
                                     || options.secondary_clicked();
                                 Popup::menu(&options)
-                                    .open_memory(open.then_some(SetOpenCommand::Bool(true)))
+                                    .open_memory(
+                                        (open || transfer_clicked)
+                                            .then_some(SetOpenCommand::Bool(open)),
+                                    )
                                     .show(menu);
                                 r.on_hover_text(tip);
                                 if width >= 285. {
@@ -3416,6 +3639,14 @@ impl App {
                         },
                     );
                 });
+            if transfer_clicked {
+                if downloading {
+                    s.cancel_download()
+                } else if let Some(id) = saved {
+                    s.reveal(&id);
+                    s.chat.saved_file = None;
+                }
+            }
             focus = false;
             if queue {
                 s.show_queue(root);
@@ -3798,6 +4029,128 @@ mod tests {
             }
         }
         IS_LIGHT.set(false)
+    }
+    #[test]
+    fn post_selection_survives_right_click() {
+        let ctx = Context::default();
+        let app = App::new(&ctx, false);
+        selection_scenario(&ctx, &app.state.chat, "Раз два три", 7, 4, "два", false);
+    }
+    #[test]
+    fn post_selection_multiline_and_double_click() {
+        let ctx = Context::default();
+        let app = App::new(&ctx, false);
+        selection_scenario(
+            &ctx,
+            &app.state.chat,
+            "Это текст\nещё один",
+            4,
+            13,
+            "текст\nещё",
+            false,
+        );
+        let ctx = Context::default();
+        let app = App::new(&ctx, false);
+        selection_scenario(&ctx, &app.state.chat, "Раз два три", 5, 5, "два", true);
+    }
+    fn selection_scenario(
+        ctx: &Context,
+        chat: &Chat,
+        text: &str,
+        origin: usize,
+        tip: usize,
+        want: &str,
+        double: bool,
+    ) {
+        let post = post(5);
+        let mut start = Pos2::ZERO;
+        let mut end = Pos2::ZERO;
+        let mut click = Pos2::ZERO;
+        let mut copy_at = Pos2::ZERO;
+        for i in 0..13 {
+            let pos = match i {
+                1 | 2 => end,
+                3 | 4 => start,
+                10.. => copy_at,
+                _ => click,
+            };
+            let mut events = vec![Event::PointerMoved(pos)];
+            if matches!(i, 2 | 4 | 6 | 7 | 11 | 12) || double && matches!(i, 1 | 3) {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: if matches!(i, 6 | 7) {
+                        PointerButton::Secondary
+                    } else {
+                        PointerButton::Primary
+                    },
+                    pressed: if double {
+                        matches!(i, 1 | 3 | 6 | 11)
+                    } else {
+                        matches!(i, 2 | 6 | 11)
+                    },
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            if matches!(i, 5 | 8) {
+                events.push(Event::Copy);
+            }
+            let out = ctx.run(
+                RawInput {
+                    time: Some(i as f64 * 0.08),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let galley =
+                            ui.painter()
+                                .layout_no_wrap(text.into(), font(16.), txt_color());
+                        let label = Label::new(galley.clone())
+                            .selectable(true)
+                            .sense(Sense::click_and_drag());
+                        let r = message_label(ui, label, "test", chat, &post);
+                        let point = |index| {
+                            r.rect.min
+                                + galley
+                                    .pos_from_cursor(egui::text::CCursor::new(index))
+                                    .center()
+                                    .to_vec2()
+                        };
+                        start = point(tip);
+                        end = point(origin);
+                        click = point(5);
+                        r.context_menu(|ui| {
+                            ui.set_width(226.);
+                            assert!(
+                                copy_fragment(ui, post_key("other", chat, &post), Lang(false))
+                                    .is_none()
+                            );
+                            if let Some(row) =
+                                copy_fragment(ui, post_key("test", chat, &post), Lang(false))
+                            {
+                                copy_at = row.rect.center();
+                            }
+                        });
+                    });
+                },
+            );
+            if matches!(i, 5..=9) {
+                let fill = ctx.style().visuals.selection.bg_fill;
+                assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text()==text &&
+                    t.galley.rows.iter().any(|row|row.visuals.mesh.vertices.iter().any(|v|v.color==fill)))),"missing highlight at frame {i}");
+            }
+            if matches!(i, 5 | 8 | 12) {
+                let copied = out.platform_output.commands.iter().find_map(|op| {
+                    if let OutputCommand::CopyText(v) = op {
+                        Some(v.as_str())
+                    } else {
+                        None
+                    }
+                });
+                assert_eq!(copied, Some(want), "frame {i}");
+            }
+        }
+        assert!(selected_fragment(ctx, post_key("test", chat, &post)).is_none());
     }
     #[test]
     fn code_strip_copy_preserves_source() {

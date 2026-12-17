@@ -1,15 +1,10 @@
 //! Directory search shares the chat column, never the active panel's job or results.
 use super::*;
 pub(super) fn field(ui: &mut Ui, s: &mut Controller, l: Lang, focus: &mut bool) {
-    let r = kit::search(
-        ui,
-        &mut s.chat.filter,
-        if ui.available_width() < 196. {
-            l.t("Поиск", "Search")
-        } else {
-            l.t("Поиск    Ctrl+K", "Search    Ctrl+K")
-        },
-    );
+    let r = kit::search(ui, &mut s.chat.filter, l.t("Поиск", "Search"));
+    if r.rect.width() >= 170. && s.chat.filter.is_empty() && !r.has_focus() {
+        kit::keycap(ui, r.rect.right_center() - vec2(8., 0.), "Ctrl+K");
+    }
     qa_rect(ui, s, "qa_lookup", r.rect);
     if std::mem::take(&mut s.chat.list_focus) | std::mem::take(&mut s.chat.lookup.focus) {
         r.request_focus();

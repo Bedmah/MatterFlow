@@ -37,7 +37,7 @@ pub(crate) struct Native {
     settings_page: usize,
     focus: bool,
     media: media::Media,
-    wall: wallpaper::Cache,
+    pub(super) wall: wallpaper::Cache,
     uploads: uploads::Uploads,
     data: egui::util::IdTypeMap,
     epoch: u64,

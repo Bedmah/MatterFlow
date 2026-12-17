@@ -36,9 +36,12 @@ pub struct Prefs {
     pub chat_setup: HashSet<String>,
     pub setup_stamp: String,
     pub interface_zoom: i32,
+    pub channel_notice: HashMap<String, String>,
+    pub animations: bool,
     pub deferred_folders: bool,
     pub setup_skip: bool,
     pub link_cards: bool,
+    pub wheel_zoom: bool,
     pub list_width: f32,
     pub order: Vec<Page>,
     migrated: bool,
@@ -120,9 +123,12 @@ impl Default for Prefs {
             chat_setup: HashSet::new(),
             setup_stamp: String::new(),
             interface_zoom: 100,
+            channel_notice: HashMap::new(),
+            animations: true,
             deferred_folders: false,
             setup_skip: false,
             link_cards: true,
+            wheel_zoom: false,
             list_width: 0.,
             order: vec![],
             migrated: false,
@@ -802,17 +808,14 @@ fn service_tab(
         Sense::click_and_drag(),
     );
     let p = ui.painter();
-    if active || out.hovered() {
-        p.rect_filled(
-            r,
-            9,
-            if active {
-                selected_color()
-            } else {
-                field_color()
-            },
-        );
-    }
+    motion::selection(
+        ui,
+        out.id.with(label),
+        r.shrink2(vec2(0., 2.)),
+        9,
+        active,
+        out.hovered(),
+    );
     if out.has_focus() {
         p.rect_stroke(r, 9, Stroke::new(1_f32, acc_color()), StrokeKind::Inside);
     }
@@ -895,7 +898,16 @@ impl App {
         } else {
             d.page
         };
-
+        let team = if d.page == Page::Mattermost {
+            self.wall.community(s)
+        } else {
+            d.natives
+                .get(&d.page)
+                .and_then(|n| n.wall.community(&n.state))
+        }
+        .map(str::to_owned);
+        let community = team.is_some();
+        let mut open_channel = false;
         TopBottomPanel::top("services")
             .exact_height(height)
             .frame(
@@ -1102,7 +1114,15 @@ impl App {
                                 side,
                             );
                             qa_rect(ui, s, "qa_support", b.rect);
-                            if b.clicked() {
+                            if community {
+                                Popup::menu(&b).show(|ui| {
+                                    ui.set_width(
+                                        310_f32
+                                            .min((ui.ctx().content_rect().width() - 40.).max(200.)),
+                                    );
+                                    open_channel = super::support::support(ui, lang);
+                                });
+                            } else if b.clicked() {
                                 ui.ctx()
                                     .open_url(egui::OpenUrl::new_tab(super::settings::SUPPORT_URL));
                             }
@@ -1123,7 +1143,12 @@ impl App {
                                     quick = true;
                                     ui.close()
                                 }
-                                super::support::developer(ui, lang);
+                                if community {
+                                    ui.separator();
+                                    open_channel = super::support::support(ui, lang);
+                                } else {
+                                    super::support::developer(ui, lang);
+                                }
                             });
                         }
                         if quick {
@@ -1204,7 +1229,12 @@ impl App {
                 pop = Some(*p)
             }
         }
-
+        if open_channel
+            && let Some(team) = team
+            && let Some(native) = d.controller_mut(s, d.page)
+        {
+            super::support::open_channel(native, &team, ctx)
+        }
         if d.cfg.shortcuts
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D))
         {
@@ -1562,7 +1592,7 @@ impl App {
                     (4, t("О приложении", "About")),
                 ] {
                     let current = tab == i || i == 0 && tab == 1;
-                    let b = ui.selectable_label(current, RichText::new(label).size(15.));
+                    let b = kit::tab(ui, label, current);
                     qa_rect(
                         ui,
                         s,
@@ -1616,8 +1646,10 @@ if wide||!d.details{
   let(r,b)=kit::line(ui,57.);
   if selected{ui.painter().rect_filled(r,10,selected_color());}
   icons::logo_service(ui,r.left_center()+vec2(23.,0.),web,false);
-  truncated(ui,r.left_center()+vec2(47.,-10.),&label,semibold(15.),txt_color(),r.width()-65.);
-  truncated(ui,r.left_center()+vec2(47.,11.),status,font(13.),dim_color(),r.width()-65.);
+  let room=r.width()-if wide{60.}else{76.};
+  truncated(ui,r.left_center()+vec2(47.,-10.),&label,semibold(15.),txt_color(),room);
+  let live=if web{d.webs.get(&p).is_some_and(|w|w.phase==Phase::Ready)}else{d.controller(s,p).is_some_and(|v|!v.paused&&v.chat.online)};
+  truncated(ui,r.left_center()+vec2(47.,11.),status,font(13.),if live{ok_color()}else{dim_color()},room);
   if !wide{mark(ui,r.right_center()-vec2(10.,0.),"chevron-right",15.,dim_color())}
   qa_rect(ui,s,match p{Page::Express=>"qa_ex_settings",Page::Instance(_)=>"qa_ex_second",Page::Native(_)=>"qa_mm_second",_=>"qa_mm_settings"},b.rect);
   if b.on_hover_text(d.label(p)).clicked(){target=Some(p)}
@@ -1929,6 +1961,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                     kit::section(ui, t("Окно и запуск", "Window and startup"));
                     self.desktop.general(ui, language, s.isolated);
                     kit::section(ui, t("Оформление и язык", "Appearance and language"));
+                    motion::setting(ui, language, &mut d.cfg.animations);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(t("Панель сервисов", "Service bar"));
                         for (i, name) in [
@@ -1983,6 +2016,19 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                         t("Ссылки на сообщения как цитаты", "Message links as quotes"),
                         "",
                         &mut d.cfg.link_cards,
+                    );
+                    kit::setting(
+                        ui,
+                        "image",
+                        t(
+                            "Масштабировать фото колёсиком",
+                            "Zoom photos with the mouse wheel",
+                        ),
+                        t(
+                            "Без Ctrl. Для перелистывания используйте стрелки",
+                            "Without Ctrl. Use the arrow keys to browse",
+                        ),
+                        &mut d.cfg.wheel_zoom,
                     );
                     ui.label(small(t(
                         "Войдите в Mattermost, чтобы настроить папки, ответы и реакции.",
@@ -2197,6 +2243,8 @@ mod tests {
         let mut cfg = old.cfg;
         cfg.chat_setup.insert("scope_a".into());
         cfg.flat_dms.insert("scope_a".into());
+        assert!(!cfg.wheel_zoom);
+        cfg.wheel_zoom = true;
         cfg.link_cards = false;
         cfg.list_width = 319.5;
         cfg.names = 0;
@@ -2209,6 +2257,7 @@ mod tests {
         );
         assert_eq!(again.cfg.names, 0);
         assert!(again.cfg.chat_setup.contains("scope_a") && again.cfg.flat_dms.contains("scope_a"));
+        assert!(again.cfg.wheel_zoom);
         assert!(!again.cfg.chat_setup.contains("scope_b") && !again.cfg.link_cards);
         assert_eq!(again.cfg.list_width, 319.5);
         assert_eq!(again.cfg.text_size, 19);

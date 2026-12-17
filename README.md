@@ -6,11 +6,11 @@
 <p><strong>Mattermost и eXpress в одном окне для Windows</strong></p>
 <p>Переключайтесь между рабочими аккаунтами во вкладках.<br>
 Нужны два чата одновременно? Вынесите один из них на второй монитор.</p>
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.4/MatterFlow-0.1.4-Setup-x64.exe"><img src="Docs/download-ru.svg" alt="Скачать для Windows x64"></a></p>
-<p><strong>0.1.4 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.4">Что нового</a> · <a href="LICENSE">MIT</a> · <a href="Docs/README.en.md">English</a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru.svg" alt="Скачать для Windows x64"></a></p>
+<p><strong>0.1.5 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5">Что нового</a> · <a href="LICENSE">MIT</a> · <a href="Docs/README.en.md">English</a></p>
 </div>
 
-**Новое в 0.1.4** · Ответы в обсуждениях больше не перекрывают заголовок и поле ввода. Для индикатора «печатает…» выделена отдельная строка. Масштаб подстраивается под размер окна с сохранением вашей настройки.
+**Новое в 0.1.5** · Отметьте чат прочитанным через правую кнопку мыши или скопируйте только выделенную часть сообщения. В «Удобствах» можно включить масштабирование фотографий колёсиком. Один установщик обновляет и обычную версию, и версию с локальным оформлением.
 
 ## Что можно делать в MatterFlow
 
@@ -33,7 +33,7 @@
 
 Для eXpress нужен WebView2 Runtime. Mattermost работает без него.
 
-<p><strong>Перед установкой.</strong> Установщик и приложение пока без цифровой подписи. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.4/SHA256SUMS.txt">Контрольные суммы SHA-256</a> · <a href="Docs/COMPATIBILITY_MATRIX.md">Ограничения Beta</a></p>
+<p><strong>Перед установкой.</strong> Установщик и приложение пока без цифровой подписи. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt">Контрольные суммы SHA-256</a> · <a href="Docs/COMPATIBILITY_MATRIX.md">Ограничения Beta</a></p>
 
 <details>
 <summary>Обновления и документация</summary>

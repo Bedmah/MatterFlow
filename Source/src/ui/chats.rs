@@ -726,6 +726,7 @@ impl App {
                 ui.add_space(4.);
                 let mut open = None;
                 let mut action = None;
+                let mut mark_read = None;
                 let mut edit = None;
                 let mut profile = None;
                 let c = &s.chat;
@@ -988,6 +989,15 @@ impl App {
                                     );
                                 }
                                 r.context_menu(|ui| {
+                                    ui.set_width(
+                                        234_f32
+                                            .min((ui.ctx().content_rect().width() - 28.).max(156.)),
+                                    );
+                                    ui.spacing_mut().item_spacing.y = 2.;
+                                    if read_menu(ui, l, c, ch) {
+                                        mark_read = Some(ch.id.clone());
+                                        ui.close();
+                                    }
                                     if let Some(fav) = cats.iter().find(|v| v.kind == "favorites") {
                                         let yes = fav.channel_ids.contains(&ch.id);
                                         let target = if yes {
@@ -1003,26 +1013,37 @@ impl App {
                                             Some(fav)
                                         };
                                         if let Some(target) = target
-                                            && ui
-                                                .button(if yes {
+                                            && kit::command(
+                                                ui,
+                                                if yes { "star-off" } else { "star" },
+                                                if yes {
                                                     t("Убрать из избранного", "Unfavorite")
                                                 } else {
                                                     t("В избранное", "Favorite")
-                                                })
-                                                .clicked()
+                                                },
+                                                false,
+                                                false,
+                                            )
+                                            .clicked()
                                         {
                                             action = Some(c.extra.moved(&ch.id, &target.id, None));
                                             ui.close()
                                         }
                                     }
-                                    ui.menu_button(t("Переместить", "Move to"), |ui| {
-                                        for cat in cats.iter().filter(|v| allowed(v, ch)) {
-                                            if ui.button(category_title(l, cat)).clicked() {
-                                                action = Some(c.extra.moved(&ch.id, &cat.id, None));
-                                                ui.close()
+                                    kit::submenu(
+                                        ui,
+                                        "folder-open",
+                                        t("Переместить", "Move to"),
+                                        |ui| {
+                                            for cat in cats.iter().filter(|v| allowed(v, ch)) {
+                                                if ui.button(category_title(l, cat)).clicked() {
+                                                    action =
+                                                        Some(c.extra.moved(&ch.id, &cat.id, None));
+                                                    ui.close()
+                                                }
                                             }
-                                        }
-                                    });
+                                        },
+                                    );
                                     if let Some(a) = leave_menu(ui, c, ch, l) {
                                         action = Some(a);
                                     }
@@ -1168,11 +1189,39 @@ impl App {
                     s.chat.extra.folder_partial = false;
                     s.chat.extra.category = Some(cat)
                 }
+                if let Some(id) = mark_read {
+                    s.read_chat(&id);
+                }
                 if let Some(cmd) = action {
                     s.command(cmd)
                 }
             });
     }
+}
+pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &Channel) -> bool {
+    let pending = c.unread_count(ch) > 0
+        || c.extra
+            .unread_topics()
+            .any(|t| t.post.as_ref().is_some_and(|p| p.channel_id == ch.id))
+        || (ch.id == c.current && c.navigator.counts() != (0, 0));
+    if !pending {
+        return false;
+    }
+    let button = kit::command(
+        ui,
+        "check-check",
+        l.t("Прочитал", "Mark as read"),
+        false,
+        false,
+    )
+    .on_hover_text(l.t(
+        "Прочитать чат и его непрочитанные обсуждения",
+        "Mark this chat and its unread threads as read",
+    ));
+    #[cfg(any(test, feature = "lab"))]
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new("qa_sidebar_read"), button.rect));
+    button.clicked()
 }
 // Reserve the right edge for the divider: list items, DnD and the scroll
 // thumb must never compete for the same pointer press.
@@ -1263,7 +1312,7 @@ pub(super) fn grip(
         ui.ctx().request_repaint();
     }
     let hot = b.hovered() || dragging || b.is_pointer_button_down_on();
-    let glow = ui.ctx().animate_bool_with_time(id.with("grip"), hot, 0.10);
+    let glow = motion::level(ui.ctx(), id.with("grip"), hot, true);
     let px = scale.round().max(1.) / scale;
     ui.painter().rect_filled(
         place(
@@ -1377,17 +1426,26 @@ pub(super) fn leave_menu(
     l: Lang,
 ) -> Option<Command> {
     let t = |a, b| l.t(a, b);
-    ui.set_width(234.);
+    ui.set_width(
+        ui.available_width()
+            .max(234.)
+            .min((ui.ctx().content_rect().width() - 28.).max(156.)),
+    );
     choices::notifications(ui, c, ch, l, true);
     if matches!(ch.kind.as_str(), "G" | "D") {
         let peer = ch.peer(&c.me.id);
-        if ui
-            .button(t("Скрыть из списка", "Hide from list"))
-            .on_hover_text(t(
-                "Новое сообщение может вернуть чат в список",
-                "A new post can bring this conversation back",
-            ))
-            .clicked()
+        if kit::command(
+            ui,
+            "eye-off",
+            t("Скрыть из списка", "Hide from list"),
+            false,
+            false,
+        )
+        .on_hover_text(t(
+            "Новое сообщение может вернуть чат в список",
+            "A new post can bring this conversation back",
+        ))
+        .clicked()
         {
             ui.close();
             return Some(Command::Preference(

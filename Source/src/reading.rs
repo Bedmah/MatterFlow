@@ -39,11 +39,111 @@ impl Chat {
 pub(super) struct Reading {
     pub opened: Option<Snapshot>,
     pub loaded: bool,
+    pub fetching: Option<Snapshot>,
+    pub fetched: Option<Snapshot>,
     pub last: Option<Snapshot>,
+    pub acknowledged: Option<Instant>,
     attempts: u8,
     retry: Option<Instant>,
 }
+pub(super) struct ManualRead {
+    team: String,
+    stamp: Snapshot,
+    threads: Vec<(String, i64)>,
+}
 impl Controller {
+    /// Explicit sidebar command. Do not select the room or replace an automatic /view.
+    pub fn read_chat(&mut self, id: &str) {
+        let c = &mut self.chat;
+        if self.paused
+            || self.api.is_none()
+            || c.pending_reads.iter().any(|r| r.stamp.channel == id)
+        {
+            return;
+        }
+        let Some(stamp) = c.activity(id) else { return };
+        let mut threads = Vec::new();
+        if c.extra.crt {
+            for t in c.extra.unread_topics().filter(|t| {
+                t.post.as_ref().is_some_and(|p| p.channel_id == id) && t.last_reply_at > 0
+            }) {
+                threads.push((t.id.clone(), t.last_reply_at));
+            }
+            threads.sort_unstable();
+            threads.dedup();
+        }
+        c.pending_reads.push_back(ManualRead {
+            team: c.team.clone(),
+            stamp,
+            threads,
+        });
+        self.run_manual_read()
+    }
+    fn run_manual_read(&mut self) {
+        if self.running("sidebar-read") {
+            return;
+        }
+        let Some(a) = self.api.clone() else { return };
+        let uid = self.chat.me.id.clone();
+        while let Some(item) = self.chat.pending_reads.pop_front() {
+            if item.team != self.chat.team || !self.chat.members.contains_key(&item.stamp.channel) {
+                continue;
+            }
+            self.run("sidebar-read", async move {
+                let id = &item.stamp.channel;
+                let result = match a
+                    .command(&item.team, &uid, &Command::ReadChannels(vec![id.clone()]))
+                    .await
+                {
+                    Ok(_) => Ok(()),
+                    Err(Error::Missing | Error::Rejected(405)) => a.view_time(id).await.map(|_| ()),
+                    Err(e) => Err(e),
+                };
+                let mut threads = Ok(());
+                if result.is_ok() {
+                    for (root, at) in &item.threads {
+                        threads = a.read_thread(&item.team, root, *at).await;
+                        if threads.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Reply::ManualRead(item, result, threads))
+            });
+            break;
+        }
+    }
+    pub(super) fn finish_manual_read(
+        &mut self,
+        item: ManualRead,
+        result: Result<()>,
+        threads: Result<()>,
+    ) {
+        let stamp = item.stamp;
+        if item.team == self.chat.team {
+            if let Err(e) = result {
+                self.error("sidebar-read", e)
+            } else {
+                if self.chat.current == stamp.channel && self.chat.epoch == stamp.epoch {
+                    self.chat.navigator.read_through(stamp.at, threads.is_ok());
+                    if self.chat.extra.unread <= stamp.at {
+                        self.chat.extra.unread = 0;
+                    }
+                }
+                if !item.threads.is_empty() {
+                    self.tracked();
+                }
+                self.viewed(stamp, Ok(None));
+                if let Err(e) = threads {
+                    self.error("sidebar-read", e)
+                }
+                self.list_at
+                    .get_or_insert(Instant::now() + Duration::from_millis(450));
+                self.ctx.request_repaint();
+            }
+        }
+        self.run_manual_read();
+    }
     pub fn began_reading(&mut self) {
         self.checkpoint();
         let c = &mut self.chat;
@@ -69,19 +169,32 @@ impl Controller {
         let Some(mut stamp) = c.activity(&c.current) else {
             return;
         };
-        let Some(last) = c.feed.posts.last() else {
-            return;
-        };
         let Some(ch) = c.active() else { return };
-        let required = if c.collapsed(ch) {
-            ch.last_root_post_at
-        } else {
+        let tail = c.feed.posts.last().map_or(0, |p| p.create_at);
+        // Presentation always separates replies outside flat DMs, including
+        // servers without CRT. A deleted tail can still own the server timestamp.
+        let required = if c.inline_channel(ch) {
             ch.last_post_at
+        } else {
+            ch.last_root_post_at
         };
-        if last.create_at < required {
+        let current_page = c.reading.fetched.as_ref().is_some_and(|page| {
+            page.channel == stamp.channel
+                && page.epoch == stamp.epoch
+                && page.at >= stamp.at
+                && page.total >= stamp.total
+                && page.roots >= stamp.roots
+        });
+        let covered = tail >= required && (required > 0 || stamp.at <= tail);
+        if !(current_page
+            || covered
+            || c.feed
+                .markers(None, c.inline_channel(ch))
+                .any(|at| at >= required.max(1)))
+        {
             return;
         }
-        stamp.at = stamp.at.max(last.create_at);
+        stamp.at = stamp.at.max(tail);
         // Do not mark new arrivals above a restored scroll position or after
         // a background load. /view cannot be backdated to a previous snapshot.
         if !bottom_seen
@@ -149,7 +262,7 @@ impl Controller {
             && channel.total_msg_count_root <= stamp.roots;
         // Only absorb what had been present at request time, even if the server
         // returned a later wall clock or a newer post arrived during the request.
-        if stamp.at >= m.last_viewed_at {
+        if latest || stamp.at >= m.last_viewed_at {
             m.msg_count = m.msg_count.max(stamp.total.min(channel.total_msg_count));
             m.msg_count_root = m
                 .msg_count_root
@@ -165,12 +278,14 @@ impl Controller {
                     *n = (*n - stamp.root_mentions).max(0)
                 }
             }
-            m.last_viewed_at = stamp.at;
+            m.last_viewed_at = m.last_viewed_at.max(stamp.at);
         }
         if same {
             self.receipts.viewed(&stamp.channel, stamp.at);
             self.chat.reading = Reading {
                 loaded: true,
+                fetched: self.chat.reading.fetched.take(),
+                acknowledged: Some(Instant::now()),
                 last: Some(stamp),
                 ..Default::default()
             };
@@ -309,6 +424,57 @@ mod tests {
         assert_eq!(s.chat.preview_post(&s.chat.channels[0]).unwrap().id, "A");
         s.chat.remove("room");
         assert!(s.chat.extra.snippets.is_empty());
+    }
+    #[test]
+    fn sidebar_manual_failure_and_concurrent_post() {
+        let mut s = session();
+        push(&mut s, item("one", 10, ""));
+        let stamp = s.chat.activity("room").unwrap();
+        let item_read = || ManualRead {
+            team: String::new(),
+            stamp: stamp.clone(),
+            threads: Vec::new(),
+        };
+        s.finish_manual_read(item_read(), Err(Error::Network), Ok(()));
+        assert_eq!(s.chat.unread_count(s.chat.active().unwrap()), 1);
+        push(&mut s, item("two", 11, ""));
+        s.finish_manual_read(item_read(), Ok(()), Ok(()));
+        assert_eq!(s.chat.unread_count(s.chat.active().unwrap()), 1);
+        assert_eq!(s.chat.members["room"].last_viewed_at, 10);
+    }
+    #[test]
+    fn deleted_tail_read_and_thread_scope() {
+        let mut s = session();
+        push(&mut s, item("first", 10, ""));
+        push(&mut s, item("removed", 12, ""));
+        s.chat.results.push(item("reply", 13, "first"));
+        s.live_event(Event::Deleted("room".into(), "removed".into()));
+        s.live_event(Event::Deleted("room".into(), "reply".into()));
+        assert_eq!(s.chat.feed.posts.len(), 1);
+        assert_eq!(s.chat.feed.markers(None, false).collect::<Vec<_>>(), [12]);
+        assert_eq!(
+            s.chat
+                .feed
+                .markers(Some("first"), false)
+                .collect::<Vec<_>>(),
+            [13]
+        );
+        assert_eq!(s.chat.feed.markers(None, true).count(), 2);
+        let before = Membership {
+            channel_id: "room".into(),
+            mention_count_root: Some(0),
+            ..Default::default()
+        };
+        let ack = s.chat.activity("room").unwrap();
+        s.viewed(ack, Ok(Some(13)));
+        s.apply(Reply::Channels(
+            String::new(),
+            s.chat.channels.clone(),
+            Some(vec![before]),
+        ));
+        assert_eq!(s.chat.unread_count(s.chat.active().unwrap()), 0);
+        push(&mut s, item("later", 14, ""));
+        assert_eq!(s.chat.unread_count(s.chat.active().unwrap()), 1);
     }
     #[test]
     fn sidebar_member_timeout_old_list_and_reconnect() {

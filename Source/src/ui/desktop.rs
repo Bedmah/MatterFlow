@@ -226,7 +226,78 @@ fn read() -> Options {
         .and_then(|v| serde_json::from_slice(&v).ok())
         .unwrap_or_default()
 }
+// Only the latest sender is cached, in memory, scoped to a native session.
+// No remote image paths are passed to Windows, even for webhook posts.
+struct NotificationFace {
+    key: (Page, u64, String, String, i64),
+    rx: std::sync::mpsc::Receiver<Option<ColorImage>>,
+    photo: Option<ColorImage>,
+    pending: bool,
+    job: tokio::task::JoinHandle<()>,
+}
+impl Drop for NotificationFace {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+fn sender_allowed(level: u8, locked: bool) -> bool {
+    level < 2 && !locked
+}
+
+struct BalloonIcon(HICON);
+impl Drop for BalloonIcon {
+    fn drop(&mut self) {
+        // SAFETY: this is only ever an owned CreateIcon result, never the tray icon.
+        unsafe {
+            DestroyIcon(self.0);
+        }
+    }
+}
+fn balloon_icon(img: &ColorImage) -> Option<BalloonIcon> {
+    const N: usize = 48;
+    let [w, h] = img.size;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut mask = [0u8; N * N / 8];
+    let mut bits = [0u8; N * N * 4];
+    let side = w.min(h);
+    for y in 0..N {
+        for x in 0..N {
+            let at = (N - 1 - y) * N + x;
+            let dx = 2 * x as i32 + 1 - N as i32;
+            let dy = 2 * y as i32 + 1 - N as i32;
+            if dx * dx + dy * dy > (N * N) as i32 {
+                mask[at / 8] |= 128 >> (at % 8);
+                continue;
+            }
+            let [r, g, b, a] =
+                img[((w - side) / 2 + x * side / N, (h - side) / 2 + y * side / N)].to_array();
+            bits[at * 4..at * 4 + 4].copy_from_slice(&[b, g, r, a]);
+        }
+    }
+    // SAFETY: 48 is DWORD-aligned for both the 1-bit AND and 32-bit BGRA masks.
+    let h = unsafe {
+        CreateIcon(
+            GetModuleHandleW(std::ptr::null()),
+            N as i32,
+            N as i32,
+            1,
+            32,
+            mask.as_ptr(),
+            bits.as_ptr(),
+        )
+    };
+    if h.is_null() {
+        None
+    } else {
+        Some(BalloonIcon(h))
+    }
+}
+
 pub(super) struct Desktop {
+    face: Option<NotificationFace>,
+    balloon: Option<BalloonIcon>,
     enabled: bool,
     ready: bool,
     opts: Options,
@@ -256,6 +327,8 @@ impl Desktop {
         Self {
             enabled,
             registered: false,
+            face: None,
+            balloon: None,
             switch: None,
             count: 0,
             queue: VecDeque::new(),
@@ -291,7 +364,11 @@ impl Desktop {
             return;
         }
         let old = &self.opts.services;
-        let flush = old.interface_zoom != cfg.interface_zoom
+        let flush = old.animations != cfg.animations
+            || old.interface_zoom != cfg.interface_zoom
+            || old.channel_notice != cfg.channel_notice
+            || old.wallpapers != cfg.wallpapers
+            || old.local_overlays != cfg.local_overlays
             || old
                 .accounts
                 .iter()
@@ -543,6 +620,20 @@ impl Desktop {
         }
         let mut restored = false;
         let level = dock.cfg.level(LOCKED.get());
+        if !sender_allowed(level, LOCKED.get())
+            || self.face.as_ref().is_some_and(|f| {
+                dock.controller(s, f.key.0).is_none_or(|v| {
+                    v.serial_session != f.key.1 || v.chat.dm_scope != f.key.2 || v.api.is_none()
+                })
+            })
+        {
+            self.face = None;
+            if self.balloon.is_some() {
+                self.dismiss_balloon();
+                self.balloon = None;
+                self.icon.hBalloonIcon = std::ptr::null_mut();
+            }
+        }
         if level > self.level {
             self.dismiss_balloon();
         }
@@ -864,6 +955,75 @@ impl Desktop {
             ctx.request_repaint_after(Duration::from_millis(650));
             return;
         }
+        let mut portrait = None;
+        if self.target.is_none()
+            && sender_allowed(level, LOCKED.get())
+            && let Some(Target::Native(p, rev, _, a)) = self.queue.front()
+            && let Some(owner) = dock.controller(s, *p)
+            && let Some(api) = owner.api.clone()
+            && let Some(user) = owner.chat.users.get(&a.user)
+            && !user.id.is_empty()
+            && !owner.chat.dm_scope.is_empty()
+        {
+            let key = (
+                *p,
+                *rev,
+                owner.chat.dm_scope.clone(),
+                user.id.clone(),
+                user.last_picture_update,
+            );
+            if self.face.as_ref().is_none_or(|f| f.key != key) {
+                let media_key = MediaKey::Avatar(user.id.clone(), user.last_picture_update);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = ctx.clone();
+                let job = owner.rt.handle().spawn(async move {
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(3), api.media(&media_key)).await;
+                    let image = match result {
+                        Ok(Ok(bytes)) => tokio::task::spawn_blocking(move || {
+                            media::decode(&media_key, bytes)?
+                                .into_iter()
+                                .next()
+                                .map(|(img, _)| img)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        _ => None,
+                    };
+                    if tx.send(image).is_ok() {
+                        repaint.request_repaint();
+                    }
+                });
+                self.face = Some(NotificationFace {
+                    key,
+                    rx,
+                    photo: None,
+                    pending: true,
+                    job,
+                });
+            }
+            if let Some(f) = &mut self.face {
+                if f.pending {
+                    match f.rx.try_recv() {
+                        Ok(img) => {
+                            f.photo = img;
+                            f.pending = false;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => f.pending = false,
+                        Err(_) => {
+                            if let Some(delay) =
+                                Duration::from_millis(320).checked_sub(a.enqueued.elapsed())
+                            {
+                                ctx.request_repaint_after(delay);
+                                return;
+                            }
+                        }
+                    }
+                }
+                portrait = f.photo.as_ref().and_then(balloon_icon);
+            }
+        }
         if self.target.is_none()
             && let Some(t) = self.queue.pop_front()
         {
@@ -884,7 +1044,17 @@ impl Desktop {
             }
             self.icon = active;
             self.icon.uFlags = NIF_INFO;
-            self.icon.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
+            self.balloon = portrait;
+            self.icon.hBalloonIcon = self
+                .balloon
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |icon| icon.0);
+            let mode = if self.balloon.is_some() {
+                NIIF_USER | NIIF_LARGE_ICON
+            } else {
+                NIIF_INFO
+            };
+            self.icon.dwInfoFlags = mode | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
             let source = match &t {
                 Target::Web(p, ..) | Target::Native(p, ..) => tray::profile_label(dock, *p),
                 _ => "Mattermost".to_owned(),
@@ -1519,6 +1689,17 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&d.cfg).unwrap()).unwrap();
             assert_eq!(restored.level(false), old.unwrap_or(0));
             assert_eq!(restored.level(true), old.unwrap_or(0).max(2));
+        }
+    }
+    #[test]
+    fn native_portrait_is_private_and_owned() {
+        for level in 0..=3 {
+            assert!(!sender_allowed(level, true));
+            assert_eq!(sender_allowed(level, false), level < 2);
+        }
+        let photo = ColorImage::filled([71, 43], Color32::RED);
+        for _ in 0..64 {
+            assert!(balloon_icon(&photo).is_some());
         }
     }
     #[test]

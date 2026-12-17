@@ -21,6 +21,37 @@ pub fn scroll(ctx: &Context, id: impl std::hash::Hash, reserve: f32) -> ScrollAr
         .auto_shrink([false, true])
         .max_height((ctx.content_rect().height() - reserve).max(64.))
 }
+pub fn tab(ui: &mut Ui, label: &str, current: bool) -> Response {
+    // Reserve the same space in both states, including when the row wraps.
+    let g = ui.painter().layout_no_wrap(
+        label.into(),
+        semibold(14.),
+        if current { acc_color() } else { dim_color() },
+    );
+    let (r, b) = ui.allocate_exact_size(vec2(g.size().x + 22., 36.), Sense::click());
+    if b.hovered() || b.has_focus() {
+        ui.painter()
+            .rect_filled(r, 8, acc_color().gamma_multiply(0.08));
+    }
+    let k = motion::level(ui.ctx(), b.id.with(label), current, false);
+    if k > 0. {
+        let at = r.center_bottom() - vec2(0., 2.);
+        ui.painter().rect_filled(
+            Rect::from_center_size(at, vec2(g.size().x * (0.5 + 0.5 * k), 3.)),
+            2,
+            acc_color().gamma_multiply(k),
+        );
+    }
+    ui.painter().galley_with_override_text_color(
+        r.center() - g.size() * 0.5 - vec2(0., 1.),
+        g,
+        motion::mix(dim_color(), acc_color(), k),
+    );
+    b.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), current, label)
+    });
+    b.on_hover_cursor(CursorIcon::PointingHand)
+}
 pub fn section(ui: &mut Ui, name: &str) {
     ui.add_space(8.);
     ui.label(title(name, 14.).color(acc_color()));
@@ -50,7 +81,8 @@ pub fn heading(ui: &mut Ui, l: Lang, name: &str, back: bool) -> (bool, bool) {
 pub fn line(ui: &mut Ui, h: f32) -> (Rect, Response) {
     let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     if b.hovered() || b.has_focus() {
-        ui.painter().rect_filled(r, 8, field_color());
+        ui.painter()
+            .rect_filled(r, 8, acc_color().gamma_multiply(0.10));
     }
     (r, b.on_hover_cursor(CursorIcon::PointingHand))
 }
@@ -58,41 +90,117 @@ pub fn tile(ui: &Ui, at: Pos2, ico: &str) {
     ui.painter().rect_filled(
         Rect::from_center_size(at, Vec2::splat(28.)),
         8,
-        selected_color(),
+        acc_color().gamma_multiply(0.11),
     );
     mark(ui, at, ico, 17., acc_color());
 }
 pub fn row(ui: &mut Ui, ico: &str, name: &str, detail: &str) -> Response {
-    let (r, b) = line(ui, ROW);
-    tile(ui, r.left_center() + vec2(19., 0.), ico);
-    let label = ui
-        .painter()
-        .layout_no_wrap(detail.into(), font(13.), dim_color());
-    let len = label.size().x.min(r.width() * 0.4);
+    let available = (ui.available_width() - 78.).max(1.);
+    let detail_width = if detail.is_empty() {
+        0.
+    } else {
+        ui.painter()
+            .layout_no_wrap(detail.into(), font(13.), dim_color())
+            .size()
+            .x
+    };
+    let stack = detail_width > 0.
+        && ui
+            .painter()
+            .layout_no_wrap(name.into(), font(15.), txt_color())
+            .size()
+            .x
+            + detail_width
+            + 12.
+            > available;
+    let (r, b) = line(
+        ui,
+        if stack {
+            54.
+        } else if detail.is_empty() {
+            36.
+        } else {
+            ROW
+        },
+    );
+    tile(ui, r.left_center() + vec2(20., 0.), ico);
+    let at = r.left_center() + vec2(46., 0.);
     truncated(
         ui,
-        r.left_center() + vec2(46., 0.),
+        at - vec2(0., if stack { 10. } else { 0. }),
         name,
         font(15.),
         txt_color(),
-        r.width() - 82. - len,
+        if stack || detail.is_empty() {
+            available
+        } else {
+            available - detail_width - 10.
+        },
     );
-    truncated(
-        ui,
-        r.right_center() - vec2(32. + len, 0.),
-        detail,
-        font(13.),
-        dim_color(),
-        len,
-    );
+    if !detail.is_empty() {
+        truncated(
+            ui,
+            if stack {
+                at + vec2(0., 10.)
+            } else {
+                r.right_center() - vec2(32. + detail_width, 0.)
+            },
+            detail,
+            font(13.),
+            dim_color(),
+            if stack { available } else { detail_width },
+        );
+    }
     mark(
         ui,
-        r.right_center() - vec2(12., 0.),
+        r.right_center() - vec2(14., 0.),
         "chevron-right",
         16.,
         dim_color(),
     );
-    b.on_hover_text(name)
+    b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    if stack {
+        b.on_hover_text(format!("{name} · {detail}"))
+    } else {
+        b.on_hover_text(name)
+    }
+}
+/// A keyboard hint, anchored at its right edge. Never consumes input.
+pub fn keycap(ui: &Ui, right: Pos2, key: &str) -> f32 {
+    let g = ui
+        .painter()
+        .layout_no_wrap(key.into(), semibold(12.), dim_color());
+    let width = g.size().x + 16.;
+    let r = Rect::from_center_size(right - vec2(width / 2., 0.), vec2(width, 22.));
+    ui.painter()
+        .rect_filled(r, 6, dim_color().gamma_multiply(0.06));
+    ui.painter().rect_stroke(
+        r,
+        6,
+        Stroke::new(1_f32, dim_color().gamma_multiply(0.32)),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(r.center() - g.size() * 0.5, g, dim_color());
+    width
+}
+pub fn shortcut(ui: &mut Ui, caption: &str, key: &str) {
+    let label = ui.painter().layout(
+        caption.into(),
+        font(15.),
+        txt_color(),
+        (ui.available_width() - 122.).max(48.),
+    );
+    let (r, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), (label.size().y + 10.).max(36.)),
+        Sense::hover(),
+    );
+    ui.painter().galley(
+        r.left_center() + vec2(4., -label.size().y / 2.),
+        label,
+        txt_color(),
+    );
+    keycap(ui, r.right_center() - vec2(4., 0.), key);
 }
 pub fn person(ui: &mut Ui, name: &str, sub: &str, key: &str, selected: bool) -> Response {
     let (r, b) = line(ui, 54.);
@@ -125,67 +233,44 @@ pub fn person(ui: &mut Ui, name: &str, sub: &str, key: &str, selected: bool) -> 
     );
     b.on_hover_text(name)
 }
-fn track(ui: &Ui, at: Pos2, on: bool) {
-    let color = if on {
-        BLUE
-    } else if IS_LIGHT.get() {
+fn track(ui: &Ui, id: Id, at: Pos2, on: bool) {
+    let k = motion::level(ui.ctx(), id.with("knob"), on, false);
+    let off = if IS_LIGHT.get() {
         Color32::from_gray(138)
     } else {
         Color32::from_rgb(83, 101, 122)
     };
+    let color = motion::mix(off, BLUE, k);
     ui.painter()
         .rect_filled(Rect::from_center_size(at, vec2(36., 21.)), 11, color);
-    ui.painter().circle_filled(
-        at + vec2(if on { 7.5 } else { -7.5 }, 0.),
-        8.,
-        Color32::WHITE,
-    );
+    ui.painter()
+        .circle_filled(at + vec2(15. * k - 7.5, 0.), 8., Color32::WHITE);
 }
 pub fn toggle(ui: &mut Ui, v: &mut bool, name: &str) -> Response {
-    toggle_label(ui, v, name, false)
-}
-pub(super) fn wrapped_toggle(ui: &mut Ui, v: &mut bool, name: &str) -> Response {
-    toggle_label(ui, v, name, true)
-}
-fn toggle_label(ui: &mut Ui, v: &mut bool, name: &str, wrap: bool) -> Response {
-    let label = wrap.then(|| {
-        ui.painter().layout(
-            name.to_owned(),
-            font(15.),
-            txt_color(),
-            (ui.available_width() - 56.).max(60.),
-        )
-    });
-    let height = label.as_ref().map_or(36., |g| (g.size().y + 10.).max(36.));
-    let (r, mut b) = line(ui, height);
+    let label = ui.painter().layout(
+        name.into(),
+        font(15.),
+        txt_color(),
+        (ui.available_width() - 56.).max(40.),
+    );
+    let (r, mut b) = line(ui, (label.size().y + 10.).max(36.));
     if b.clicked() {
         *v = !*v;
         b.mark_changed()
     }
     b.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *v, name));
-    track(ui, r.right_center() - vec2(22., 0.), *v);
-    if let Some(g) = label {
-        ui.painter().galley(
-            r.left_center() + vec2(4., -g.size().y * 0.5),
-            g,
-            txt_color(),
-        );
-        b
-    } else {
-        truncated(
-            ui,
-            r.left_center() + vec2(4., 0.),
-            name,
-            font(15.),
-            txt_color(),
-            r.width() - 54.,
-        );
-        b.on_hover_text(name)
-    }
+    track(ui, b.id.with(name), r.right_center() - vec2(22., 0.), *v);
+    ui.painter().galley(
+        r.left_center() + vec2(4., -label.size().y / 2.),
+        label,
+        txt_color(),
+    );
+    b
 }
+pub(super) use toggle as wrapped_toggle;
 pub fn switch(ui: &mut Ui, on: bool) -> Response {
     let (r, b) = ui.allocate_exact_size(vec2(38., 32.), Sense::click());
-    track(ui, r.center(), on);
+    track(ui, b.id, r.center(), on);
     b.on_hover_cursor(CursorIcon::PointingHand)
 }
 pub fn check(ui: &Ui, at: Pos2, v: bool) {
@@ -264,11 +349,12 @@ pub fn loading(ui: &mut Ui, label: &str) {
 pub fn choice(ui: &mut Ui, selected: bool, label: &str) -> Response {
     let (r, b) = line(ui, 32.);
     let at = r.left_center() + vec2(13., 0.);
-    let color = if selected { acc_color() } else { dim_color() };
+    let k = motion::level(ui.ctx(), b.id.with(label), selected, false);
+    let color = motion::mix(dim_color(), acc_color(), k);
     ui.painter()
         .circle_stroke(at, 9., Stroke::new(1.6_f32, color));
-    if selected {
-        ui.painter().circle_filled(at, 5., color);
+    if k > 0. {
+        ui.painter().circle_filled(at, 5. * k, color);
     }
     truncated(
         ui,
@@ -285,44 +371,62 @@ pub fn choice(ui: &mut Ui, selected: bool, label: &str) -> Response {
 }
 
 pub fn submenu(ui: &mut Ui, ico: &str, label: &str, show: impl FnOnce(&mut Ui)) {
-    let b = command(ui, ico, label, false, false);
-    mark(
-        ui,
-        b.rect.right_center() - vec2(12., 0.),
-        "chevron-right",
-        15.,
-        dim_color(),
-    );
+    let b = action(ui, ico, label, false, "chevron-right");
     egui::containers::menu::SubMenu::new().show(ui, &b, show);
 }
 pub fn command(ui: &mut Ui, ico: &str, label: &str, danger: bool, checked: bool) -> Response {
-    let (r, b) = line(ui, 33.);
-    mark(
-        ui,
-        r.left_center() + vec2(16., 0.),
-        ico,
-        17.,
-        if danger { bad_color() } else { dim_color() },
+    action(ui, ico, label, danger, if checked { "check" } else { "" })
+}
+fn action(ui: &mut Ui, ico: &str, label: &str, danger: bool, tail: &str) -> Response {
+    let (r, b) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::click());
+    let b = b.on_hover_cursor(CursorIcon::PointingHand);
+    let checked = tail == "check";
+    let k = motion::level(
+        ui.ctx(),
+        b.id.with(("menu", ico)),
+        b.hovered() || b.has_focus(),
+        true,
     );
+    if checked || k > 0. {
+        ui.painter().rect_filled(
+            r,
+            8,
+            acc_color().gamma_multiply(if checked { 0.08 + 0.05 * k } else { 0.1 * k }),
+        );
+    }
+    let ink = if danger {
+        bad_color()
+    } else if checked || b.hovered() {
+        acc_color()
+    } else {
+        dim_color()
+    };
+    mark(ui, r.left_center() + vec2(16., 0.), ico, 17., ink);
+    let width = (r.width() - if tail.is_empty() { 42. } else { 64. }).max(1.);
     truncated(
         ui,
-        r.left_center() + vec2(35., 0.),
+        r.left_center() + vec2(36., 0.),
         label,
         font(14.),
         if danger { bad_color() } else { txt_color() },
-        (r.width() - if checked { 62. } else { 38. }).max(1.),
+        width,
     );
-    if checked {
-        mark(
-            ui,
-            r.right_center() - vec2(14., 0.),
-            "check",
-            16.,
-            acc_color(),
-        )
+    if !tail.is_empty() {
+        mark(ui, r.right_center() - vec2(14., 0.), tail, 16., ink);
     }
     b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    b
+    if b.hovered()
+        && ui
+            .painter()
+            .layout_no_wrap(label.into(), font(14.), txt_color())
+            .size()
+            .x
+            > width
+    {
+        b.on_hover_text(label)
+    } else {
+        b
+    }
 }
 pub fn setting(ui: &mut Ui, ico: &str, label: &str, sub: &str, value: &mut bool) -> Response {
     let w = (ui.available_width() - 88.).max(40.);
@@ -337,11 +441,69 @@ pub fn setting(ui: &mut Ui, ico: &str, label: &str, sub: &str, value: &mut bool)
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
     let pos = r.left_center() + vec2(34., -h * 0.5);
     mark(ui, r.left_center() + vec2(14., 0.), ico, 18., acc_color());
-    track(ui, r.right_center() - vec2(22., 0.), *value);
+    track(
+        ui,
+        resp.id.with(label),
+        r.right_center() - vec2(22., 0.),
+        *value,
+    );
     if let Some(b) = b {
         ui.painter()
             .galley(pos + vec2(0., a.size().y + 2.), b, dim_color());
     }
     ui.painter().galley(pos, a, txt_color());
     resp
+}
+
+#[cfg(test)]
+mod polish_tests {
+    use super::*;
+    #[test]
+    fn narrow_rows_expand_and_tabs_do_not_move_on_selection() {
+        let ctx = Context::default();
+        theme(&ctx);
+        for light in [false, true] {
+            IS_LIGHT.set(light);
+            palette(&ctx, light);
+            for scale in [1., 1.25, 1.5, 2.] {
+                ctx.set_pixels_per_point(scale);
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 690.))),
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.scope_builder(
+                            UiBuilder::new()
+                                .max_rect(Rect::from_min_size(ui.cursor().min, vec2(224., 560.))),
+                            |ui| {
+                                assert!((ui.available_width() - 224.).abs() < 1.);
+                                let mut on = false;
+                                let a = toggle(
+                                    ui,
+                                    &mut on,
+                                    "Получать уведомления о новых сообщениях в обсуждениях",
+                                )
+                                .rect;
+                                assert!(a.height() > 40.);
+                                let b = row(ui, "bell", "Уведомления и звуки", "Mattermost").rect;
+                                assert!(
+                                    b.height() > ROW && b.top() >= a.bottom(),
+                                    "scale {scale} a {a:?} b {b:?}"
+                                );
+                                let inactive = tab(ui, "Уведомления", false).rect;
+                                let active = tab(ui, "Уведомления", true).rect;
+                                assert_eq!(inactive.size(), active.size());
+                                assert!(active.left() >= a.left() && active.right() <= a.right());
+                                let select = command(ui, "check", "Выбрать", false, false).rect;
+                                let selected = command(ui, "check", "Выбрать", false, true).rect;
+                                assert_eq!(select.size(), selected.size());
+                            },
+                        );
+                    });
+                });
+            }
+        }
+        IS_LIGHT.set(false);
+    }
 }

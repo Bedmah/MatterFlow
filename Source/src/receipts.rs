@@ -827,6 +827,18 @@ impl Controller {
         let posts = if thread { &c.results } else { &c.feed.posts };
         let Some(first) = indices.first().and_then(|i| posts.get(*i)) else {
             self.receipts.visibility[thread as usize].clear();
+            if !thread
+                && focused
+                && bottom
+                && posts.is_empty()
+                && c.extra.viewer.is_none()
+                && !c.lookup.active
+                && matches!(c.panel, Panel::Closed | Panel::Thread(_))
+                && c.desk.page == Shelf::Chat
+                && c.active().is_some_and(|ch| c.unread_summary(ch).0 > 0)
+            {
+                self.mark_read(true);
+            }
             return;
         };
         let ch = first.channel_id.clone();
@@ -992,8 +1004,18 @@ impl Controller {
         if let Some((team, id)) = read_thread {
             let a = api.clone();
             self.run("readthread", async move {
-                a.read_thread(&team, &id, tail).await?;
-                Ok(Reply::Checked)
+                // The read cursor is idempotent. A transient failure must not
+                // leave the thread badge stuck until the next incoming post.
+                let mut result = a.read_thread(&team, &id, tail).await;
+                for delay in [1, 4, 15] {
+                    if !matches!(result,Err(e) if e.uncertain()) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(delay)).await;
+                    result = a.read_thread(&team, &id, tail).await;
+                }
+                result?;
+                Ok(Reply::Work(WorkReply::ReadAll(team)))
             });
         }
         if send {

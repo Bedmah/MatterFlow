@@ -16,7 +16,7 @@ cargo deny check advisories licenses
 cargo build --release --locked --no-default-features --bin matterflow
 ```
 
-Для локальной сборки установщика 0.1.4 из каталога Source выполните в PowerShell
+Для локальной сборки установщика 0.1.5 из каталога Source выполните в PowerShell
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToString("N"))

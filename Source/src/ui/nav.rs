@@ -219,13 +219,22 @@ fn row_info(c: &Chat, ch: &Channel, fav: bool) -> (u16, i64) {
     )
 }
 pub(super) fn badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool) -> f32 {
+    draw_badge(ui, pos, n, mention, muted, false)
+}
+fn draw_badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool, rail: bool) -> f32 {
     if n <= 0 && !mention {
         return 0.;
     }
     let label = format!(
         "{}{}",
-        if mention { "@" } else { "" },
-        if n > 999 {
+        if mention && (!rail || n <= 0) {
+            "@"
+        } else {
+            ""
+        },
+        if rail && n > 99 {
+            "99+".into()
+        } else if n > 999 {
             "999+".into()
         } else if n > 0 {
             n.to_string()
@@ -242,11 +251,11 @@ pub(super) fn badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool) -> f
         rect,
         9,
         if mention {
-            Color32::from_rgb(188, 71, 91)
+            Color32::from_rgb(173, 51, 77)
         } else if muted {
-            Color32::from_rgb(101, 119, 135)
+            Color32::from_rgb(82, 102, 122)
         } else {
-            Color32::from_rgb(30, 119, 193)
+            Color32::from_rgb(26, 99, 175)
         },
     );
     ui.painter()
@@ -860,7 +869,10 @@ fn move_menu(
     cmd: &mut Option<Command>,
     new_folder: &mut Option<Category>,
 ) {
-    ui.menu_button(
+    ui.separator();
+    kit::submenu(
+        ui,
+        "folder-open",
         l.t("Переместить в папку", "Move to folder"),
         |ui| {
             ScrollArea::vertical().max_height(290.).show(ui, |ui| {
@@ -874,17 +886,27 @@ fn move_menu(
         },
     );
     if let Some(reset) = unfile(c, ids)
-        && ui
-            .button(l.t("Убрать из папки", "Remove from folder"))
-            .clicked()
+        && kit::command(
+            ui,
+            "x",
+            l.t("Убрать из папки", "Remove from folder"),
+            false,
+            false,
+        )
+        .clicked()
     {
         *cmd = Some(reset);
         ui.close();
     }
     if !ids.is_empty()
-        && ui
-            .button(l.t("Создать папку с выбранными…", "New folder with selection…"))
-            .clicked()
+        && kit::command(
+            ui,
+            "plus",
+            l.t("Создать папку с выбранными…", "New folder with selection…"),
+            false,
+            false,
+        )
+        .clicked()
     {
         *new_folder = Some(Category {
             channel_ids: ids.to_vec(),
@@ -893,7 +915,9 @@ fn move_menu(
         ui.close();
     }
     if !p.smart.is_empty() {
-        ui.menu_button(
+        kit::submenu(
+            ui,
+            "list-filter",
             l.t("Добавить в фильтр", "Include in filter"),
             |ui| {
                 ScrollArea::vertical().max_height(280.).show(ui, |ui| {
@@ -1529,7 +1553,11 @@ fn row(
     let x = r.left() + 62.;
     let end = r.right() - 14.;
     let y = mid - 10.;
-    let clock = time(c.row_time(ch));
+    let mut clock = time(c.row_time(ch));
+    // Keep the full year in the existing date tooltip.
+    if clock.len() == 10 && clock.is_ascii() && clock.as_bytes()[5] == b'.' {
+        clock.replace_range(6..8, "");
+    }
     let clock_rect = ui.painter().text(
         pos2(end, y),
         Align2::RIGHT_CENTER,
@@ -1685,6 +1713,7 @@ impl App {
         }
         let mut visible_chats = Vec::new();
         let mut unread_root = None;
+        let mut mark_read = None;
         let mut transfer = None;
         let mut new_folder = None;
         let mut new_person = None;
@@ -1883,8 +1912,7 @@ impl App {
                 if let Some(g) = payload.as_ref() {
                     let p = ctx
                         .layer_painter(LayerId::new(Order::Tooltip, Id::new("folder-new-target")));
-                    let mix =
-                        ctx.animate_bool_with_time(Id::new("folder-create-glow"), over_new, 0.12);
+                    let mix = motion::level(ctx, Id::new("folder-create-glow"), over_new, false);
                     p.rect_filled(target_rect, 10, field_color());
                     p.rect_filled(
                         target_rect,
@@ -2041,22 +2069,22 @@ impl App {
                             } else {
                                 dim_color()
                             };
-                            if active || hover {
-                                ui.painter().rect_filled(
-                                    r.shrink2(vec2(4., 2.)),
-                                    9,
-                                    if active {
-                                        selected_color()
-                                    } else {
-                                        field_color()
-                                    },
-                                );
-                            }
-                            let at = r.center() - vec2(0., if narrow { 0. } else { 8. });
+                            motion::selection(ui, b.id, r.shrink2(vec2(4., 2.)), 9, active, hover);
+                            let count = f.unread > 0 || f.mentioned;
+                            let at = r.center()
+                                + if narrow {
+                                    if count { vec2(-4., 5.) } else { Vec2::ZERO }
+                                } else {
+                                    vec2(0., -7.)
+                                };
                             icon(ui, m, c, *p.icons.get(&f.key).unwrap_or(&f.icon), at, fg);
                             if !narrow {
                                 let mut job = egui::text::LayoutJob::simple_singleline(
-                                    f.title.clone(),
+                                    if f.key == "unread" {
+                                        t("Новые", "Unread").to_owned()
+                                    } else {
+                                        f.title.clone()
+                                    },
                                     font(11.5),
                                     fg,
                                 );
@@ -2066,12 +2094,13 @@ impl App {
                                 let g = ui.fonts_mut(|f| f.layout_job(job));
                                 ui.painter().galley(at + vec2(-g.size().x / 2., 12.), g, fg);
                             }
-                            badge(
+                            draw_badge(
                                 ui,
-                                pos2(r.right() - 3., r.top() + 12.),
+                                pos2(r.right() - 3., r.top() + 10.),
                                 f.unread,
                                 f.mentioned,
                                 false,
+                                true,
                             );
                             if f.key == "unread" {
                                 qa_rect(ui, s, "qa_unread", r)
@@ -2101,7 +2130,7 @@ impl App {
                             let here = can_drop
                                 && b.contains_pointer()
                                 && pos.is_some_and(|v| clip.contains(v));
-                            let glow = ctx.animate_bool_with_time(b.id.with("drop"), here, 0.12);
+                            let glow = motion::level(ctx, b.id.with("drop"), here, false);
                             if glow > 0. {
                                 ui.painter().rect_filled(
                                     r.shrink(3.),
@@ -2644,7 +2673,7 @@ if !focused{nav.list_drag=None;}
                         chats::divider(ui, &mut cfg.list_width, w, false);
                     }
                     ui.spacing_mut().item_spacing.y = 2.;
-                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), if avatar {32.} else {44.}),Layout::left_to_right(Align::Center),|ui| {
                         ui.add_space(if avatar { 12. } else { 5. });
                         if tool(
                             ui,
@@ -2759,6 +2788,7 @@ if !focused{nav.list_drag=None;}
                                     .map(|ch| ch.id.clone())
                                     .collect();
                                 ui.menu_button(t("Действия", "Actions"), |ui| {
+                                    ui.set_width(276_f32.min((ui.ctx().content_rect().width()-28.).max(156.)));
                                     move_menu(ui, l, &s.chat, p, &ids, &mut cmd, &mut new_folder)
                                 });
                                 if tool(ui, "x", t("Отмена", "Cancel"), 26.).clicked() {
@@ -2953,6 +2983,9 @@ if !focused{nav.list_drag=None;}
                                     }
                                 }
                                 b.context_menu(|ui| {
+                                    ui.set_width(276_f32.min((ui.ctx().content_rect().width()-28.).max(156.)));
+                                    ui.spacing_mut().item_spacing.y=2.;
+                                    if chats::read_menu(ui,l,c,ch){mark_read=Some(ch.id.clone());ui.close();}
                                     let fav=c.extra.categories.iter().find(|a|a.kind=="favorites");
                                     let on_server=p.server_pins.contains(&ch.id);
                                     let legacy=p.pins.contains(&ch.id);
@@ -2966,8 +2999,7 @@ if !focused{nav.list_drag=None;}
                                         else {p.pin(&ch.id)}
                                         ui.close()
                                     }
-                                    if ui
-                                        .button(t("Выбрать  ·  Ctrl", "Select  ·  Ctrl"))
+                                    if kit::command(ui,"check",t("Выбрать  ·  Ctrl", "Select  ·  Ctrl"),false,nav.selected.contains(&ch.id))
                                         .clicked()
                                     {
                                         toggle(&mut nav.selected, &ch.id);
@@ -2975,16 +3007,12 @@ if !focused{nav.list_drag=None;}
                                         ui.close()
                                     }
                                     if let Some(dest)=fav.filter(|_|legacy)
-                                        && ui.button(t("Перенести в избранное Mattermost","Move to Mattermost Favorites")).clicked(){
+                                        && kit::command(ui,"star",t("Перенести в избранное Mattermost","Move to Mattermost Favorites"),false,false).clicked(){
                                         cmd=Some(c.extra.moved(&ch.id,&dest.id,None));ui.close()
                                     }
                                     move_menu(ui, l, c, p, &group, &mut cmd, &mut new_folder);
                                     if let Some(smart) = p.smart.iter_mut().find(|a| a.id == f.key)
-                                        && ui
-                                            .button(t(
-                                                "Исключить из фильтра",
-                                                "Exclude from filter",
-                                            ))
+                                        && kit::command(ui,"list-filter",t("Исключить из фильтра","Exclude from filter"),false,false)
                                             .clicked()
                                     {
                                         for id in &group {
@@ -2995,7 +3023,7 @@ if !focused{nav.list_drag=None;}
                                     }
 
                                     if let Some(u) = ch.peer(&c.me.id)
-                                        && ui.button(t("Профиль", "Profile")).clicked()
+                                        && kit::command(ui,"users-round",t("Профиль", "Profile"),false,false).clicked()
                                     {
                                         profile = Some(u.to_string());
                                         ui.close()
@@ -3033,6 +3061,9 @@ if !focused{nav.list_drag=None;}
                 }
                 self.focus = true;
             }
+        }
+        if let Some(id) = mark_read {
+            s.read_chat(&id);
         }
         if let Some(root) = unread_root {
             s.thread(root);

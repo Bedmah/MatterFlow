@@ -429,7 +429,27 @@ impl App {
                                     if active {
                                         rich::highlight(&mut body.job, &c.thread_ui.query)
                                     }
-                                    let r = ui.label(body.job.clone());
+                                    let r = feed::message_label(
+                                        ui,
+                                        Label::new(body.job.clone()).wrap(),
+                                        base,
+                                        c,
+                                        p,
+                                    );
+                                    Popup::context_menu(&r)
+                                        .gap(16.)
+                                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                                        .show(|ui| {
+                                            feed::menu(
+                                                ui,
+                                                c,
+                                                base,
+                                                p,
+                                                l,
+                                                &mut action,
+                                                &mut self.media,
+                                            )
+                                        });
                                     rich::paint(ui, &r, &body, &mut self.media, &c.extra.emoji);
                                     if let Some(link) = rich::link_at(ui, &r, &body) {
                                         action = Some(feed::Action::Link(link))
@@ -731,17 +751,14 @@ impl App {
                                         Sense::click(),
                                     )
                                     .on_hover_cursor(CursorIcon::PointingHand);
-                                if *active || b.hovered() {
-                                    ui.painter().rect_filled(
-                                        r.shrink2(vec2(5., 1.)),
-                                        8,
-                                        if *active {
-                                            selected_color()
-                                        } else {
-                                            field_color()
-                                        },
-                                    );
-                                }
+                                motion::selection(
+                                    ui,
+                                    b.id,
+                                    r.shrink2(vec2(5., 1.)),
+                                    8,
+                                    *active,
+                                    b.hovered(),
+                                );
                                 let x = r.left() + 15.;
                                 let end = r.right() - 14.;
                                 let y = r.top() + 17.;

@@ -866,8 +866,13 @@ impl App {
                                     Some((&mut self.media, &c.extra.emoji, &status.emoji)),
                                 );
                             }
-                            let contact_button =
-                                ui.add(button(t("Копировать контакт", "Copy contact")));
+                            let contact_button = kit::command(
+                                ui,
+                                "copy",
+                                t("Копировать контакт", "Copy contact"),
+                                false,
+                                false,
+                            );
                             if cfg!(feature = "lab") {
                                 ui.ctx().data_mut(|d| {
                                     d.insert_temp(Id::new("qa_contact"), contact_button.rect)
@@ -879,9 +884,14 @@ impl App {
                                 l,
                             );
                             if id == &c.me.id {
-                                if ui
-                                    .add(button(t("Сменить фото…", "Change picture…")))
-                                    .clicked()
+                                if kit::command(
+                                    ui,
+                                    "image",
+                                    t("Сменить фото…", "Change picture…"),
+                                    false,
+                                    false,
+                                )
+                                .clicked()
                                 {
                                     action = Some(Action::Photo)
                                 }
@@ -983,10 +993,21 @@ impl App {
                     Panel::People | Panel::Info => {
                         let info = matches!(panel, Panel::Info);
                         if info && let Some(ch) = c.active() {
+                            ui.label(title(ch.title(&c.me.id, &c.users), 17.));
+                            if !ch.header.trim().is_empty() {
+                                ui.label(&ch.header);
+                            }
+                            if !ch.purpose.trim().is_empty() {
+                                ui.label(small(&ch.purpose));
+                            }
+                            ui.add_space(4.);
+                            ui.separator();
                             choices::notifications(ui, c, ch, l, false);
-                            ui.label(title(ch.title(&c.me.id, &c.users), 16.));
-                            ui.label(&ch.header);
-                            ui.label(small(&ch.purpose));
+                            if kit::row(ui, "pin", t("Закреплённые сообщения", "Pinned posts"), "")
+                                .clicked()
+                            {
+                                action = Some(Action::Pins);
+                            }
                             if c.extra.plugins.iter().any(|p| p == "com.mattermost.calls") {
                                 ui.separator();
                                 ui.horizontal_wrapped(|ui| {
@@ -1048,19 +1069,21 @@ impl App {
                                 }
                                 ui.separator();
                             }
-                            if ui
-                                .add(button(t("Закреплённые сообщения", "Pinned posts")))
-                                .clicked()
-                            {
-                                action = Some(Action::Pins)
-                            }
                             if !matches!(ch.kind.as_str(), "D" | "G") {
-                                ui.menu_button(
+                                kit::submenu(
+                                    ui,
+                                    "log-out",
                                     t("Выйти из канала…", "Leave channel…"),
                                     |ui| {
-                                        if ui
-                                            .button(t("Подтвердить выход", "Confirm leave"))
-                                            .clicked()
+                                        ui.set_width(222.);
+                                        if kit::command(
+                                            ui,
+                                            "log-out",
+                                            t("Подтвердить выход", "Confirm leave"),
+                                            true,
+                                            false,
+                                        )
+                                        .clicked()
                                         {
                                             action = Some(Action::Call(Command::Join(
                                                 ch.id.clone(),
@@ -1072,8 +1095,8 @@ impl App {
                                     },
                                 );
                             }
-                            ui.label(title(t("Участники", "Members"), 15.));
                             ui.separator();
+                            kit::section(ui, t("Участники", "Members"));
                         }
                         if !info
                             && c.extra.group.len() >= 2
@@ -1449,14 +1472,15 @@ impl App {
                                         );
                                     }
                                     if !b.job.text.is_empty() {
-                                        let r = ui.add(
-                                            Label::new(b.job.clone())
-                                                .wrap()
-                                                .selectable(true)
-                                                .sense(Sense::click_and_drag()),
+                                        let r = feed::message_label(
+                                            ui,
+                                            Label::new(b.job.clone()).wrap(),
+                                            base,
+                                            c,
+                                            p,
                                         );
                                         rich::paint(ui, &r, &b, &mut self.media, &c.extra.emoji);
-                                        r.context_menu(|ui| {
+                                        Popup::context_menu(&r).gap(16.).show(|ui| {
                                             feed::menu(
                                                 ui,
                                                 c,

@@ -76,10 +76,14 @@ struct Rules {
 }
 impl Rules {
     fn matched(&self, p: &Post) -> bool {
-        if self.known.contains(&p.id) || self.direct {
+        // Mattermost counts ordinary direct messages as mentions for notifications.
+        // Navigation needs an explicit personal mention in a direct conversation.
+        if !self.direct && self.known.contains(&p.id) {
             return true;
         }
-        if let Some(raw) = p.props.get("mentions") {
+        if !self.direct
+            && let Some(raw) = p.props.get("mentions")
+        {
             let ids = if let Some(s) = raw.as_str() {
                 serde_json::from_str::<Vec<String>>(s).ok()
             } else {
@@ -98,8 +102,10 @@ impl Rules {
                     if !skip
                         && names(&s).iter().any(|(_, n)| {
                             n == &self.login
-                                || self.groups.contains(n)
-                                || self.wide && matches!(n.as_str(), "channel" | "all" | "here")
+                                || !self.direct && self.groups.contains(n)
+                                || !self.direct
+                                    && self.wide
+                                    && matches!(n.as_str(), "channel" | "all" | "here")
                         }) =>
                 {
                     return true;
@@ -136,6 +142,15 @@ impl Navigator {
         targets.retain(|t| !self.seen.contains(&t.id) && ids.insert(t.id.clone()));
         self.pane.extend(targets);
         self.pane.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    }
+    pub(super) fn read_through(&mut self, at: i64, threads: bool) {
+        self.pane.retain(|entry| {
+            if entry.at > at || !threads && !entry.root.is_empty() {
+                return true;
+            }
+            self.seen.insert(entry.id.clone());
+            false
+        });
     }
     pub(super) fn remove(&mut self, id: &str) {
         self.pane.retain(|p| p.id != id);
@@ -228,11 +243,24 @@ impl Controller {
         }
         let thread =
             !p.root_id.is_empty() && self.chat.active().is_some_and(|ch| self.chat.collapsed(ch));
+        let direct = self.chat.active().is_some_and(|ch| ch.kind == "D");
         let nav = &mut self.chat.navigator;
         if nav.channel != p.channel_id || p.create_at <= nav.snapshot {
             return;
         }
-        let mention = self.chat.extra.mention.as_ref() == Some(&p.id);
+        let mention = if direct {
+            Rules {
+                me: String::new(),
+                login: self.chat.me.username.to_lowercase(),
+                wide: false,
+                groups: HashSet::new(),
+                known: HashSet::new(),
+                direct: true,
+            }
+            .matched(p)
+        } else {
+            self.chat.extra.mention.as_ref() == Some(&p.id)
+        };
         if !thread || mention {
             nav.merge(vec![Target::new(p, thread, mention)])
         }
@@ -275,7 +303,11 @@ impl Controller {
                     && m.notify_props["ignore_channel_mentions"] != "true"
             }) && c.me.notify_props["channel"] != "false",
             groups: nav.member.clone(),
-            known: nav.confirmed.iter().cloned().collect(),
+            known: if ch.kind == "D" {
+                HashSet::new()
+            } else {
+                nav.confirmed.iter().cloned().collect()
+            },
             direct: ch.kind == "D",
         };
         self.cancel("missed");
@@ -459,6 +491,18 @@ mod tests {
                 ..Default::default()
             }))
         }
+        let mut dm = Post {
+            id: "post".into(),
+            message: "hello".into(),
+            props: serde_json::json!({"mentions":["u"]}),
+            ..Default::default()
+        };
+        rules.known.insert(dm.id.clone());
+        rules.direct = true;
+        assert!(!rules.matched(&dm));
+        dm.message = "hello @me".into();
+        assert!(rules.matched(&dm));
+        rules.direct = false;
         rules.wide = true;
         assert!(rules.matched(&Post {
             message: "@channel".into(),
