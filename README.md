@@ -11,7 +11,7 @@
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Версия 0.1.5 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.1.5%20Beta-2264bd"></a>
 <img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20файлов&amp;color=187a68"></a></p>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
 
 <p><a href="CHANGELOG.md">Что нового</a> · <a href="#установка">Установка</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 </div>
