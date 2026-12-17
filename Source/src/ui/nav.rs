@@ -15,6 +15,8 @@ pub(super) struct Prefs {
     active: String,
     hidden: HashSet<String>,
     pins: HashSet<String>,
+    #[serde(skip)]
+    server_pins: HashSet<String>,
     icons: HashMap<String, usize>,
     sort_version: u8,
     pin_order: Vec<String>,
@@ -301,6 +303,7 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
         Folder::new("bots", names[3], 6),
         Folder::new("muted", l.t("Без звука", "Muted"), 15),
     ];
+    let mut dialogs = HashSet::new();
     let mut map = HashMap::with_capacity(c.channels.len());
     for (i, cat) in c.extra.categories.iter().enumerate() {
         let mut f = Folder::new(&cat.id, &category_title(l, cat), 9);
@@ -312,8 +315,8 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
                 f.icon = 9
             }
             "direct_messages" => {
-                f.title = l.t("Диалоги", "Dialogs").into();
-                f.icon = 3
+                dialogs.extend(cat.channel_ids.iter().map(String::as_str));
+                continue;
             }
             _ => {}
         }
@@ -340,6 +343,7 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
             }
         }
     }
+    let mut alerts = 0;
     let mut unique = HashSet::with_capacity(c.channels.len());
     for (i, ch) in c.channels.iter().enumerate() {
         if !unique.insert(ch.id.as_str()) {
@@ -360,10 +364,14 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
                     .server
                     .is_some_and(|j| c.extra.categories[j].kind == "custom")
             });
-        if filed {
+        let muted = b & 64 != 0;
+        if !muted && (n > 0 || threads.contains(ch.id.as_str())) {
+            alerts += 1
+        }
+        if filed && !muted {
             v[0].mentioned |= b & 32 != 0;
         }
-        let mut add = |k: usize| v[k].push(i, n, b & 32 != 0);
+        let mut add = |k: usize| v[k].push(i, if muted { 0 } else { n }, !muted && b & 32 != 0);
         if !filed {
             add(0);
         }
@@ -375,6 +383,10 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
                 add(k + 1)
             }
         }
+        // Union with the server dialog category, keeping each conversation once.
+        if ch.kind == "G" && dialogs.contains(ch.id.as_str()) {
+            add(3)
+        }
         for k in slots {
             add(*k)
         }
@@ -384,14 +396,34 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
             }
         }
     }
-    v[1].unread = v[1].items.len() as i64;
+    v[1].unread = alerts;
     v[0].unread = v[1].unread;
     v[1].mentioned = false;
     if c.extra.crt {
         let mut f = Folder::new("threads", l.t("Обсуждения", "Threads"), 8);
-        f.unread = c.thread_unread();
+        let muted_thread = |t: &matterflow::model::Thread| {
+            t.post.as_ref().is_some_and(|p| {
+                c.members.get(&p.channel_id).is_some_and(|m| {
+                    m.notify_props["mark_unread"] == "mention"
+                        || m.notify_props["desktop"] == "none"
+                })
+            })
+        };
+        f.unread = (c.thread_unread()
+            - c.extra
+                .tracked
+                .iter()
+                .filter(|t| {
+                    t.unread_replies > 0
+                        && muted_thread(t)
+                        && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
+                })
+                .count() as i64)
+            .max(0);
         f.mentioned = c.extra.tracked.iter().any(|t| {
-            t.unread_mentions > 0 && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
+            t.unread_mentions > 0
+                && !muted_thread(t)
+                && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
         });
         v.insert(1, f)
     }
@@ -550,6 +582,28 @@ fn toggle(set: &mut HashSet<String>, key: &str) {
 }
 impl Prefs {
     pub(super) fn migrate(&mut self, c: &Chat) {
+        // Keep legacy local pins until explicitly removed or confirmed by MM.
+        let favorites = c.extra.categories.iter().find(|f| f.kind == "favorites");
+        let ids = favorites.map_or(&[][..], |v| v.channel_ids.as_slice());
+        if ids.len() != self.server_pins.len()
+            || !ids.iter().all(|id| self.server_pins.contains(id))
+        {
+            self.server_pins = ids.iter().cloned().collect();
+            self.pins.retain(|id| !self.server_pins.contains(id));
+        }
+        if let Some(dm) = c
+            .extra
+            .categories
+            .iter()
+            .find(|f| f.kind == "direct_messages")
+        {
+            if self.active == dm.id {
+                self.active = "dm".into()
+            }
+            if self.enabled.remove(&dm.id) {
+                self.enabled.insert("dm".into());
+            }
+        }
         if self.sort_version != 0 {
             return;
         }
@@ -588,6 +642,9 @@ impl Prefs {
         }
         "recent"
     }
+    fn pinned(&self, id: &str) -> bool {
+        self.pins.contains(id) || self.server_pins.contains(id)
+    }
     fn pin(&mut self, id: &str) {
         self.pin_order.retain(|v| v != id);
         if !self.pins.remove(id) {
@@ -596,12 +653,10 @@ impl Prefs {
         }
     }
     pub(super) fn can_move(&self, key: &str, group: &[String], to: &str) -> bool {
-        let pinned = self.pins.contains(to);
+        let pinned = self.pinned(to);
         (pinned || self.mode(key) == "manual")
             && !group.is_empty()
-            && group
-                .iter()
-                .all(|id| id != to && self.pins.contains(id) == pinned)
+            && group.iter().all(|id| id != to && self.pinned(id) == pinned)
     }
     pub(super) fn move_rows(
         &mut self,
@@ -615,7 +670,7 @@ impl Prefs {
         if !self.can_move(key, group, to) {
             return;
         }
-        let pins = self.pins.contains(to);
+        let pins = self.pinned(to);
         let order = if pins {
             &mut self.pin_order
         } else {
@@ -623,7 +678,9 @@ impl Prefs {
         };
         for &i in ids {
             let id = &c.channels[i].id;
-            if self.pins.contains(id) == pins && !order.contains(id) {
+            if (self.pins.contains(id) || self.server_pins.contains(id)) == pins
+                && !order.contains(id)
+            {
                 order.push(id.clone())
             }
         }
@@ -687,7 +744,7 @@ pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, id
             )
         }),
     }
-    if !p.pins.is_empty() {
+    if !p.pins.is_empty() || !p.server_pins.is_empty() {
         let rank: HashMap<_, _> = p
             .pin_order
             .iter()
@@ -696,10 +753,7 @@ pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, id
             .collect();
         ids.sort_by_cached_key(|i| {
             let id = &c.channels[*i].id;
-            (
-                !p.pins.contains(id),
-                rank.get(id).copied().unwrap_or(usize::MAX),
-            )
+            (!p.pinned(id), rank.get(id).copied().unwrap_or(usize::MAX))
         })
     }
 }
@@ -1090,11 +1144,16 @@ fn reorder(
     ) {
         let item = order.remove(a);
         order.insert(b.min(order.len()), item);
-        let ids: Vec<_> = order
+        let mut ids: Vec<_> = order
             .iter()
             .filter(|v| v.server.is_some())
             .map(|v| v.key.clone())
             .collect();
+        for (i, cat) in c.extra.categories.iter().enumerate() {
+            if cat.kind == "direct_messages" {
+                ids.insert(i.min(ids.len()), cat.id.clone());
+            }
+        }
         if ids.iter().ne(c.extra.categories.iter().map(|a| &a.id)) {
             *cmd = Some(Command::Order(ids))
         }
@@ -1490,7 +1549,7 @@ fn row(
         }
     }
     let mut right = clock_rect.left() - 7.;
-    for (flag, key) in [(muted, "bell-off"), (p.pins.contains(&ch.id), "pin")] {
+    for (flag, key) in [(muted, "bell-off"), (p.pinned(&ch.id), "pin")] {
         if flag {
             right -= 16.;
             mark(ui, pos2(right + 7., y), key, 13., dim_color())
@@ -1515,8 +1574,9 @@ fn row(
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
     } else if let Some(post) = last {
         let value = post_snippet(s, post, l, cards);
-        if ch.kind != "D"
-            && let Some(u) = c.users.get(&post.user_id)
+        if !post.user_id.is_empty() && post.user_id == c.me.id {
+            format!("{} · {value}", l.t("Вы", "You"))
+        } else if let Some(u) = c.users.get(&post.user_id)
             && !u.title().is_empty()
         {
             format!("{} · {value}", u.title())
@@ -2310,7 +2370,7 @@ if nav.recommended {
                                             "Чаты с отключёнными уведомлениями",
                                             "Chats with muted alerts",
                                         ),
-                                        "dm" => t("Личные переписки", "One-to-one conversations"),
+                                        "dm" => t("Личные переписки и диалоги Mattermost", "Direct messages and Mattermost conversations"),
                                         "groups" => t("Групповые переписки", "Group conversations"),
                                         "channels" => t(
                                             "Открытые и закрытые каналы",
@@ -2893,22 +2953,17 @@ if !focused{nav.list_drag=None;}
                                     }
                                 }
                                 b.context_menu(|ui| {
-                                    let pin = kit::command(
-                                        ui,
-                                        "pin",
-                                        if p.pins.contains(&ch.id) {
-                                            t("Открепить", "Unpin")
-                                        } else {
-                                            t("Закрепить", "Pin")
-                                        },
-                                        false,
-                                        false,
-                                    );
-                                    #[cfg(feature = "lab")]
-                                    ui.ctx()
-                                        .data_mut(|d| d.insert_temp(Id::new("qa_pin"), pin.rect));
-                                    if pin.clicked() {
-                                        p.pin(&ch.id);
+                                    let fav=c.extra.categories.iter().find(|a|a.kind=="favorites");
+                                    let on_server=p.server_pins.contains(&ch.id);
+                                    let legacy=p.pins.contains(&ch.id);
+                                    let pin=kit::command(ui,"pin",if on_server{t("Открепить","Unpin")}else if legacy{t("Снять локальное закрепление","Remove local pin")}else if fav.is_some(){t("Закрепить в избранном","Pin to Favorites")}else{t("Закрепить локально","Pin locally")},false,false)
+                                        .on_hover_text(if fav.is_some() && !legacy { t("Переместить в избранное Mattermost или вернуть в основную категорию","Move to Mattermost Favorites or return to the default category") }else{t("Только на этом устройстве","On this device only")});
+                                    #[cfg(feature="lab")]
+                                    ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_pin"),pin.rect));
+                                    if pin.clicked(){
+                                        if on_server {cmd=unfile(c,std::slice::from_ref(&ch.id))}
+                                        else if let Some(dest)=fav.filter(|_|!legacy){cmd=Some(c.extra.moved(&ch.id,&dest.id,None))}
+                                        else {p.pin(&ch.id)}
                                         ui.close()
                                     }
                                     if ui
@@ -2919,31 +2974,9 @@ if !focused{nav.list_drag=None;}
                                         cfg.avatars = false;
                                         ui.close()
                                     }
-                                    if let Some(fav) =
-                                        c.extra.categories.iter().find(|a| a.kind == "favorites")
-                                    {
-                                        let yes = fav.channel_ids.contains(&ch.id);
-                                        let kind = if matches!(ch.kind.as_str(), "G" | "D") {
-                                            "direct_messages"
-                                        } else {
-                                            "channels"
-                                        };
-                                        if ui
-                                            .button(if yes {
-                                                t("Убрать из избранного", "Unfavorite")
-                                            } else {
-                                                t("В избранное", "Favorite")
-                                            })
-                                            .clicked()
-                                            && let Some(a) = if yes {
-                                                c.extra.categories.iter().find(|a| a.kind == kind)
-                                            } else {
-                                                Some(fav)
-                                            }
-                                        {
-                                            cmd = Some(c.extra.moved(&ch.id, &a.id, None));
-                                            ui.close()
-                                        }
+                                    if let Some(dest)=fav.filter(|_|legacy)
+                                        && ui.button(t("Перенести в избранное Mattermost","Move to Mattermost Favorites")).clicked(){
+                                        cmd=Some(c.extra.moved(&ch.id,&dest.id,None));ui.close()
                                     }
                                     move_menu(ui, l, c, p, &group, &mut cmd, &mut new_folder);
                                     if let Some(smart) = p.smart.iter_mut().find(|a| a.id == f.key)
@@ -3054,6 +3087,9 @@ impl State {
     }
 }
 #[cfg(test)]
+#[path = "activity_tests.rs"]
+mod activity_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -3125,6 +3161,65 @@ mod tests {
             },
         ];
         c
+    }
+    #[test]
+    fn merge_dialogs_and_keep_sort_payload() {
+        let mut c = chat();
+        c.channels[0].kind = "D".into();
+        c.extra.categories.insert(
+            1,
+            Category {
+                id: "dialogs".into(),
+                kind: "direct_messages".into(),
+                channel_ids: vec!["a".into(), "c".into()],
+                ..Default::default()
+            },
+        );
+        let mut p = Prefs {
+            active: "dialogs".into(),
+            ..Default::default()
+        };
+        p.migrate(&c);
+        assert_eq!(p.active, "dm");
+        let v = views(&c, Lang(false), &p);
+        assert_eq!(v.iter().find(|f| f.key == "dm").unwrap().items, [0, 2]);
+        let mut command = None;
+        reorder(&v, &c, &mut p, "y", "x", &mut command);
+        let Some(Command::Order(ids)) = command else {
+            panic!()
+        };
+        assert_eq!(ids, ["y", "dialogs", "x"]);
+    }
+    #[test]
+    fn muted_folder_and_server_pins() {
+        let mut c = chat();
+        c.members.get_mut("a").unwrap().notify_props = serde_json::json!({"desktop":"none"});
+        c.extra.categories.push(Category {
+            id: "dms".into(),
+            kind: "direct_messages".into(),
+            ..Default::default()
+        });
+        c.extra.categories.push(Category {
+            id: "fav".into(),
+            kind: "favorites".into(),
+            channel_ids: vec!["c".into()],
+            ..Default::default()
+        });
+        let mut p = Prefs::default();
+        p.migrate(&c);
+        let v = views(&c, Lang(false), &p);
+        assert!(!v.iter().any(|f| f.key == "dms"));
+        assert_eq!(v[1].items.len(), 3);
+        assert_eq!(v[1].unread, 2);
+        let x = v.iter().find(|f| f.key == "x").unwrap();
+        assert!(!x.mentioned);
+        assert_eq!(x.unread, 2);
+        let mut ids = vec![0, 1, 2];
+        sort_key("all", None, &c, &p, &mut ids);
+        assert_eq!(ids[0], 2);
+        c.extra.categories.last_mut().unwrap().channel_ids.clear();
+        p.migrate(&c);
+        assert!(!p.pinned("c"));
     }
     #[test]
     fn old_filter_choices_survive_until_explicit_cleanup() {

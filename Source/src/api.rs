@@ -100,6 +100,103 @@ pub fn normalize(address: &str) -> Result<String> {
     }
     Ok(u.as_str().trim_end_matches('/').into())
 }
+fn visible_profile_fields(fields: &[Value], values: &Value) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for field in fields.iter().take(128) {
+        let attrs = &field["attrs"];
+        if !matches!(
+            attrs["visibility"].as_str(),
+            None | Some("" | "always" | "when_set")
+        ) || field["delete_at"].as_i64().unwrap_or_default() != 0
+        {
+            continue;
+        }
+        let title = attrs["display_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| field["name"].as_str());
+        let (Some(key), Some(title)) = (field["id"].as_str(), title) else {
+            continue;
+        };
+        if key.is_empty() || title.trim().is_empty() {
+            continue;
+        }
+        let value = &values[key];
+        let options = attrs["options"].as_array();
+        let selection = matches!(
+            field["type"].as_str(),
+            Some("select" | "multiselect" | "multi_select" | "ranked" | "hierarchical")
+        );
+        let display = |raw: &Value| -> Option<String> {
+            let v = raw.as_str()?.trim();
+            if v.is_empty() {
+                return None;
+            }
+            let text = if selection {
+                options?.iter().find(|o|o["id"]==v && o["delete_at"].as_i64().unwrap_or_default()==0)?["name"].as_str()?
+            } else {
+                v
+            };
+            Some(text.chars().take(512).collect())
+        };
+        let text = if let Some(items) = value.as_array() {
+            items
+                .iter()
+                .take(32)
+                .filter_map(display)
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            display(value).unwrap_or_default()
+        };
+        if !text.trim().is_empty() {
+            rows.push((
+                attrs["sort_order"].as_f64().unwrap_or_default(),
+                (title.trim().chars().take(96).collect(), text),
+            ))
+        }
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+#[test]
+fn profile_fields_server_labels() {
+    let fields = json!([
+    {"id":"a","name":"department","attrs":{"display_name":"Департамент","sort_order":3}},
+    {"id":"b","name":"location","type":"hierarchical","attrs":{"display_name":"Локация","sort_order":1,"options":[{"id":"x","name":"Город"}]}},
+    {"id":"c","name":"secret","attrs":{"visibility":"hidden"}},
+    {"id":"d","name":"former","delete_at":1}
+    ]);
+    assert_eq!(
+        visible_profile_fields(
+            fields.as_array().unwrap(),
+            &json!({"a":"ИТ","b":"x","c":"secret","d":"deleted"})
+        ),
+        [
+            ("Локация".into(), "Город".into()),
+            ("Департамент".into(), "ИТ".into())
+        ]
+    );
+}
+#[test]
+fn profile_fields_hidden_and_selected() {
+    let fields = json!([
+        {"id":"a","name":"Город","attrs":{"visibility":"when_set"}},
+        {"id":"b","name":"Hidden","attrs":{"visibility":"hidden"}},
+        {"id":"c","name":"Role","type":"multiselect","attrs":{"options":[{"id":"u","name":"Support"}]}}
+    ]);
+    assert_eq!(
+        visible_profile_fields(
+            fields.as_array().unwrap(),
+            &json!({"a":"Казань","b":"private","c":["u","x"]})
+        ),
+        [
+            ("Город".into(), "Казань".into()),
+            ("Role".into(), "Support".into())
+        ]
+    );
+}
 fn id(s: &str) -> Result<&str> {
     if s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()) {
         Ok(s)
@@ -559,6 +656,17 @@ impl Api {
             self.get(&format!("users/me/teams/{}/channels/members", id(team)?))
                 .await
         }
+    }
+    pub async fn profile_fields(&self, user: &str) -> Result<Vec<(String, String)>> {
+        let user = id(user)?;
+        let fields: Vec<Value> = self.get("custom_profile_attributes/fields").await?;
+        if fields.is_empty() {
+            return Ok(vec![]);
+        }
+        let values: Value = self
+            .get(&format!("users/{user}/custom_profile_attributes"))
+            .await?;
+        Ok(visible_profile_fields(&fields, &values))
     }
     pub async fn profiles(&self, ids: &[String]) -> Result<Vec<User>> {
         if ids.is_empty() {

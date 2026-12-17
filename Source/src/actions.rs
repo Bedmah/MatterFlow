@@ -31,6 +31,7 @@ pub struct Extra {
     pub call_state: Option<(String, matterflow::api::CallSnapshot)>,
     pub books: Option<(bool, usize, bool, Value)>,
     pub reaction_log: VecDeque<(Reaction, bool)>,
+    pub profile_fields: Vec<(String, String)>,
     pub categories: Vec<Category>,
     pub category_stale: bool,
     pub prefs: Vec<Preference>,
@@ -53,13 +54,12 @@ pub struct Extra {
     pub result_page: usize,
     pub result_next: bool,
     pub result_term: Option<String>,
-    pub typing: HashMap<String, Instant>,
+    pub typing: HashMap<String, (Instant, String)>,
     pub more_thread: bool,
     pub cache: HashMap<String, Timeline>,
     pub snippets: HashMap<String, Post>,
     pub jump: Option<String>,
     pub context: bool,
-    pub before: Option<String>,
     pub after: Option<String>,
     pub arrivals: HashSet<String>,
     pub pending_newer: bool,
@@ -69,7 +69,7 @@ pub struct Extra {
     pub mention: Option<String>,
     pub alerts: VecDeque<(String, String, Alert)>,
     seen: VecDeque<String>,
-    last_type: Option<Instant>,
+    last_type: Option<(String, String, Instant)>,
     pub cfg: Value,
     pub edit_user: Option<User>,
     pub editor: matterflow::status::Editor,
@@ -99,6 +99,7 @@ impl Extra {
             .filter(|v| v.unread_replies > 0 || v.unread_mentions > 0)
     }
     pub fn clear_panel(&mut self) {
+        self.profile_fields.clear();
         self.result_term = None;
         self.result_next = false;
         self.result_page = 0;
@@ -197,6 +198,7 @@ pub(super) enum Update {
     Custom(usize, Vec<Emoji>),
     Presence(Vec<Presence>),
     Me(Box<User>),
+    ProfileFields(String, Vec<(String, String)>),
     Profile(Box<User>),
     Changed(Box<Command>, Option<Channel>),
     Members(usize, Vec<User>),
@@ -320,15 +322,26 @@ impl Controller {
             .chat
             .extra
             .last_type
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            .as_ref()
+            .is_some_and(|(ch, id, t)| {
+                ch == &self.chat.current && id == &root && t.elapsed() < Duration::from_secs(3)
+            })
             || self.chat.extra.cfg["EnableUserTypingMessages"] == "false"
         {
             return;
         }
-        self.chat.extra.last_type = Some(Instant::now());
+        self.chat.extra.last_type = Some((self.chat.current.clone(), root.clone(), Instant::now()));
         if let Some(tx) = &self.typing {
             let _ = tx.try_send((self.chat.current.clone(), root));
         }
+    }
+    pub fn profile_user(&mut self, u: User) {
+        if u.id.is_empty() {
+            return;
+        }
+        let id = u.id.clone();
+        self.chat.users.insert(id.clone(), u);
+        self.profile(&id)
     }
     pub fn profile(&mut self, id: &str) {
         self.dismiss();
@@ -337,6 +350,9 @@ impl Controller {
         self.presence(vec![uid.clone()]);
         if let Some(a) = self.api.clone() {
             let own = uid == self.chat.me.id;
+            let fields_api = a.clone();
+            let target = uid.clone();
+            // Starting a panel cancels all jobs belonging to the previous card.
             self.run("panel", async move {
                 let u = if own {
                     a.me().await?
@@ -344,7 +360,12 @@ impl Controller {
                     a.profiles(&[uid]).await?.pop().ok_or(Error::Missing)?
                 };
                 Ok(Reply::Extra(Update::Profile(Box::new(u))))
-            })
+            });
+            // The extension is optional. Its permissions or latency must not block the card.
+            self.run("profile-fields", async move {
+                let fields = fields_api.profile_fields(&target).await.unwrap_or_default();
+                Ok(Reply::Extra(Update::ProfileFields(target, fields)))
+            });
         }
     }
     pub fn members(&mut self, more: bool) {
@@ -409,18 +430,25 @@ impl Controller {
             )))
         });
     }
+    pub(super) fn reload_pins(&mut self) {
+        if !matches!(self.chat.panel, Panel::Pinned) {
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        let ch = self.chat.current.clone();
+        self.run("panel", async move {
+            let posts = api.pinned(&ch).await?;
+            Ok(Reply::Pins(ch, posts))
+        });
+    }
     pub fn collection(&mut self, panel: Panel) {
         if matches!(panel, Panel::Settings) {
             self.park_thread()
         }
         self.dismiss();
         self.chat.panel = panel;
-        let Some(a) = self.api.clone() else { return };
-        let ch = self.chat.current.clone();
         match self.chat.panel {
-            Panel::Pinned => self.run("panel", async move {
-                Ok(Reply::Results(a.pinned(&ch).await?, 0, false, None))
-            }),
+            Panel::Pinned => self.reload_pins(),
             Panel::Saved => self.result_page(0),
             Panel::Tracked => self.tracked(),
             _ => {}
@@ -1146,6 +1174,11 @@ impl Controller {
                 self.chat.users.insert(u.id.clone(), (*u).clone());
                 self.chat.me = *u
             }
+            Update::ProfileFields(id, rows) => {
+                if matches!(&self.chat.panel,Panel::Profile(current) if current==&id) {
+                    self.chat.extra.profile_fields = rows;
+                }
+            }
             Update::Profile(u) => {
                 if u.id == self.chat.me.id {
                     self.chat.me = (*u).clone();
@@ -1339,6 +1372,14 @@ impl Controller {
                             }
                         }
                         self.chat.feed.version += 1;
+                        if matches!(self.chat.panel, Panel::Pinned) {
+                            if !pinned {
+                                self.chat.results.retain(|p| p.id != id);
+                            }
+                            if pinned || self.running("panel") {
+                                self.reload_pins();
+                            }
+                        }
                     }
                     Command::Preference(cat, key, value) => {
                         if matches!(cat.as_str(), "direct_channel_show" | "group_channel_show")
@@ -1697,7 +1738,7 @@ impl Controller {
         self.chat
             .extra
             .typing
-            .retain(|_, t| t.elapsed().as_secs() < 5);
+            .retain(|_, (t, _)| t.elapsed().as_secs() < 5);
         if !self.chat.extra.typing.is_empty()
             || self.running("send")
             || self.running("thread-send")

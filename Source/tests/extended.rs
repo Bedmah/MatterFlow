@@ -509,3 +509,210 @@ async fn server_drafts_and_feature_gate() {
     a.logout().await.unwrap();
     b.logout().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires synthetic loopback Mattermost with flowlab"]
+async fn favorite_handoff_and_typing_root() {
+    let (a, anna) = login("flowanna").await;
+    let (second, _) = login("flowanna").await;
+    let (b, ivan) = login("flowivan").await;
+    let team = a
+        .teams()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "flowlab")
+        .unwrap()
+        .id;
+    let ch = a
+        .channels(&team)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "design")
+        .unwrap()
+        .id;
+    let (tx, mut rx) = mpsc::channel(256);
+    let task = tokio::spawn(listen(second.clone(), anna.id.clone(), tx, || {}));
+    wait(&mut rx, |e| matches!(e, Event::Online)).await;
+    let board = a.categories(&team).await.unwrap();
+    let orig = board
+        .iter()
+        .find(|c| c.channel_ids.contains(&ch))
+        .unwrap()
+        .clone();
+    let fav = board
+        .iter()
+        .find(|c| c.kind == "favorites")
+        .unwrap()
+        .clone();
+    assert_ne!(orig.id, fav.id);
+    let mut from = orig.clone();
+    from.channel_ids.retain(|v| v != &ch);
+    let mut to = fav.clone();
+    to.channel_ids.push(ch.clone());
+    run(&a, &anna, &team, Command::Move(vec![from, to])).await;
+    let pushed = timeout(Duration::from_secs(5), async {
+        while let Some(e) = rx.recv().await {
+            if matches!(e, Event::Categories) {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    let observed = second.categories(&team).await;
+    run(
+        &second,
+        &anna,
+        &team,
+        Command::Move(vec![fav, orig.clone()]),
+    )
+    .await;
+    assert!(pushed.unwrap_or_default());
+    assert!(
+        observed
+            .unwrap()
+            .iter()
+            .any(|c| c.kind == "favorites" && c.channel_ids.contains(&ch))
+    );
+    assert!(
+        a.categories(&team)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.id == orig.id && c.channel_ids.contains(&ch))
+    );
+    println!("confirmed favorite and return across sessions");
+    let parent = a
+        .history(&ch, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.root_id.is_empty() && p.delete_at == 0)
+        .unwrap()
+        .id;
+    let (itx, mut irx) = mpsc::channel(256);
+    let (send, recv) = mpsc::channel(4);
+    let itask = tokio::spawn(matterflow::realtime::listen_active(
+        b,
+        ivan.id.clone(),
+        itx,
+        || {},
+        recv,
+    ));
+    wait(&mut irx, |e| matches!(e, Event::Online)).await;
+    send.send((ch.clone(), parent.clone())).await.unwrap();
+    wait(&mut rx,|e|matches!(e,Event::Typing(channel,user,root) if channel==&ch && user==&ivan.id && root==&parent)).await;
+    itask.abort();
+    task.abort();
+}
+
+#[tokio::test]
+#[ignore = "only isolated local Mattermost fixture"]
+async fn pins_across_chat_types() {
+    let (a, anna) = login("flowanna").await;
+    let (b, ivan) = login("flowivan").await;
+    let (v, vera) = login("flowvera").await;
+    let team = a
+        .teams()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.name == "flowlab")
+        .unwrap()
+        .id;
+    let dm = a.direct(&anna.id, &ivan.id).await.unwrap();
+    let group = run(
+        &a,
+        &anna,
+        &team,
+        Command::Group(vec![ivan.id.clone(), vera.id]),
+    )
+    .await
+    .unwrap();
+    let key = rand::random::<u32>();
+    let public = run(
+        &a,
+        &anna,
+        &team,
+        Command::Create("Проверка булавки".into(), format!("pins-open-{key}"), false),
+    )
+    .await
+    .unwrap();
+    let private = run(
+        &a,
+        &anna,
+        &team,
+        Command::Create(
+            "Проверка булавки".into(),
+            format!("pins-closed-{key}"),
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    for ch in [&public, &private] {
+        run(
+            &a,
+            &anna,
+            &team,
+            Command::Join(ch.id.clone(), ivan.id.clone(), true),
+        )
+        .await;
+    }
+    for (ch, kind) in [(dm, "D"), (group, "G"), (public, "O"), (private, "P")] {
+        assert_eq!(ch.kind, kind);
+        let root = b
+            .send(&ch.id, "Root", &format!("root-{kind}-{key}"), "")
+            .await
+            .unwrap();
+        let child = b
+            .send(&ch.id, "Reply", &format!("reply-{kind}-{key}"), &root.id)
+            .await
+            .unwrap();
+        for p in [&child, &root] {
+            run(&a, &anna, &team, Command::Pin(p.id.clone(), true)).await;
+            let pinned = b.pinned(&ch.id).await.unwrap();
+            assert!(pinned.iter().all(|v| v.channel_id == ch.id && v.is_pinned));
+            assert!(
+                pinned
+                    .iter()
+                    .any(|v| v.id == p.id && v.root_id == p.root_id)
+            );
+            let target = a.get_post(&p.id).await.unwrap();
+            let center = if !target.root_id.is_empty() {
+                a.get_post(&target.root_id).await.unwrap()
+            } else {
+                target
+            };
+            let (_, window) = a.around_center(center, false).await.unwrap();
+            assert!(window.posts.iter().any(|v| v.id == root.id));
+            assert!(window.posts.iter().all(|v| v.root_id.is_empty()));
+            assert!(
+                a.thread_page(&root.id, None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|v| v.id == child.id)
+            );
+            if kind == "D" {
+                assert!(
+                    a.around_mode(&child.id, true)
+                        .await
+                        .unwrap()
+                        .1
+                        .posts
+                        .iter()
+                        .any(|v| v.id == child.id)
+                );
+            }
+            run(&a, &anna, &team, Command::Pin(p.id.clone(), false)).await;
+            assert!(!b.pinned(&ch.id).await.unwrap().iter().any(|v| v.id == p.id));
+        }
+        println!("PASS {kind} root, reply, cross-client pin, history, thread and unpin");
+    }
+    for api in [a, b, v] {
+        api.logout().await.unwrap();
+    }
+}

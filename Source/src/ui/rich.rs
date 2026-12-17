@@ -314,6 +314,20 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                 job.append(&s, 0., fmt.clone());
             }
             E::Text(s) => {
+                // In ordinary Markdown a doubled backslash is an escape. Recover the
+                // Windows network prefix from the source span only in plain text.
+                if s.starts_with('\\')
+                    && span.start > 0
+                    && text.as_bytes()[span.start - 1] == b'\\'
+                    && text[..span.start - 1]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| c.is_whitespace() || c == '(')
+                    && text[span.start + 1..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+                {
+                    job.append("\\", 0., fmt.clone());
+                    chars += 1;
+                }
                 let body = expand(&s);
                 for word in body.split_inclusive(char::is_whitespace) {
                     let mut f = fmt.clone();
@@ -515,6 +529,13 @@ pub(super) fn highlight(job: &mut egui::text::LayoutJob, query: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn network_path_visible() {
+        for input in [r"\\host\share", r"Путь: \\host\отдел"] {
+            assert_eq!(render(input, 600.).job.text, input);
+        }
+        assert_eq!(render(r"\*literal\*", 600.).job.text, "*literal*");
+    }
     #[test]
     fn blocks_and_link_punctuation() {
         let b = render(

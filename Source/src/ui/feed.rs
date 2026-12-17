@@ -17,7 +17,7 @@ struct LayoutKey {
     link_cards: bool,
     scope: u64,
     light: bool,
-    more: bool,
+    history_retry: bool,
     english: bool,
     hide: bool,
     unread: i64,
@@ -358,11 +358,114 @@ fn actions(p: &Post) -> impl Iterator<Item = &serde_json::Value> {
         .flat_map(|a| a["actions"].as_array().into_iter().flatten())
         .filter(|v| v["id"].is_string() && v["name"].is_string())
 }
-pub(super) fn foot(p: &Post, b: &rich::Body) -> bool {
+pub(super) const CODE_BAR: f32 = 28.;
+pub(super) fn code_bar(ui: &mut Ui, area: Rect, id: Id, body: &rich::Body, l: Lang) {
+    let blocks = &body.code;
+    if blocks.is_empty() || !ui.is_rect_visible(area) {
+        return;
+    }
+    let saved = id.with("copied-code");
+    let now = ui.input(|i| i.time);
+    let until = ui.data(|d| d.get_temp::<f64>(saved)).unwrap_or_default();
+    let done = until > now;
+    let label = if done {
+        l.t("Скопировано", "Copied")
+    } else if blocks.len() > 1 {
+        l.t("Выбрать блок", "Choose block")
+    } else {
+        l.t("Копировать код", "Copy code")
+    };
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.into(), semibold(12.), txt_color());
+    let icon_only = area.width() < text.size().x + 28.;
+    let width = if icon_only { 26. } else { text.size().x + 28. };
+    let r = Rect::from_min_size(pos2(area.right() - width, area.top()), vec2(width, 23.));
+    let b = ui
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let color = if done {
+        ok_color()
+    } else if b.hovered() {
+        txt_color()
+    } else {
+        acc_color()
+    };
+    if b.hovered() || b.has_focus() {
+        ui.painter()
+            .rect_filled(r, 6, acc_color().gamma_multiply(0.14));
+    }
+    if r.left() - area.left() > 30. {
+        ui.painter().text(
+            area.left_top() + vec2(1., 11.),
+            Align2::LEFT_CENTER,
+            "</>",
+            FontId::monospace(13.),
+            dim_color(),
+        );
+    }
+    mark(
+        ui,
+        r.left_center() + vec2(12., 0.),
+        if done { "check" } else { "copy" },
+        15.,
+        color,
+    );
+    if !icon_only {
+        ui.painter().galley_with_override_text_color(
+            pos2(r.left() + 23., r.center().y - text.size().y * 0.5),
+            text,
+            color,
+        );
+    }
+    ui.painter().hline(
+        area.x_range(),
+        area.bottom() - 3.,
+        Stroke::new(1_f32, dim_color().gamma_multiply(0.25)),
+    );
+    let copy = |ui: &Ui, chunk: &str| {
+        ui.ctx().copy_text(chunk.to_owned());
+        ui.data_mut(|d| d.insert_temp(saved, now + 1.5));
+        ui.ctx().request_repaint();
+    };
+    if done {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f64(until - now));
+    }
+    if blocks.len() == 1 {
+        if b.clicked() {
+            copy(ui, &blocks[0]);
+        }
+    } else {
+        Popup::menu(&b).show(|ui| {
+            ui.set_width(230.);
+            ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                for (i, chunk) in blocks.iter().enumerate() {
+                    let head = chunk
+                        .lines()
+                        .find(|line| !line.trim().is_empty())
+                        .unwrap_or_default()
+                        .trim()
+                        .chars()
+                        .take(32)
+                        .collect::<String>();
+                    if ui
+                        .add(Button::new(format!("{}   {head}", i + 1)).truncate())
+                        .clicked()
+                    {
+                        copy(ui, chunk);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+    b.on_hover_text(label);
+}
+pub(super) fn foot(p: &Post) -> bool {
     !p.reactions().is_empty()
         || p.reply_count > 0
         || !p.root_id.is_empty()
-        || !b.code.is_empty()
         || actions(p).next().is_some()
 }
 impl LayoutCache {
@@ -397,10 +500,10 @@ impl LayoutCache {
             },
             width: width.to_bits(),
             scale: ui.ctx().pixels_per_point().to_bits(),
-            more: if root.is_some() {
-                c.extra.more_thread
+            history_retry: if root.is_some() {
+                c.thread_ui.failed
             } else {
-                c.more
+                c.history_failed && c.feed.before.is_some()
             },
             english: l.0,
             light,
@@ -433,7 +536,7 @@ impl LayoutCache {
             Default::default()
         };
         self.rows.clear();
-        self.height = if key.more || posts.len() >= LIMIT {
+        self.height = if key.history_retry || (root.is_some() && posts.len() >= LIMIT) {
             46.
         } else {
             8.
@@ -546,15 +649,17 @@ impl LayoutCache {
             let base_width = text_size
                 .x
                 .max(media.x)
+                .max(if body.code.is_empty() { 0. } else { 184. })
                 .max(if target.is_some() { 262. } else { 0. })
                 .max(if inline { last_line + 10. + mw } else { mw })
                 .min(cap);
-            let footer_h = foot_height(p, &body, cap, root.is_some() || key.inline_dm);
+            let footer_h = foot_height(p, cap, root.is_some() || key.inline_dm);
             let inner_h = if system {
                 26.
             } else {
                 (if header { 20. } else { 0. })
                     + text_size.y
+                    + if body.code.is_empty() { 0. } else { CODE_BAR }
                     + if target.is_some() { 54. } else { 0. }
                     + files_h
                     + if inline { 0. } else { 16. }
@@ -1272,6 +1377,12 @@ pub(super) fn files(
             } else {
                 mark(ui, r.center(), "image", 25., dim_color());
             }
+            pnt.rect_stroke(
+                r,
+                9,
+                Stroke::new(1.5_f32, dim_color().gamma_multiply(0.65)),
+                StrokeKind::Inside,
+            );
             let hit = ui
                 .interact(r, id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1451,13 +1562,13 @@ fn chips(p: &Post, cap: f32) -> Vec<(&str, Vec<&str>, Rect)> {
 fn link(p: &Post, thread: bool) -> bool {
     !thread && (p.reply_count > 0 || !p.root_id.is_empty())
 }
-fn foot_height(p: &Post, b: &rich::Body, cap: f32, thread: bool) -> f32 {
-    if !foot(p, b) {
+fn foot_height(p: &Post, cap: f32, thread: bool) -> f32 {
+    if !foot(p) {
         return 0.;
     }
     chips(p, cap).first().map_or(0., |(_, _, r)| r.bottom())
         + if link(p, thread) { 28. } else { 0. }
-        + if !b.code.is_empty() || actions(p).next().is_some() {
+        + if actions(p).next().is_some() {
             FOOT
         } else {
             0.
@@ -1483,7 +1594,6 @@ pub(super) fn footer(
     m: &mut media::Media,
     c: &Chat,
     p: &Post,
-    b: &rich::Body,
     l: Lang,
     action: &mut Option<Action>,
     thread: bool,
@@ -1756,33 +1866,13 @@ pub(super) fn footer(
             })
         }
     }
-    if b.code.is_empty() && actions(p).next().is_none() {
+    if actions(p).next().is_none() {
         return;
     }
     ScrollArea::horizontal()
         .id_salt(("actions", &p.id))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if b.code.len() == 1 && ui.add(button(t("Копировать код", "Copy code"))).clicked()
-                {
-                    ui.ctx().copy_text(b.code[0].clone())
-                } else if b.code.len() > 1 {
-                    ui.menu_button(t("Копировать код", "Copy code"), |ui| {
-                        for (i, chunk) in b.code.iter().enumerate() {
-                            let head = chunk
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(32)
-                                .collect::<String>();
-                            if ui.button(format!("{}   {head}", i + 1)).clicked() {
-                                ui.ctx().copy_text(chunk.clone());
-                                ui.close();
-                            }
-                        }
-                    });
-                }
                 for v in actions(p) {
                     let name = v["name"].as_str().unwrap_or_default();
                     let call = |value: String| {
@@ -1871,7 +1961,41 @@ impl App {
         } else {
             s.chat.loading
         };
-        if posts.is_empty() {
+        // A fixed strip keeps the scroll viewport and the editor still when typing starts.
+        let bounds = ui.available_rect_before_wrap();
+        if bounds.height() >= 82. {
+            let strip = 22.;
+            ui.set_max_height(bounds.height() - strip);
+            if s.chat.online
+                && let Some(who) = s.chat.typing_names(root.as_deref().unwrap_or(""))
+            {
+                let y = bounds.bottom() - strip * 0.5;
+                let x = bounds.left() + margin(bounds.width()).max(14.);
+                for i in 0..3 {
+                    ui.painter()
+                        .circle_filled(pos2(x + 5. * i as f32, y), 1.6, acc_color());
+                }
+                truncated(
+                    ui,
+                    pos2(x + 18., y),
+                    &format!("{} {}", who, t("печатает…", "typing…")),
+                    font(13.),
+                    acc_color(),
+                    (bounds.right() - x - 34.).max(1.),
+                );
+            }
+        }
+        let available = if thread {
+            s.chat.extra.more_thread
+        } else {
+            s.chat.feed.before.is_some()
+        };
+        let failed = if thread {
+            s.chat.thread_ui.failed
+        } else {
+            s.chat.history_failed
+        };
+        if posts.is_empty() && !available {
             ui.centered_and_justified(|ui| {
                 if loading {
                     ui.spinner();
@@ -1973,8 +2097,7 @@ impl App {
         let mut visible = None;
         let mut in_view = Vec::new();
         let mut action = None;
-        let mut older = false;
-        let wheel_up = ui.input(|i| i.smooth_scroll_delta.y > 0.);
+        let mut retry = false;
         let out = area.show_viewport(ui, |ui, v| {
             ui.set_height(layout.height);
             let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
@@ -1984,16 +2107,16 @@ impl App {
             let mid = origin.x + width / 2.;
             if v.min.y < 46. {
                 let rect = place(left, origin.y + 7., right - left, 32.);
-                if layout.key.more && !loading {
-                    older = ui
+                if layout.key.history_retry && !loading {
+                    retry = ui
                         .place(
                             rect,
-                            button(t("Показать предыдущие сообщения", "Load earlier messages")),
+                            button(t("Повторить загрузку истории", "Retry loading history")),
                         )
                         .clicked()
-                } else if loading && (layout.key.more || posts.len() >= LIMIT) {
+                } else if loading && layout.rows.is_empty() {
                     ui.place(rect, Spinner::new());
-                } else if posts.len() >= LIMIT {
+                } else if thread && posts.len() >= LIMIT {
                     ui.place(
                         rect,
                         Label::new(small(t("Достигнут лимит истории", "History limit reached"))),
@@ -2291,6 +2414,16 @@ impl App {
                     }
                     line += 54.;
                 }
+                if !row.body.code.is_empty() {
+                    code_bar(
+                        ui,
+                        place(x, line, body_w, CODE_BAR),
+                        id.with("code"),
+                        &row.body,
+                        l,
+                    );
+                    line += CODE_BAR;
+                }
                 if row.text_size.y > 0. {
                     let rect = place(x, line, body_w, row.text_size.y);
                     let mut text_ui = ui.new_child(
@@ -2420,7 +2553,6 @@ impl App {
                         &mut self.media,
                         &s.chat,
                         p,
-                        &row.body,
                         l,
                         &mut action,
                         thread || layout.key.inline_dm,
@@ -2631,6 +2763,7 @@ impl App {
             return;
         }
         let ahead = !thread
+            && !failed
             && s.chat.extra.context
             && !s.chat.loading
             && jump.is_none()
@@ -2638,20 +2771,21 @@ impl App {
             && (ui.input(|i| i.smooth_scroll_delta.y < 0.)
                 || !layout.bottom
                 || out.content_size.y <= out.inner_rect.height());
+        // Use the viewport, not wheel events: scrollbar drags, restored positions,
+        // keyboard scrolling and short pages all follow the same path.
+        let near_start = out.state.offset.y <= (out.inner_rect.height() * 0.35).min(180.);
+        let prefetch = near_start
+            && available
+            && !failed
+            && jump.is_none()
+            && out.inner_rect.is_positive()
+            && ui.is_visible()
+            && !ui.ctx().will_discard();
         if ahead {
             s.newer()
-        } else if older
-            || (out.state.offset.y < 12.
-                && layout.key.more
-                && wheel_up
-                && out
-                    .inner_rect
-                    .contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::ZERO))))
-        {
+        } else if !loading && (retry || prefetch) {
             if thread {
-                if !loading {
-                    s.thread_page(true)
-                }
+                s.thread_page(true)
             } else {
                 s.page(true)
             }
@@ -2747,19 +2881,6 @@ impl App {
                     s.attach_to(ch.clone(), path)
                 }
             }
-            if !thread && !s.chat.extra.typing.is_empty() {
-                ui.label(small(format!(
-                    "{} {}",
-                    s.chat
-                        .extra
-                        .typing
-                        .keys()
-                        .map(|u| s.chat.name(u))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    t("печатает…", "typing…")
-                )));
-            }
             if s.running(lane) {
                 ui.add(
                     ProgressBar::new(if thread {
@@ -2783,7 +2904,9 @@ impl App {
                     }
                 });
             }
-            if !thread && let Some(id) = s.chat.saved_file.clone() {
+            if !thread && let Some((id, remain)) = s.chat.download_notice(std::time::Instant::now())
+            {
+                ctx.request_repaint_after(remain);
                 ui.horizontal(|ui| {
                     if s.chat.downloads.get(&id).is_some() {
                         ui.label(small(t("Скачано", "Downloaded")));
@@ -2988,7 +3111,7 @@ impl App {
             } else {
                 t("Написать сообщение…", "Write a message…")
             };
-            if !self.uploads.editing() && paste::take(ui, has_focus)
+            if !(self.uploads.editing() || cfg!(test) && s.isolated) && paste::take(ui, has_focus)
                 || has_focus
                     && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::V))
             {
@@ -3645,6 +3768,98 @@ mod tests {
             }
         }
         IS_LIGHT.set(false)
+    }
+    #[test]
+    fn code_strip_copy_preserves_source() {
+        let ctx = Context::default();
+        let _app = App::new(&ctx, false);
+        let b = rich::render("Описание\n```rust\nlet x = 1;\n```", 232.);
+        let pos = pos2(230., 30.);
+        for i in 0..4 {
+            let events = if i == 1 || i == 2 {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: i == 1,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            } else {
+                vec![]
+            };
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        code_bar(
+                            ui,
+                            place(20., 20., 232., CODE_BAR),
+                            Id::new("code-bar"),
+                            &b,
+                            Lang(false),
+                        );
+                    });
+                },
+            );
+            assert_eq!(
+                out.platform_output
+                    .commands
+                    .iter()
+                    .filter(|v| matches!(v,OutputCommand::CopyText(t) if t=="let x = 1;\n"))
+                    .count(),
+                usize::from(i == 2)
+            );
+            if i == 3 {
+                assert!(
+                    out.shapes.iter().any(
+                        |s| matches!(&s.shape,Shape::Text(t) if t.galley.text()=="Скопировано")
+                    )
+                );
+            }
+        }
+    }
+    #[test]
+    fn history_prefetch_uses_viewport_without_wheel_or_retry_loop() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        app.state.api = Some(
+            matterflow::api::Api::new(&format!("http://{}", local.local_addr().unwrap())).unwrap(),
+        );
+        let c = &mut app.state.chat;
+        c.current = "a".repeat(26);
+        c.me.id = "me".into();
+        c.feed.page((1..80).map(post).collect());
+        c.feed.before = Some("p".repeat(26));
+        let draw = |app: &mut App| {
+            let raw = RawInput {
+                screen_rect: Some(place(0., 0., 720., 410.)),
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.feed(ui));
+            });
+        };
+        app.state.chat.just_opened = true;
+        draw(&mut app);
+        assert!(!app.state.running("page"));
+        app.state.chat.anchor = Some(("p1".into(), 0.));
+        app.state.chat.history_failed = true;
+        draw(&mut app);
+        assert!(!app.state.running("page"));
+        app.state.chat.history_failed = false;
+        app.state.chat.feed.before = None;
+        draw(&mut app);
+        assert!(!app.state.running("page"));
+        app.state.chat.feed.before = Some("p".repeat(26));
+        draw(&mut app);
+        assert!(app.state.running("page"));
+        assert!(app.state.chat.loading);
     }
     #[test]
     fn exact_wrap_same_stamp_media_and_anchor_after_prepending() {

@@ -155,12 +155,21 @@ impl App {
                     return;
                 };
                 kit::scroll(ctx, "chat-alerts", 143.).show(ui, |ui| {
+                    let mut mute=m.notify_props["mark_unread"]=="mention";
+                    ui.add_enabled_ui(!busy,|ui|{
+                        if kit::setting(ui,"bell-off",t("Заглушить в Mattermost","Mute in Mattermost"),
+                            t("В непрочитанных — только упоминания","Only mentions count as unread"), &mut mute).clicked(){
+                            cmd=Some(Command::Mute(ch.clone(),mute))
+                        }
+                    });
+                    ui.separator();
                     kit::section(ui, t("Уведомления Windows", "Windows notifications"));
+                    if mute {ui.label(small(t("Чат заглушён. Настройки ниже снова заработают после включения уведомлений в Mattermost.","Muted in Mattermost. Unmute to use your saved Windows alerts.")));}
                     let active = m.notify_props["desktop"]
                         .as_str()
                         .filter(|v| !v.is_empty())
                         .unwrap_or("default");
-                    ui.add_enabled_ui(!busy, |ui| {
+                    ui.add_enabled_ui(!busy && !mute, |ui| {
                         for (mode, ico, caption) in [
                             (
                                 "default",
@@ -176,7 +185,7 @@ impl App {
                             (
                                 "none",
                                 "bell-off",
-                                t("Отключить уведомления", "Turn off notifications"),
+                                t("Без уведомлений Windows", "No Windows alerts"),
                             ),
                         ] {
                             let b = kit::command(ui, ico, caption, false, active == mode);
@@ -194,22 +203,6 @@ impl App {
                             if b.clicked() {
                                 cmd = Some(Command::ChatAlerts(ch.clone(), mode.into()))
                             }
-                        }
-                        ui.separator();
-                        let mut mute = m.notify_props["mark_unread"] == "mention";
-                        if kit::setting(
-                            ui,
-                            "bell-off",
-                            t("Заглушить чат", "Mute conversation"),
-                            t(
-                                "В Mattermost останутся отметки упоминаний",
-                                "Keep only mention badges in Mattermost",
-                            ),
-                            &mut mute,
-                        )
-                        .clicked()
-                        {
-                            cmd = Some(Command::Mute(ch.clone(), mute))
                         }
                         ui.separator();
                         kit::section(ui, t("Звук в Mattermost", "Mattermost sound"));
@@ -241,7 +234,7 @@ impl App {
                         });
                     });
                     let mut sound = self.desktop.chat_sound(&c.dm_scope, ch);
-                    if kit::setting(
+                    if ui.add_enabled_ui(!mute && active!="none" && !busy,|ui|kit::setting(
                         ui,
                         "volume-2",
                         t("Звук на этом устройстве", "Sound on this device"),
@@ -250,7 +243,7 @@ impl App {
                             "Respects Mattermost sound and Do not disturb",
                         ),
                         &mut sound,
-                    )
+                    )).inner
                     .clicked()
                     {
                         self.desktop.set_chat_sound(&c.dm_scope, ch, sound)

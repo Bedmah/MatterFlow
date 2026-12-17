@@ -5,6 +5,7 @@ use std::time::Instant;
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+thread_local! {static SUBSCRIBED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 thread_local! {static LOCKED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 enum Target {
     Native(Page, u64, String, crate::controller::Alert),
@@ -68,9 +69,19 @@ unsafe extern "system" fn window(
     }
     if msg == WM_POWERBROADCAST && matches!(w, 4 | 7 | 18) {
         matterflow::activity::block(2, w == 4);
+        if w == 4 {
+            apply_lock(true)
+        } else {
+            refresh_lock()
+        }
     }
     if msg == WM_WTSSESSION_CHANGE && matches!(w, 1..=4) {
         matterflow::activity::block(4, matches!(w, 2 | 4));
+        if matches!(w, 2 | 4) {
+            apply_lock(true)
+        } else {
+            refresh_lock()
+        }
     }
     if msg == WM_SETTINGCHANGE
         || msg == WM_TIMECHANGE
@@ -88,8 +99,7 @@ unsafe extern "system" fn window(
         });
     }
     if msg == WM_WTSSESSION_CHANGE && matches!(w, 7 | 8) {
-        LOCKED.set(w == 7);
-        matterflow::activity::block(1, w == 7);
+        apply_lock(w == 7 || !SUBSCRIBED.get());
         CLICK.with_borrow(|pair| {
             if let Some(ctx) = &pair.0 {
                 ctx.request_repaint()
@@ -280,8 +290,15 @@ impl Desktop {
         if !self.enabled {
             return;
         }
+        let old = &self.opts.services;
+        let flush = old.interface_zoom != cfg.interface_zoom
+            || old
+                .accounts
+                .iter()
+                .zip(&cfg.accounts)
+                .any(|(a, b)| a.id == b.id && a.zoom != b.zoom);
         self.opts.services.clone_from(cfg);
-        if self.checkpoint.elapsed().as_secs() >= 3 {
+        if flush || self.checkpoint.elapsed().as_secs() >= 3 {
             self.checkpoint = Instant::now();
             self.save_options()
         }
@@ -395,7 +412,8 @@ impl Desktop {
             }
         }
         self.registered = true;
-        LOCKED.set(unsafe { WTSRegisterSessionNotification(hwnd, 0) } == 0);
+        SUBSCRIBED.set(unsafe { WTSRegisterSessionNotification(hwnd, 0) } != 0);
+        refresh_lock();
         CLICK.with_borrow_mut(|v| v.0 = Some(ctx.clone()));
     }
     pub fn tick(
@@ -1544,4 +1562,93 @@ fn local_alert_sound_is_scoped_and_persists() {
     assert!(b.allow_native_sound(&c, "studio"));
     c.me.notify_props = serde_json::json!({"desktop_sound":"false"});
     assert!(!b.allow_native_sound(&c, "studio"));
+}
+
+fn private_session(subscribed: bool, state: Option<(i32, u32)>) -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::{WTS_SESSIONSTATE_UNLOCK, WTSActive};
+    !subscribed || state != Some((WTSActive, WTS_SESSIONSTATE_UNLOCK))
+}
+
+// A successful subscription reports future transitions only. Read the initial
+// state and recheck after reconnect and resume, never on a per-frame timer.
+fn session_state() -> Option<(i32, u32)> {
+    use windows_sys::Win32::System::RemoteDesktop::*;
+    let mut buffer = std::ptr::null_mut();
+    let mut size = 0;
+    // SAFETY: WTS owns the variable-sized buffer. Read only the state fields
+    // of level 1 after validating its size and free it on every success path.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut size,
+        ) == 0
+            || buffer.is_null()
+        {
+            return None;
+        }
+        let result = if size as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = &*buffer.cast::<WTSINFOEXW>();
+            (info.Level == 1).then(|| {
+                let state = &info.Data.WTSInfoExLevel1;
+                (state.SessionState, state.SessionFlags as u32)
+            })
+        } else {
+            None
+        };
+        WTSFreeMemory(buffer.cast());
+        result
+    }
+}
+fn apply_lock(private: bool) {
+    LOCKED.set(private);
+    matterflow::activity::block(1, private);
+}
+fn refresh_lock() {
+    apply_lock(private_session(SUBSCRIBED.get(), session_state()));
+}
+
+#[cfg(test)]
+mod session_guard {
+    use super::*;
+    #[test]
+    fn current_session_policy_matches_observed_lock() {
+        let state = session_state();
+        let private = private_session(true, state);
+        println!("state available={} restricted={private}", state.is_some());
+        if let Ok(expected) = std::env::var("FLOW_TEST_LOCKED") {
+            assert_eq!(private, expected == "1");
+        }
+        let cfg = Prefs::default();
+        if private {
+            assert!(cfg.level(private) >= 2);
+        }
+    }
+    #[test]
+    fn registration_does_not_prove_session_unlocked() {
+        use windows_sys::Win32::System::RemoteDesktop::*;
+        assert!(private_session(
+            true,
+            Some((WTSActive, WTS_SESSIONSTATE_LOCK))
+        ));
+        assert!(private_session(true, None));
+        assert!(private_session(
+            true,
+            Some((WTSActive, WTS_SESSIONSTATE_UNKNOWN))
+        ));
+        assert!(private_session(
+            true,
+            Some((WTSDisconnected, WTS_SESSIONSTATE_UNLOCK))
+        ));
+        assert!(private_session(
+            false,
+            Some((WTSActive, WTS_SESSIONSTATE_UNLOCK))
+        ));
+        assert!(!private_session(
+            true,
+            Some((WTSActive, WTS_SESSIONSTATE_UNLOCK))
+        ));
+    }
 }

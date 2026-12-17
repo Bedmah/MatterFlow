@@ -3,6 +3,8 @@
 mod controller;
 #[path = "../assets/mark.rs"]
 mod mark;
+#[path = "../src/tray_loop.rs"]
+mod tray_loop;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 use eframe::egui::*;
@@ -175,9 +177,10 @@ impl eframe::App for Check {
         let detached = r >= 4;
         let button = r % 2 == 1;
         let thread_first = r & 2 != 0;
+        let native_slot = s.slot;
         let view = |reply| {
             if reply && detached {
-                ViewportId::from_hash_of("thread-window")
+                ViewportId::from_hash_of(("thread-window", native_slot))
             } else {
                 main
             }
@@ -932,7 +935,7 @@ fn main() -> eframe::Result {
     let _ = (ui::paste_hook, ui::protocol::launch);
     let out = PathBuf::from(std::env::var_os("FLOW_QA_OUT").unwrap());
     assert!(out.is_dir());
-    eframe::run_native(
+    tray_loop::run(
         "MatterFlow · local acceptance",
         eframe::NativeOptions {
             viewport: ViewportBuilder::default().with_inner_size([1180., 750.]),

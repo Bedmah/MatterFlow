@@ -6,9 +6,11 @@
 <p><strong>Mattermost and eXpress in one window for Windows</strong></p>
 <p>Switch between work accounts in tabs.<br>
 Need two chats side by side? Move one to a second monitor.</p>
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.2/MatterFlow-0.1.2-Setup-x64.exe"><img src="download-en.svg" alt="Download for Windows x64"></a></p>
-<p><strong>0.1.2 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.2">What's new</a> · <a href="../LICENSE">MIT</a> · <a href="../README.md">Русский</a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.3/MatterFlow-0.1.3-Setup-x64.exe"><img src="download-en.svg" alt="Download for Windows x64"></a></p>
+<p><strong>0.1.3 Beta</strong> · <a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.3">What's new</a> · <a href="../LICENSE">MIT</a> · <a href="../README.md">Русский</a></p>
 </div>
+
+**New in 0.1.3** · Scroll up to load earlier messages. Click the pin next to search to see pinned messages and jump to a specific thread reply.
 
 ## What you can do
 
@@ -31,7 +33,7 @@ In Mattermost, one check means the server accepted the message. Two checks in a 
 
 eXpress requires WebView2 Runtime. Mattermost works without it.
 
-<p><strong>Before installing.</strong> The installer and app are unsigned. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.2/SHA256SUMS.txt">SHA-256 checksums</a> · <a href="COMPATIBILITY_MATRIX.md">Beta limitations</a></p>
+<p><strong>Before installing.</strong> The installer and app are unsigned. <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.3/SHA256SUMS.txt">SHA-256 checksums</a> · <a href="COMPATIBILITY_MATRIX.md">Beta limitations</a></p>
 
 <details>
 <summary>Updates and documentation</summary>

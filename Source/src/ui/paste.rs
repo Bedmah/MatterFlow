@@ -53,6 +53,15 @@ pub fn paste_hook() -> eframe::EventLoopBuilderHook {
         });
     })
 }
+pub(super) fn requested() -> bool {
+    REQUEST.get().is_some_and(|(t, seq, w)| {
+        t.elapsed().as_millis() < 350
+            && seq == clipboard_sequence()
+            && unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize == w
+            }
+    })
+}
 pub(super) fn take(ui: &Ui, focus: bool) -> bool {
     if !ui.input(|i| i.focused) {
         return false;

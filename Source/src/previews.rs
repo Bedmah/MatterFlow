@@ -33,6 +33,9 @@ impl Store {
     pub(super) fn deleted(&mut self, ch: &str, id: &str) {
         self.forget(ch);
         self.recheck.insert(ch.to_owned());
+        if self.dead.iter().any(|old| old == id) {
+            return;
+        }
         if self.dead.len() >= 512 {
             self.dead.pop_front();
         }

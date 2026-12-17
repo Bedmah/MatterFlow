@@ -17,6 +17,12 @@ use icons::{mark, tool};
 mod chats;
 mod choices;
 mod desktop;
+mod support;
+thread_local! {static IN_TRAY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
+#[allow(dead_code)]
+pub fn in_tray() -> bool {
+    IN_TRAY.get()
+}
 mod discussions;
 mod editor;
 pub mod express;
@@ -361,6 +367,8 @@ impl App {
         let mut state = Controller::new(ctx.clone(), false);
         state.isolated = !restore;
         let cfg = desktop.prefs();
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_zoom_factor(cfg.interface_zoom.clamp(60, 200) as f32 / 100.);
         if restore {
             state.slot = desktop.slot().min(7);
             if cfg.mm && cfg.mm_auto {
@@ -404,7 +412,38 @@ impl App {
     }
     pub fn render_native(&mut self, ctx: &Context, frame: &eframe::Frame) {
         self.desktop.attach(frame, ctx);
-        self.render(ctx)
+        self.render(ctx);
+        IN_TRAY.set(self.desktop.hidden)
+    }
+    fn keyboard_scale(&mut self, ctx: &Context) {
+        if self.state.chat.extra.viewer.is_some() || self.uploads.editing() {
+            return;
+        }
+        let old = self.dock.cfg.interface_zoom;
+        let next = ctx
+            .input_mut(|i| {
+                if !i.focused || i.modifiers.alt {
+                    return old;
+                }
+                if i.consume_key(Modifiers::CTRL, Key::Num0) {
+                    100
+                } else if i.consume_key(Modifiers::CTRL, Key::Plus)
+                    || i.consume_key(Modifiers::CTRL, Key::Equals)
+                {
+                    old + 10
+                } else if i.consume_key(Modifiers::CTRL, Key::Minus) {
+                    old - 10
+                } else {
+                    old
+                }
+            })
+            .clamp(60, 200);
+        if next != old {
+            self.dock.cfg.interface_zoom = next;
+            ctx.set_zoom_factor(next as f32 / 100.);
+            self.desktop.persist(&self.dock.cfg);
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
     }
     pub fn render(&mut self, ctx: &Context) {
         if desktop::policy_changed() {
@@ -480,6 +519,7 @@ impl App {
     }
     fn native_panel(&mut self, ctx: &Context) {
         if self.state.api.is_none() {
+            self.keyboard_scale(ctx);
             self.layout = Default::default();
             self.thread_layout = Default::default();
             self.nav = Default::default();
@@ -487,6 +527,7 @@ impl App {
         } else {
             self.video_overlay(ctx);
             self.photos(ctx);
+            self.keyboard_scale(ctx);
             self.uploads.cleanup(&self.state);
             self.workspace(ctx);
             self.uploads.dialog(ctx, &mut self.state, self.lang);
@@ -556,6 +597,224 @@ fn display_priority() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_pin_opens_list_and_locates_post() {
+        fn find(s: &Shape, caption: &str) -> Option<Pos2> {
+            match s {
+                Shape::Text(t) if t.galley.text().contains(caption) => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| find(s, caption)),
+                _ => None,
+            }
+        }
+        for (width, light, dpi) in [(720., false, 1.5), (1200., true, 1.25)] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, false);
+            app.light = light;
+            palette(&ctx, light);
+            let c = &mut app.state.chat;
+            c.me.id = "self".into();
+            c.current = "a".repeat(26);
+            c.desk.last_channels.push("prior".into());
+            c.channels.push(Channel {
+                id: c.current.clone(),
+                kind: "O".into(),
+                display_name: "Проект".into(),
+                ..Default::default()
+            });
+            let p = Post {
+                id: "p".repeat(26),
+                channel_id: c.current.clone(),
+                user_id: "self".into(),
+                message: "Инструкция".into(),
+                is_pinned: true,
+                create_at: 1_766_000_000_000,
+                ..Default::default()
+            };
+            c.feed.upsert(p.clone());
+            let frame = |app: &mut App, pointer: Option<(Pos2, bool)>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(place(0., 0., width, 710.)),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                if let Some((pos, pressed)) = pointer {
+                    raw.events = vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ];
+                }
+                ctx.run(raw, |ctx| app.workspace(ctx))
+            };
+            for _ in 0..3 {
+                frame(&mut app, None);
+            }
+            let pin = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new("qa_chat_pins")))
+                .unwrap();
+            assert!(pin.right() < width - 30. && pin.left() > 0.);
+            for down in [true, false] {
+                frame(&mut app, Some((pin.center(), down)));
+            }
+            assert!(matches!(app.state.chat.panel, Panel::Pinned));
+            frame(&mut app, None);
+            let empty = frame(&mut app, None);
+            assert!(
+                empty
+                    .shapes
+                    .iter()
+                    .any(|s| find(&s.shape, "Нет закреплённых").is_some())
+            );
+            app.state.chat.results.push(p.clone());
+            frame(&mut app, None);
+            let list = frame(&mut app, None);
+            let target = list
+                .shapes
+                .iter()
+                .find_map(|s| find(&s.shape, "К сообщению"))
+                .unwrap();
+            for down in [true, false] {
+                frame(&mut app, Some((target, down)));
+            }
+            assert!(matches!(app.state.chat.panel, Panel::Closed));
+            frame(&mut app, None);
+            assert_eq!(
+                app.state.chat.quotes.highlight.as_ref().map(|(id, _)| id),
+                Some(&p.id)
+            );
+        }
+    }
+    #[test]
+    fn typing_footer_geometry() {
+        fn locate(s: &egui::Shape, what: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().contains(what) => Some(t.pos),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| locate(s, what)),
+                _ => None,
+            }
+        }
+        for (light, width, scale) in [(false, 1100., 1.25), (true, 940., 1.5)] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, false);
+            app.light = light;
+            app.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+            let c = &mut app.state.chat;
+            c.me.id = "self".into();
+            c.current = "a".repeat(26);
+            c.channels.push(Channel {
+                id: c.current.clone(),
+                kind: "O".into(),
+                name: "project".into(),
+                display_name: "Проект".into(),
+                ..Default::default()
+            });
+            c.feed.upsert(Post {
+                id: "p1".into(),
+                user_id: "self".into(),
+                channel_id: c.current.clone(),
+                create_at: 1_765_800_000_000,
+                message: "Путь\n```\n\\\\host\\share\n```".into(),
+                ..Default::default()
+            });
+            let mut previous = None;
+            for i in 0..8 {
+                app.state.chat.online = true;
+                if i >= 4 {
+                    app.state
+                        .chat
+                        .extra
+                        .typing
+                        .insert("peer".into(), (std::time::Instant::now(), String::new()));
+                }
+                let mut input = RawInput {
+                    screen_rect: Some(place(0., 0., width, 710.)),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let out = ctx.run(input, |ctx| app.render(ctx));
+                if i == 3 || i == 7 {
+                    let at = |what: &str| out.shapes.iter().find_map(|v| locate(&v.shape, what));
+                    let code = at("Копировать код").expect("copy");
+                    let input = at("Написать сообщение").expect("editor");
+                    println!(
+                        "light={light} width={width} scale={scale} copy={code:?} editor={input:?}"
+                    );
+                    assert!(code.x > width - 260. && code.x < width - 30.);
+                    if let Some(y) = previous {
+                        assert_eq!(input.y, y);
+                        let y = at("печатает").unwrap().y;
+                        assert!(y < input.y && y > input.y - 85., "{y} vs {input:?}")
+                    }
+                    previous = Some(input.y)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mention_member_opens_card() {
+        fn locate(s: &egui::Shape, what: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text().contains(what) => Some(t.pos),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| locate(s, what)),
+                _ => None,
+            }
+        }
+
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        app.state.chat.navigator.group = Some("team".into());
+        app.state.chat.navigator.people = (0..8)
+            .map(|i| User {
+                id: format!("p{i}"),
+                username: format!("member{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut pos = Pos2::ZERO;
+        for i in 0..6 {
+            let mut input = RawInput {
+                screen_rect: Some(place(0., 0., 850., 675.)),
+                ..Default::default()
+            };
+            if i >= 4 {
+                input.events = vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: i == 4,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+            }
+            let out = ctx.run(input, |ctx| app.popups(ctx));
+            if i == 3 {
+                pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|v| locate(&v.shape, "@member2"))
+                    .unwrap()
+                    + vec2(4., 4.)
+            }
+        }
+        assert!(matches!(&app.state.chat.panel,Panel::Profile(id) if id=="p2"));
+        assert!(app.state.chat.navigator.group.is_none());
+    }
     fn frame(ctx: &Context, app: &mut App, events: Vec<Event>, mods: Modifiers) {
         let input = RawInput {
             screen_rect: Some(place(0., 0., 1040., 710.)),
@@ -573,6 +832,100 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+    #[test]
+    fn keyboard_scale_roundtrip() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        for (k, expected) in [
+            (Key::Equals, 110),
+            (Key::Plus, 120),
+            (Key::Minus, 110),
+            (Key::Num0, 100),
+        ] {
+            let m = Modifiers::CTRL;
+            let event = Event::Key {
+                key: k,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: m,
+            };
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![event],
+                    modifiers: m,
+                    ..Default::default()
+                },
+                |ctx| app.keyboard_scale(ctx),
+            );
+            let _ = ctx.run(RawInput::default(), |_| {});
+            let restored: services::Prefs =
+                serde_json::from_slice(&serde_json::to_vec(&app.dock.cfg).unwrap()).unwrap();
+            assert_eq!(restored.interface_zoom, expected);
+            assert_eq!((ctx.zoom_factor() * 100.).round() as i32, expected);
+            assert_eq!(restored.zoom, 100);
+        }
+    }
+    #[test]
+    fn timed_notice_and_profile_selection() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        let s = &mut app.state;
+        let start = std::time::Instant::now();
+        s.chat.saved_file = Some(("file".into(), start));
+        assert!(
+            s.chat
+                .download_notice(start + Duration::from_secs(2))
+                .is_some()
+        );
+        assert!(
+            s.chat
+                .download_notice(start + Duration::from_secs(3))
+                .is_none()
+        );
+        s.profile_user(User {
+            id: "person".into(),
+            username: "alice".into(),
+            ..Default::default()
+        });
+        assert!(matches!(&s.chat.panel,Panel::Profile(id) if id=="person"));
+        assert_eq!(s.chat.users["person"].username, "alice");
+    }
+    #[test]
+    fn thread_typing_is_scoped() {
+        let mut chat = crate::controller::Chat::default();
+        chat.extra
+            .typing
+            .insert("peer".into(), (std::time::Instant::now(), "root".into()));
+        assert!(chat.typing_names("").is_none());
+        assert!(chat.typing_names("other").is_none());
+        assert!(chat.typing_names("root").is_some());
+    }
+    #[test]
+    fn first_character_and_paste_after_focus_loss() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        let ch = "a".repeat(26);
+        app.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        app.state.chat.channels.push(Channel {
+            id: ch.clone(),
+            ..Default::default()
+        });
+        app.state.chat.current = ch.clone();
+        for _ in 0..2 {
+            frame(&ctx, &mut app, vec![], Modifiers::NONE)
+        }
+        for e in [Event::Text("Я".into()), Event::Paste(" здесь".into())] {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id)
+                }
+            });
+            app.focus = false;
+            frame(&ctx, &mut app, vec![e], Modifiers::NONE)
+        }
+        assert_eq!(app.state.chat.drafts.text(&ch), "Я здесь");
     }
     #[test]
     fn enter_and_shift_enter() {

@@ -35,7 +35,7 @@ pub enum Event {
     Acknowledgement(crate::peer_progress::Ack, bool),
     Boundary(String, String, i64),
     ReadersChanged(String, String),
-    Typing(String, String),
+    Typing(String, String, String),
     Settings,
     Threads,
     Work(bool),
@@ -107,6 +107,10 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         {
             Event::Revoked
         }
+        // A second client may create a channel without a separate user_added event.
+        // Re-read memberships through the existing coalesced refresh, never grant
+        // access based on a channel ID from the socket.
+        "channel_created" if dest["user_id"] == me && !me.is_empty() => Event::Reload,
         "group_added" | "direct_added" | "channel_updated" | "channel_restored"
         | "added_to_team" | "user_added" | "update_team" => Event::Reload,
         "open_dialog" => Event::Dialog(
@@ -146,7 +150,16 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
             data["user_id"].as_str().unwrap_or_default().into(),
             data["status"].as_str().unwrap_or_default().into(),
         ),
-        "typing" => Event::Typing(ch(), data["user_id"].as_str().unwrap_or_default().into()),
+        "typing" => Event::Typing(
+            ch(),
+            data["user_id"].as_str().unwrap_or_default().into(),
+            data["parent_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| data["root_id"].as_str())
+                .unwrap_or_default()
+                .into(),
+        ),
         "preference_changed"
         | "preferences_changed"
         | "preferences_deleted"
@@ -378,6 +391,23 @@ pub async fn listen_with_presence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn created_channel_refreshes_only_the_target_account() {
+        let wire = json!({
+            "event": "channel_created",
+            "data": {"channel_id": "channel", "team_id": "team"},
+            "broadcast": {"user_id": "account"}
+        });
+        assert!(matches!(parse(&wire, "account"), Ok(Some(Event::Reload))));
+        assert!(matches!(parse(&wire, "other"), Ok(None)));
+    }
+    #[test]
+    fn typing_keeps_parent() {
+        let v = serde_json::json!({"event":"typing","broadcast":{"channel_id":"c"},"data":{"user_id":"peer","parent_id":"root"}});
+        assert!(
+            matches!(parse(&v,"me").unwrap(),Some(Event::Typing(c,u,r)) if c=="c" && u=="peer" && r=="root")
+        );
+    }
     #[test]
     fn first_direct_before_channel_list() {
         let data = json!({"event":"posted","data":{"channel_type":"D","post":json!({"id":"p","channel_id":"c","user_id":"u","message":"hi","create_at":42}).to_string()}});

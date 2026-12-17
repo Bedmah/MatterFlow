@@ -266,10 +266,13 @@ impl Post {
 pub struct Metadata {
     pub acknowledgements: Option<Vec<crate::peer_progress::Ack>>,
     pub reactions: Option<Vec<Reaction>>,
+    #[serde(default, deserialize_with = "ordered_files")]
     pub files: Option<Vec<FileInfo>>,
 }
 #[derive(Deserialize, Clone, Default)]
 pub struct FileInfo {
+    #[serde(default)]
+    pub create_at: i64,
     #[serde(default)]
     pub width: i32,
     #[serde(default)]
@@ -290,6 +293,7 @@ pub struct Reaction {
 }
 #[derive(Deserialize)]
 pub struct PostList {
+    pub prev_post_id: Option<String>,
     pub has_next: Option<bool>,
     pub order: Vec<String>,
     pub posts: HashMap<String, Post>,
@@ -401,6 +405,52 @@ impl Post {
             .and_then(|m| m.files.as_deref())
             .unwrap_or_default()
     }
+}
+// The server can return both file_ids and metadata.files in storage order.
+// Upload timestamps survive a reload and are shared by the grid and viewer.
+fn ordered_files<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<FileInfo>>, D::Error> {
+    let mut files = Option::<Vec<FileInfo>>::deserialize(input)?;
+    if let Some(list) = files.as_mut()
+        && list.len() > 1
+        && list.iter().all(|f| f.create_at > 0)
+    {
+        list.sort_by(|a, b| {
+            a.create_at
+                .cmp(&b.create_at)
+                .then_with(|| file_name_order(&a.name, &b.name))
+        });
+    }
+    Ok(files)
+}
+
+// Compare digit sequences without parsing an unbounded number. Equal keys
+// retain their server order. No dependency on machine locale or filesystem.
+fn file_name_order(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (mut x, mut y) = (a.as_bytes(), b.as_bytes());
+    while let (Some(i), Some(j)) = (x.first(), y.first()) {
+        if i.is_ascii_digit() && j.is_ascii_digit() {
+            let digit_run = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+            let (left, rest_x) = x.split_at(digit_run(x));
+            let (right, rest_y) = y.split_at(digit_run(y));
+            let left = &left[left.iter().take_while(|&&d| d == b'0').count()..];
+            let right = &right[right.iter().take_while(|&&d| d == b'0').count()..];
+            let order = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+            if !order.is_eq() {
+                return order;
+            }
+            (x, y) = (rest_x, rest_y);
+        } else {
+            if i != j {
+                return i.cmp(j);
+            }
+            x = &x[1..];
+            y = &y[1..];
+        }
+    }
+    x.len().cmp(&y.len())
 }
 impl FileInfo {
     pub fn video(&self) -> bool {
@@ -577,4 +627,52 @@ pub struct GroupRef {
     pub display_name: String,
     pub allow_reference: bool,
     pub member_count: Option<usize>,
+}
+
+#[cfg(test)]
+mod attachment_order {
+    use super::*;
+    use serde_json::json;
+
+    fn item(name: &str, time: i64) -> serde_json::Value {
+        json!({"id":name,"name":name,"size":1,"create_at":time})
+    }
+
+    fn order(input: Vec<serde_json::Value>) -> Vec<String> {
+        let data: Metadata = serde_json::from_value(json!({"files":input})).unwrap();
+        data.files.unwrap().into_iter().map(|f| f.id).collect()
+    }
+
+    #[test]
+    fn upload_sequence_survives_server_permutation() {
+        for positions in [[1, 2, 0], [0, 2, 1], [2, 1, 0], [0, 1, 2]] {
+            let uploads = [item("z.png", 100), item("a.gif", 101), item("b.png", 102)];
+            assert_eq!(
+                order(positions.map(|i| uploads[i].clone()).into()),
+                ["z.png", "a.gif", "b.png"]
+            );
+        }
+    }
+
+    #[test]
+    fn same_tick_uses_numeric_file_names_and_preserves_ties() {
+        let a = json!({"id":"first","name":"Кадр 2.png","size":1,"create_at":400});
+        assert_eq!(
+            order(vec![item("Кадр 10.png", 400), a, item("Кадр 2.png", 400)]),
+            ["first", "Кадр 2.png", "Кадр 10.png"]
+        );
+        assert_eq!(
+            order(vec![item("z", 3), item("a", 0), item("b", 2)]),
+            ["z", "a", "b"]
+        );
+        for v in [json!({}), json!({"files":null}), json!({"files":[]})] {
+            assert!(
+                serde_json::from_value::<Metadata>(v)
+                    .unwrap()
+                    .files
+                    .unwrap_or_default()
+                    .is_empty()
+            );
+        }
+    }
 }

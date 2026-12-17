@@ -436,3 +436,49 @@ async fn sidebar_preview_uses_cursor_past_system_posts() {
     let p = r.unwrap().unwrap();
     assert_eq!((p.id.as_str(), p.create_at), ("b", 134));
 }
+
+#[tokio::test]
+async fn history_wire_boundary_and_exclusive_cursor() {
+    use matterflow::api::PAGE;
+    let (listen, api) = local().await;
+    let make = |n: usize, prev: Option<&str>| {
+        let mut data = json!({"order":[],"posts":{}});
+        for i in (1..=n).rev() {
+            let id = format!("{i:026}");
+            data["order"].as_array_mut().unwrap().push(json!(id));
+            data["posts"][&id] =
+                json!({"id":id,"channel_id":CH,"user_id":USER,"message":"test","create_at":i});
+        }
+        if let Some(id) = prev {
+            data["prev_post_id"] = id.into()
+        }
+        data
+    };
+    let path = format!(
+        "channels/{CH}/posts?per_page={PAGE}&collapsedThreads=true&collapsedThreadsExtended=true"
+    );
+    let oldest = format!("{:026}", 1);
+    for (n, prev, more) in [
+        (0, None, false),
+        (3, None, false),
+        (PAGE, Some(""), false),
+        (PAGE, None, true),
+        (2, Some(USER), true),
+    ] {
+        let serve = async {
+            let (s, _) = request(&listen, "GET", &path).await;
+            reply(s, 200, "", &make(n, prev).to_string()).await;
+        };
+        let (page, ()) = tokio::join!(api.window_page(CH, None, false, true), serve);
+        let page = page.unwrap();
+        assert_eq!(page.posts.len(), n);
+        assert_eq!(page.before.as_ref(), more.then_some(&oldest));
+    }
+    let serve = async {
+        let (s, _) = request(&listen, "GET", &format!("{path}&before={oldest}")).await;
+        reply(s, 200, "", &make(PAGE, Some(USER)).to_string()).await;
+    };
+    let (page, ()) = tokio::join!(api.window_page(CH, Some(&oldest), false, true), serve);
+    let page = page.unwrap();
+    assert!(page.before.is_none() && page.posts.is_empty());
+}

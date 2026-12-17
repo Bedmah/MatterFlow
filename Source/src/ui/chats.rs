@@ -105,6 +105,7 @@ impl App {
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
         let blocked = choices::showing(ctx, &self.state.chat)
+            || self.state.chat.navigator.group.is_some()
             || self.uploads.editing()
             || self.initial_choices()
             || self.state.chat.extra.viewer.is_some()
@@ -239,6 +240,40 @@ impl App {
         } else {
             self.navigation(ctx, w, panel);
         }
+        let c = &self.state.chat;
+        if !blocked
+            && !c.parked_chat
+            && !c.lookup.active
+            && !c.list_focus
+            && matches!(c.panel, Panel::Closed | Panel::Thread(_))
+            && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion)
+            && c.active().is_some()
+            && ctx.memory(|m| m.focused().is_none())
+            && ctx.input(|i| {
+                i.focused
+                    && (i.events.iter().any(|e| {
+                        matches!(e,Event::Text(v) if !v.is_empty()) || matches!(e, Event::Paste(_))
+                    }) || paste::requested())
+            })
+        {
+            // Route before TextEdit reads the first event. A split view defaults to the main conversation.
+            let root = match &c.panel {
+                Panel::Thread(id)
+                    if !c.thread_ui.detached
+                        && (c.desk.page == Shelf::Discussion
+                            || c.thread_ui.expanded
+                            || ctx.available_rect().width() < 660.
+                            || c.thread_ui.editor_focus) =>
+                {
+                    id.as_str()
+                }
+                _ => "",
+            };
+            let slot = crate::controller::slot(&c.current, root);
+            if c.valid_slot(&slot) {
+                ctx.memory_mut(|m| m.request_focus(Id::new(("compose", &c.dm_scope, &slot))));
+            }
+        }
         if self.state.chat.desk.page == Shelf::Discussion {
             self.discussions(ctx);
             return;
@@ -285,7 +320,16 @@ impl App {
                         .active()
                         .map(|c| c.title(&chat.me.id, &chat.users))
                         .unwrap_or_else(|| "MatterFlow".into());
-                    let width = (ui.available_width() - 163.).max(1.);
+                    let compact = ui.available_width() < 360.;
+                    let back = !chat.desk.last_channels.is_empty();
+                    let gap = ui.spacing().item_spacing.x;
+                    let tools = 34.
+                        + 34.
+                        + 30.
+                        + 3. * gap
+                        + if back { 32. + gap } else { 0. }
+                        + if compact { 0. } else { 34. + gap };
+                    let width = (ui.available_width() - tools).max(1.);
                     let contact = chat
                         .active()
                         .and_then(|ch| ch.peer(&chat.me.id))
@@ -421,7 +465,34 @@ impl App {
                             self.focus = false;
                             self.state.global(true)
                         }
-                        if !self.state.chat.desk.last_channels.is_empty()
+                        let pinned = matches!(self.state.chat.panel, Panel::Pinned);
+                        let pin = tool(
+                            ui,
+                            "pin",
+                            if pinned {
+                                t("Закрыть закреплённые", "Close pinned messages")
+                            } else {
+                                t("Закреплённые сообщения", "Pinned messages")
+                            },
+                            34.,
+                        );
+                        qa_rect(ui, &self.state, "qa_chat_pins", pin.rect);
+                        if pinned {
+                            ui.painter().circle_filled(
+                                pin.rect.center_bottom() - vec2(0., 3.),
+                                2.,
+                                acc_color(),
+                            );
+                        }
+                        if pin.clicked() {
+                            self.focus = false;
+                            if pinned {
+                                self.state.dismiss()
+                            } else {
+                                self.state.collection(Panel::Pinned)
+                            }
+                        }
+                        if back
                             && tool(
                                 ui,
                                 "arrow-left",
@@ -434,11 +505,7 @@ impl App {
                             self.state.open(ch);
                             self.state.chat.desk.last_channels.pop();
                         }
-                        if icon(ui, "reload", t("Обновить", "Refresh")) {
-                            self.state.error = None;
-                            self.state.teams();
-                            self.state.page(false)
-                        }
+                        let mut refresh = !compact && icon(ui, "reload", t("Обновить", "Refresh"));
                         if let Some(ch) = self.state.chat.active() {
                             let (_, r) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
                             mark(
@@ -454,6 +521,19 @@ impl App {
                             );
                             let mut choice = None;
                             Popup::menu(&r).show(|ui| {
+                                if compact
+                                    && kit::command(
+                                        ui,
+                                        "refresh-cw",
+                                        t("Обновить", "Refresh"),
+                                        false,
+                                        false,
+                                    )
+                                    .clicked()
+                                {
+                                    refresh = true;
+                                    ui.close();
+                                }
                                 choice = leave_menu(ui, &self.state.chat, ch, lang);
                             });
                             qa_rect(ui, &self.state, "qa_chat_actions", r.rect);
@@ -461,6 +541,11 @@ impl App {
                             if let Some(cmd) = choice {
                                 self.state.command(cmd);
                             }
+                        }
+                        if refresh {
+                            self.state.error = None;
+                            self.state.teams();
+                            self.state.page(false)
                         }
                     });
                 });

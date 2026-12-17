@@ -473,13 +473,21 @@ impl Api {
                 path.push_str(id(p)?);
             }
             let list: PostList = self.get(&path).await?;
+            // The server cursor points to the neighbour, but "before" is exclusive.
+            // Use the oldest returned ID, otherwise a post is skipped. Older
+            // servers omit prev_post_id, so fall back to the raw page length.
+            let more = forward
+                || list
+                    .prev_post_id
+                    .as_deref()
+                    .map_or(list.order.len() >= PAGE, |id| !id.is_empty());
             let next = if forward {
                 list.order.first()
             } else {
                 list.order.last()
             }
             .cloned();
-            if next.is_none() || next == cursor {
+            if next.is_none() || next == cursor || next.as_deref() == edge {
                 return Ok(result);
             }
             result.posts = list
@@ -489,6 +497,9 @@ impl Api {
                     p.channel_id == ch && p.delete_at == 0 && (!crt || p.root_id.is_empty())
                 })
                 .collect();
+            if !more {
+                return Ok(result);
+            }
             cursor = next;
             if !result.posts.is_empty() {
                 break;

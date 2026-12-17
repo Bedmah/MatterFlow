@@ -3,6 +3,8 @@
 mod controller;
 #[path = "../assets/mark.rs"]
 mod mark;
+#[path = "../src/tray_loop.rs"]
+mod tray_loop;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 use eframe::egui::*;
@@ -307,6 +309,7 @@ impl eframe::App for Lab {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(100));
+        let empty_count = self.count("/event/empty");
         let denied = self.count("/event/denied");
         let granted = self.count("/event/granted");
         let restored = self.count("/event/restored");
@@ -491,6 +494,10 @@ impl eframe::App for Lab {
             }
             330 => {
                 click(&mut self.events, "qa_add_service");
+                self.phase(329)
+            }
+            329 => {
+                click(&mut self.events, "qa_create_web");
                 self.phase(331)
             }
             331 => {
@@ -511,7 +518,10 @@ impl eframe::App for Lab {
                 self.other = a.id;
                 self.phase(300)
             }
-            300 if self.app.dock.webs[&second].phase == Phase::Unknown && ms > 1050 => {
+            300 if self.app.dock.webs[&second].phase == Phase::Unknown
+                && ms > 1050
+                && (empty_count >= 3 || ms > 6000) =>
+            {
                 assert_eq!(self.count("/event/empty"), 3);
                 assert_eq!(self.app.dock.webs[&Page::Express].site_visible, Some(false));
                 assert_eq!(self.app.dock.webs[&second].decisions[0], None);
@@ -1167,7 +1177,7 @@ fn main() -> eframe::Result {
         viewport: ViewportBuilder::default().with_inner_size([1180., 750.]),
         ..Default::default()
     };
-    eframe::run_native(
+    tray_loop::run(
         "MatterFlow · Windows QA",
         opts,
         Box::new(move |cc| {

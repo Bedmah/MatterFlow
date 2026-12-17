@@ -35,6 +35,7 @@ pub struct Prefs {
     pub flat_dms: HashSet<String>,
     pub chat_setup: HashSet<String>,
     pub setup_stamp: String,
+    pub interface_zoom: i32,
     pub deferred_folders: bool,
     pub setup_skip: bool,
     pub link_cards: bool,
@@ -118,6 +119,7 @@ impl Default for Prefs {
             flat_dms: HashSet::new(),
             chat_setup: HashSet::new(),
             setup_stamp: String::new(),
+            interface_zoom: 100,
             deferred_folders: false,
             setup_skip: false,
             link_cards: true,
@@ -264,6 +266,7 @@ impl Services {
         }
         cfg.names_chosen = true;
         cfg.text_size = cfg.text_size.clamp(13, 20);
+        cfg.interface_zoom = cfg.interface_zoom.clamp(60, 200);
         if !cfg.migrated {
             cfg.migrated = true;
             cfg.accounts = vec![Account {
@@ -892,6 +895,7 @@ impl App {
         } else {
             d.page
         };
+
         TopBottomPanel::top("services")
             .exact_height(height)
             .frame(
@@ -1092,8 +1096,8 @@ impl App {
                                 ui,
                                 "support",
                                 t(
-                                    "Поддержка разработчика • @bebmah",
-                                    "Developer support • @bebmah",
+                                    "Поддержка разработчика • Telegram @bebmah",
+                                    "Developer support • Telegram @bebmah",
                                 ),
                                 side,
                             );
@@ -1119,20 +1123,7 @@ impl App {
                                     quick = true;
                                     ui.close()
                                 }
-                                if kit::command(
-                                    ui,
-                                    "life-buoy",
-                                    t("Поддержка · @bebmah", "Support · @bebmah"),
-                                    false,
-                                    false,
-                                )
-                                .clicked()
-                                {
-                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                        super::settings::SUPPORT_URL,
-                                    ));
-                                    ui.close()
-                                }
+                                super::support::developer(ui, lang);
                             });
                         }
                         if quick {
@@ -1213,6 +1204,7 @@ impl App {
                 pop = Some(*p)
             }
         }
+
         if d.cfg.shortcuts
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::D))
         {
@@ -1655,7 +1647,9 @@ if wide||!d.details{
                             }
                         });
     }
-    if kit::command(ui,"plus","eXpress",false,false).clicked(){
+    let add_web = kit::command(ui,"plus","eXpress",false,false);
+    qa_rect(ui,s,"qa_create_web",add_web.rect);
+    if add_web.clicked(){
         d.park_edit();d.edit=Some(d.new_draft.take().unwrap_or_else(||Account::fresh(d.lab)));d.adding=true;d.details=true;tab=1;d.error=None;ui.close()
     }
  });

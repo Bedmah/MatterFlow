@@ -49,7 +49,15 @@ try{
  }
  Copy-Item ../LICENSE $bin
  & "$PSScriptRoot/notices.ps1" -OutDir $bin
- & "$PSScriptRoot/sbom.ps1" -OutputFile "$assets/SBOM.json"
+ if(Get-Command makensis.exe -ErrorAction SilentlyContinue){
+   $nsisVersion = & makensis.exe /VERSION
+ }else{
+   $argsVersion = @('-d','Ubuntu','--exec','/usr/sbin/runuser','-u','nobody','--')
+   if($env:MF_NSIS_ROOT){$argsVersion+=@('/usr/bin/env',"NSISDIR=$env:MF_NSIS_ROOT/usr/share/nsis")}
+   $nsisVersion = & wsl.exe @argsVersion "$env:MF_NSIS_ROOT/usr/bin/makensis" -VERSION
+ }
+ if($LASTEXITCODE -or $nsisVersion -notmatch '^v?[0-9][.0-9a-zA-Z-]*$'){throw 'Cannot determine NSIS version'}
+ & "$PSScriptRoot/sbom.ps1" -OutputFile "$assets/SBOM.json" -NsisVersion $nsisVersion.TrimStart('v')
  $names="MatterFlow-$version-Setup-x64.exe","SBOM.json"
  New-Installer $bin (Join-Path $assets $names[0]) $version
  $names|ForEach-Object{"$((Get-FileHash -LiteralPath (Join-Path $assets $_)).Hash.ToLowerInvariant())  $_"}|Set-Content "$assets/SHA256SUMS.txt" -Encoding ascii

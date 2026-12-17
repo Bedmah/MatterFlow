@@ -1072,6 +1072,6 @@ fn scene(s: &mut controller::Controller, case: u8) {
     c.feed.page(rows);
     c.epoch += 1;
     c.extra.unread = 0;
-    c.more = false;
+    c.feed.before = None;
     c.go_end = true;
 }

@@ -551,6 +551,13 @@ if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone(
 let wall=kit::row(ui,"image",t("Фон чата","Chat background"),"");
 qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();self.settings_page=13;}
     kit::toggle(ui,&mut cfg.compact_rows,t("Компактный список чатов","Compact chat list"));
+    kit::section(ui,t("Масштаб интерфейса","Interface zoom"));
+    ui.horizontal_wrapped(|ui|{
+        let old=cfg.interface_zoom;
+        ui.add(Slider::new(&mut cfg.interface_zoom,60..=200).step_by(5.).suffix("%"));
+        if ui.button(t("Сбросить","Reset")).clicked(){cfg.interface_zoom=100}
+        if old!=cfg.interface_zoom{ctx.set_zoom_factor(cfg.interface_zoom as f32/100.);}
+    });
     kit::section(ui,t("Размер сообщения","Message size"));
     ui.add(Slider::new(&mut cfg.text_size,13..=20));
     Frame::NONE.fill(field_color()).inner_margin(12).corner_radius(12).show(ui,|ui|{ui.label(RichText::new(t("Так выглядит текст переписки","A preview of the message text")).size(cfg.text_size as f32));});
@@ -635,7 +642,7 @@ if ui.add_enabled(!q.history.is_empty()||!s.chat.extra.recent.is_empty(),button(
    }
    10=>{
     kit::toggle(ui,&mut cfg.shortcuts,t("Переключать сервисы по Ctrl+1…9","Switch services with Ctrl+1…9"));
-    for (key,caption) in [("Ctrl+K",t("Глобальный поиск","Global search")),("Ctrl+F",t("Поиск по чату","Search chat")),("Ctrl+Shift+F",t("Поиск в обсуждении","Search thread")),("Alt+↑ / ↓",t("Сменить папку","Switch folder")),("Alt+←",t("Вернуться в чат","Previous chat")),("Shift+Enter",t("Новая строка","Line break")),("Esc",t("На уровень назад","Go back")),("Ctrl+± / 0",t("Масштаб eXpress","eXpress zoom"))]{ui.horizontal(|ui|{ui.add_sized([138.,30.],Label::new(title(key,14.)));ui.label(caption);});}
+    for (key,caption) in [("Ctrl+K",t("Глобальный поиск","Global search")),("Ctrl+F",t("Поиск по чату","Search chat")),("Ctrl+Shift+F",t("Поиск в обсуждении","Search thread")),("Alt+↑ / ↓",t("Сменить папку","Switch folder")),("Alt+←",t("Вернуться в чат","Previous chat")),("Shift+Enter",t("Новая строка","Line break")),("Esc",t("На уровень назад","Go back")),("Ctrl+± / 0",t("Масштаб активного окна","Zoom active window"))]{ui.horizontal(|ui|{ui.add_sized([138.,30.],Label::new(title(key,14.)));ui.label(caption);});}
    }
    11=>{
     if s.chat.extra.plugins.iter().any(|p|p=="playbooks")&&kit::row(ui,"list","Playbooks","").clicked(){s.playbooks(true,0,None)}
@@ -668,29 +675,33 @@ contact(ui,l);}
 }
 
 pub(super) const SUPPORT_URL: &str = "https://t.me/bebmah";
+pub(super) fn telegram(ui: &Ui, center: Pos2) {
+    let p = ui.painter();
+    p.circle_filled(center, 14., Color32::from_rgb(35, 157, 220));
+    let points = [
+        (-9., -0.1),
+        (8.2, -6.8),
+        (5.4, 7.2),
+        (-2.2, 1.9),
+        (4.5, -3.9),
+        (-4.2, 1.5),
+    ];
+    for tri in [[0, 1, 5], [1, 4, 5], [1, 2, 4], [4, 2, 3]] {
+        p.add(Shape::convex_polygon(
+            tri.into_iter()
+                .map(|i| center + vec2(points[i].0, points[i].1))
+                .collect(),
+            Color32::WHITE,
+            Stroke::NONE,
+        ));
+    }
+}
 pub(super) fn contact(ui: &mut Ui, l: Lang) -> (Rect, Rect) {
     let t = |a, b| l.t(a, b);
     ui.separator();
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::splat(30.), Sense::hover());
-        ui.painter()
-            .circle_filled(r.center(), 14., Color32::from_rgb(35, 157, 220));
-        let pts = [
-            (-9., 0.),
-            (8., -7.),
-            (5., 7.),
-            (-2., 2.),
-            (4., -4.),
-            (-4., 1.),
-        ];
-        let pt = |(x, y)| r.center() + vec2(x, y);
-        for [i, j, k] in [[0, 1, 5], [1, 2, 3], [1, 3, 4]] {
-            ui.painter().add(Shape::convex_polygon(
-                vec![pt(pts[i]), pt(pts[j]), pt(pts[k])],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
-        }
+        telegram(ui, r.center());
         let link = ui.hyperlink_to(
             t(
                 "Разработчик · Telegram @bebmah",

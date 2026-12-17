@@ -33,6 +33,8 @@ pub struct Navigator {
     pub group: Option<String>,
     pub people: Vec<User>,
     pub group_more: bool,
+    pub group_filter: String,
+    pub(super) group_page: usize,
     pub group_denied: bool,
     pub(super) confirmed: VecDeque<String>,
     pub(super) channel: String,
@@ -177,11 +179,13 @@ impl Controller {
         let id = group.id.clone();
         if !more {
             nav.people.clear();
+            nav.group_filter.clear();
+            nav.group_page = 0;
             nav.group_denied = false;
         }
         nav.group_more = false;
         nav.group = Some(name.clone());
-        let page = nav.people.len() / 60;
+        let page = nav.group_page;
         self.run("reference-members", async move {
             Ok(Reply::GroupPeople(
                 name,
@@ -372,9 +376,7 @@ impl Controller {
     pub fn note_visible(&mut self, thread: bool, indices: &[usize], focused: bool) {
         let c = &mut self.chat;
         let nav = &mut c.navigator;
-        if nav.channel != c.current {
-            return;
-        }
+        // Jump targets (including pinned replies) are independent of unread snapshots.
         if thread
             && let Some(id) = nav.pending.clone()
             && matches!(c.panel, Panel::Thread(_))
@@ -383,7 +385,7 @@ impl Controller {
                 c.thread_ui.jump = Some(id);
                 nav.pending = None;
                 self.ctx.request_repaint();
-            } else if !self.jobs.contains_key("panel") {
+            } else if !self.jobs.contains_key("panel") && !c.thread_ui.failed {
                 if c.extra.more_thread {
                     self.thread_page(true);
                     return;
@@ -391,6 +393,9 @@ impl Controller {
                     nav.pending = None;
                 }
             }
+        }
+        if nav.channel != c.current {
+            return;
         }
         let map = &mut nav.entered[usize::from(thread)];
         if !focused || c.parked_chat || !self.foreground || nav.pane.is_empty() || c.loading {

@@ -3,12 +3,17 @@ use std::collections::{HashMap, VecDeque};
 pub const LIMIT: usize = 1200;
 #[derive(Default)]
 pub struct Timeline {
+    /// Exclusive history edge travels with the cached posts. None means no older page.
+    pub before: Option<String>,
     pub posts: Vec<Post>,
     pub version: u64,
     removed: VecDeque<String>,
 }
 impl Timeline {
     pub fn delete(&mut self, id: String) {
+        if self.removed.contains(&id) {
+            return;
+        }
         self.posts.retain(|p| p.id != id);
         self.removed.push_back(id);
         if self.removed.len() > LIMIT {
@@ -36,14 +41,66 @@ impl Timeline {
             self.posts.insert(i, post);
             if self.posts.len() > LIMIT {
                 self.posts.remove(0);
+                self.before = self.posts.first().map(|p| p.id.clone());
             }
         }
         self.version += 1
     }
     pub fn page(&mut self, posts: Vec<Post>) {
-        for p in posts {
-            self.upsert(p)
+        self.merge_window(posts, false);
+    }
+    /// Merge before trimming. Replayed pages may overlap after reconnect.
+    /// Return true only if a distinct record fell off the opposite edge.
+    pub fn merge_window(&mut self, posts: Vec<Post>, older: bool) -> bool {
+        if posts.is_empty() {
+            return false;
         }
+        if posts.len() < 24 && posts.len() + self.posts.len() <= LIMIT {
+            for p in posts {
+                self.upsert(p);
+            }
+            return false;
+        }
+        let mut removed = std::collections::HashSet::new();
+        for p in posts.iter().filter(|p| p.delete_at != 0) {
+            if removed.insert(p.id.clone()) {
+                self.delete(p.id.clone());
+            }
+        }
+        let mut positions: HashMap<_, _> = self
+            .posts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.clone(), i))
+            .collect();
+        let initial = self.posts.len();
+        for p in posts {
+            if removed.contains(&p.id) || self.removed.contains(&p.id) {
+                continue;
+            }
+            if let Some(&i) = positions.get(&p.id) {
+                if self.posts[i].update_at > p.update_at {
+                    continue;
+                }
+                self.posts[i] = p;
+            } else {
+                positions.insert(p.id.clone(), self.posts.len());
+                self.posts.push(p);
+            }
+            self.version += 1;
+        }
+        if self.posts.len() > initial {
+            self.posts
+                .sort_unstable_by(|a, b| (a.create_at, &a.id).cmp(&(b.create_at, &b.id)));
+        }
+        let extra = self.posts.len().saturating_sub(LIMIT);
+        if older {
+            self.posts.truncate(LIMIT);
+        } else if extra > 0 {
+            self.posts.drain(..extra);
+            self.before = self.posts.first().map(|p| p.id.clone());
+        }
+        extra > 0
     }
 }
 #[derive(Default)]
@@ -82,6 +139,50 @@ mod tests {
         }
     }
     #[test]
+    fn repeated_deletion_cannot_evict_other_tombstones() {
+        let mut t = Timeline::default();
+        t.delete("1".into());
+        for _ in 0..=LIMIT {
+            t.delete("2".into());
+        }
+        t.page(vec![item(1, 1)]);
+        assert!(t.posts.is_empty());
+    }
+    #[test]
+    fn seeded_replay() {
+        let mut seed = 0x5EED_u32;
+        let mut t = Timeline::default();
+        let mut oracle = std::collections::BTreeMap::new();
+        let mut deleted = std::collections::HashSet::new();
+        for step in 1..=6000 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let id = i64::from(seed >> 16) % 300;
+            if seed.is_multiple_of(41) {
+                t.delete(id.to_string());
+                deleted.insert(id);
+                oracle.remove(&id);
+            } else {
+                let v = if seed.is_multiple_of(3) {
+                    step / 2
+                } else {
+                    step
+                };
+                t.page(vec![item(id, v), item(id, v)]);
+                if !deleted.contains(&id) {
+                    let old = oracle.entry(id).or_insert(0i64);
+                    *old = (*old).max(v);
+                }
+            }
+            assert!(
+                t.posts
+                    .iter()
+                    .map(|p| (p.create_at, p.update_at))
+                    .eq(oracle.iter().map(|(&k, &v)| (k, v))),
+                "step {step}"
+            );
+        }
+    }
+    #[test]
     fn no_resurrection() {
         let mut t = Timeline::default();
         t.upsert(item(2, 8));
@@ -100,6 +201,32 @@ mod tests {
         assert_eq!(d.text("a"), "Привет");
         d.clear("a");
         assert!(!d.has("a"))
+    }
+    #[test]
+    fn page_boundaries_and_direction() {
+        for n in [0, 1, 23, 24, 25, LIMIT - 1, LIMIT, LIMIT + 1] {
+            for older in [true, false] {
+                let mut t = Timeline::default();
+                let more = t.merge_window((0..n as i64).map(|id| item(id, 1)).collect(), older);
+                assert_eq!(more, n > LIMIT);
+                let start = if older { 0 } else { n.saturating_sub(LIMIT) };
+                assert!(
+                    t.posts
+                        .iter()
+                        .map(|p| p.create_at)
+                        .eq((start..start + n.min(LIMIT)).map(|k| k as i64))
+                );
+                if n > 1 {
+                    let mut gone = item(1, 2);
+                    gone.delete_at = 2;
+                    let mut page = vec![item(1, 1); 24];
+                    page.push(gone);
+                    page.push(item(1, 3));
+                    assert!(!t.merge_window(page, older));
+                    assert!(t.posts.iter().all(|p| p.id != "1"));
+                }
+            }
+        }
     }
     #[test]
     fn bounded_stream() {

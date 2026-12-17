@@ -126,26 +126,21 @@ impl Controller {
                 let ch = self.chat.current.clone();
                 self.chat.loading = true;
                 self.run("page", async move {
-                    let mut posts = a.channel_page(&ch, None, false).await?;
-                    let mut previous = String::new();
-                    while posts.len() < LIMIT
-                        && posts.len() >= PAGE
-                        && posts.first().is_some_and(|p| p.create_at > from)
+                    let mut window = a.window_page(&ch, None, false, false).await?;
+                    while window.posts.len() < LIMIT
+                        && window.posts.first().is_some_and(|p| p.create_at > from)
                     {
-                        let before = posts[0].id.clone();
-                        if before == previous {
+                        let Some(before) = window.before.as_deref() else {
+                            break;
+                        };
+                        let mut earlier = a.window_page(&ch, Some(before), false, false).await?;
+                        if earlier.posts.is_empty() {
                             break;
                         }
-                        previous = before.clone();
-                        let mut earlier = a.channel_page(&ch, Some(&before), false).await?;
-                        let full = earlier.len() >= PAGE;
-                        earlier.append(&mut posts);
-                        posts = earlier;
-                        if !full {
-                            break;
-                        }
+                        earlier.posts.append(&mut window.posts);
+                        window = earlier;
                     }
-                    Ok(Reply::Page(ch, false, posts))
+                    Ok(Reply::RawPage(ch, window))
                 });
             } else {
                 self.page(false);

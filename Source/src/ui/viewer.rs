@@ -145,6 +145,12 @@ fn rotate(v: Vec2, n: u8) -> Vec2 {
         _ => v,
     }
 }
+fn fit_scale(canvas: Vec2, rotated: Vec2, px: f32) -> f32 {
+    (canvas.x / rotated.x)
+        .min(canvas.y / rotated.y)
+        .min(4. / px)
+        .max(0.0001)
+}
 fn zoom_at(pan: Vec2, point: Vec2, ratio: f32) -> Vec2 {
     point - (point - pan) * ratio
 }
@@ -464,10 +470,7 @@ impl Viewer {
             let [w, h] = pic.current().size;
             size = vec2(w as f32, h as f32);
             let rotated = rotate(size, self.turn).abs();
-            fit = (canvas.width() / rotated.x)
-                .min(canvas.height() / rotated.y)
-                .min(1. / px)
-                .max(0.0001);
+            fit = fit_scale(canvas.size(), rotated, px);
             if r.double_clicked() && canvas.contains(pointer) {
                 if (self.zoom - 1.).abs() < 0.001 {
                     factor = 1. / (fit * px)
@@ -506,6 +509,13 @@ impl Viewer {
                 canvas.size(),
             );
             let center = canvas.center() + self.pan;
+            let image = Rect::from_center_size(center, rotate(size, self.turn).abs() * scale);
+            if !popup && r.clicked_by(PointerButton::Primary) && !image.contains(pointer) {
+                close = true;
+                if self.full {
+                    self.closing = Some(now);
+                }
+            }
             for (tile, tx) in &pic.textures {
                 let mut mesh = Mesh::with_texture(tx.id());
                 mesh.add_rect_with_uv(
@@ -966,6 +976,12 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn larger_preview_respects_canvas_and_dpi() {
+        assert_eq!(fit_scale(vec2(1200., 700.), vec2(600., 350.), 1.25), 2.);
+        assert_eq!(fit_scale(vec2(1200., 700.), vec2(600., 1400.), 1.25), 0.5);
+        assert_eq!(fit_scale(vec2(1200., 700.), vec2(40., 40.), 2.), 2.);
+    }
     #[test]
     fn boundaries_and_rotation() {
         let v = vec2(12., -28.);

@@ -11,41 +11,21 @@ pub(super) fn status(l: Lang, key: &str) -> &'static str {
         _ => "",
     }
 }
-fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
-    let raw = raw.trim();
-    let value = if login {
-        raw.trim_start_matches('@')
-    } else {
-        raw
-    };
-    if value.is_empty()
-        || value.chars().any(|c| c.is_control() || c.is_whitespace())
-        || (!login && (!value.contains('@') || value.contains('*')))
-    {
+fn copy_login(ui: &mut Ui, l: Lang, raw: &str) {
+    let value = raw.trim().trim_start_matches('@');
+    if value.is_empty() || value.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return;
     }
-    let label = if login {
-        format!("@{value}")
-    } else {
-        value.to_string()
-    };
-    let tip = if login {
-        l.t("Скопировать логин", "Copy username")
-    } else {
-        l.t("Скопировать почту", "Copy email")
-    };
+    let label = format!("@{value}");
+    let tip = l.t("Скопировать логин", "Copy username");
     let painter = ui.painter().clone();
     let bg = painter.add(Shape::Noop);
     let b = ui
         .add(
-            Label::new(
-                RichText::new(&label)
-                    .size(if login { 13. } else { 14. })
-                    .color(acc_color()),
-            )
-            .wrap()
-            .selectable(true)
-            .sense(Sense::click_and_drag()),
+            Label::new(RichText::new(&label).size(13.).color(acc_color()))
+                .wrap()
+                .selectable(true)
+                .sense(Sense::click_and_drag()),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
     let id = b.id.with("copied");
@@ -56,33 +36,23 @@ fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
         );
     }
     if cfg!(feature = "lab") {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                Id::new(if login {
-                    "qa_login_value"
-                } else {
-                    "qa_email_value"
-                }),
-                b.rect,
-            )
-        });
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("qa_login_value"), b.rect));
     }
-    let mut copy = b.clicked_by(PointerButton::Primary).then_some(value);
+    let mut copy = (b.clicked() || b.secondary_clicked()).then_some(value);
     b.context_menu(|ui| {
         if ui.button(tip).clicked() {
             copy = Some(value);
             ui.close();
         }
-        if login {
-            let a = ui.button(l.t("Скопировать с @", "Copy with @"));
-            if cfg!(feature = "lab") {
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(Id::new("qa_with_at"), a.rect));
-            }
-            if a.clicked() {
-                copy = Some(label.as_str());
-                ui.close();
-            }
+        let a = ui.button(l.t("Скопировать с @", "Copy with @"));
+        if cfg!(feature = "lab") {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(Id::new("qa_with_at"), a.rect));
+        }
+        if a.clicked() {
+            copy = Some(label.as_str());
+            ui.close();
         }
     });
     let now = ui.input(|i| i.time);
@@ -93,7 +63,11 @@ fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
         ui.data_mut(|d| d.insert_temp(id, (now + 1.5, ok)));
         ui.ctx().request_repaint();
     }
-    if let Some((until, ok)) = ui
+    copy_feedback(b, id, now, tip, l);
+}
+fn copy_feedback(b: Response, id: Id, now: f64, tip: &str, l: Lang) {
+    if let Some((until, ok)) = b
+        .ctx
         .data(|d| d.get_temp::<(f64, bool)>(id))
         .filter(|v| v.0 > now)
     {
@@ -109,12 +83,12 @@ fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
             ),
             (false, _) => (bad_color(), Color32::WHITE),
         };
-        let window = ui.ctx().content_rect().shrink(4.);
-        let width = if ok { 129. } else { 170. };
+        let window = b.ctx.content_rect().shrink(4.);
+        let width = (if ok { 129_f32 } else { 170. }).min(window.width().max(1.));
         let at = b.rect.right_center() + vec2(width / 2. + 9., 0.);
-        let at = if at.x + width / 2. > ui.clip_rect().right() {
+        let at = if at.x + width / 2. > window.right() {
             pos2(
-                (ui.clip_rect().right() - width / 2.).max(window.left() + width / 2.),
+                (b.rect.right().min(window.right()) - width / 2.).max(window.left() + width / 2.),
                 b.rect.top() - 16.,
             )
         } else {
@@ -122,12 +96,13 @@ fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
         };
         let badge = Rect::from_center_size(
             pos2(
-                at.x.clamp(window.left() + width / 2., window.right() - width / 2.),
-                at.y.max(window.top() + 14.),
+                at.x.max(window.left() + width / 2.)
+                    .min(window.right() - width / 2.),
+                at.y.max(window.top() + 14.).min(window.bottom() - 14.),
             ),
             vec2(width, 28.),
         );
-        let p = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, id));
+        let p = b.ctx.layer_painter(LayerId::new(Order::Tooltip, id));
         p.rect_filled(badge, 9, bg);
         if ok {
             let a = badge.left_center() + vec2(12., 0.);
@@ -147,27 +122,141 @@ fn copy_field(ui: &mut Ui, l: Lang, raw: &str, login: bool) {
             semibold(13.),
             fg,
         );
-        ui.ctx()
+        b.ctx
             .request_repaint_after(Duration::from_secs_f64(until - now));
     } else {
         b.on_hover_text(tip);
     }
 }
+fn copy_value(r: Response, value: &str, l: Lang) {
+    let r = r.on_hover_cursor(CursorIcon::PointingHand);
+    let id = r.id.with("field-copy");
+    let now = r.ctx.input(|i| i.time);
+    if r.clicked() || r.secondary_clicked() {
+        r.ctx.copy_text(value.into());
+        r.ctx.data_mut(|d| d.insert_temp(id, (now + 1.5, true)));
+        r.ctx.request_repaint();
+    }
+    copy_feedback(
+        r,
+        id,
+        now,
+        l.t("ЛКМ или ПКМ · Скопировать", "Left or right click to copy"),
+        l,
+    );
+}
+#[test]
+fn profile_copy_buttons() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, false);
+    let mut pos = Pos2::ZERO;
+    for button in [PointerButton::Primary, PointerButton::Secondary] {
+        for phase in 0..3 {
+            let events = if phase == 0 {
+                vec![]
+            } else {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: phase == 1,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]
+            };
+            let out = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(268.);
+                        pos = ui.cursor().min + vec2(36., 31.);
+                        contact(ui, "Должность", "Инженер", Lang(false));
+                        let top = ui.cursor().min;
+                        contact_row(
+                            ui,
+                            "Статус",
+                            "На встрече",
+                            Lang(false),
+                            Some((&mut app.media, &[], "heart")),
+                        );
+                        assert!(ui.cursor().min.y > top.y + 40.);
+                    });
+                },
+            );
+            if phase == 2 {
+                assert!(out.shapes.iter().any(|sh|matches!(&sh.shape,Shape::Mesh(mesh) if mesh.vertices.iter().any(|v|v.color==Color32::from_rgb(242,84,108)))));
+                assert!(out.shapes.iter().any(
+                    |sh| matches!(&sh.shape,Shape::Text(x) if x.galley.text()=="Скопировано")
+                ));
+                assert!(
+                    out.platform_output
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd,OutputCommand::CopyText(v) if v=="Инженер"))
+                );
+            }
+        }
+    }
+}
 fn contact(ui: &mut Ui, label: &str, value: &str, l: Lang) {
-    if value.is_empty() {
+    contact_row(ui, label, value, l, None)
+}
+fn contact_row(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    l: Lang,
+    icon: Option<(&mut media::Media, &[Emoji], &str)>,
+) {
+    if value.trim().is_empty() {
         return;
     }
-    ui.add_space(5.);
-    ui.label(small(label));
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add(Label::new(value).sense(Sense::click()).selectable(true))
-            .on_hover_text(l.t("Копировать", "Copy"))
-            .clicked()
-        {
-            ui.ctx().copy_text(value.to_owned())
+    let email = label == "Email";
+    let pad = if icon.is_some() { 26. } else { 0. };
+    let width = (ui.available_width() - 42.).max(40.);
+    let caption = ui
+        .painter()
+        .layout(label.to_owned(), semibold(12.), dim_color(), width);
+    let body = ui.painter().layout(
+        value.to_owned(),
+        font(15.),
+        if email { acc_color() } else { txt_color() },
+        (width - pad).max(28.),
+    );
+    let height = caption.size().y + body.size().y.max(20.) + 18.;
+    let (r, b) = kit::line(ui, height);
+    if email && cfg!(feature = "lab") {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("qa_email_value"), r));
+    }
+    if ui.is_rect_visible(r) {
+        let at = r.left_top() + vec2(10., 7.);
+        let y = at.y + caption.size().y + 3.;
+        ui.painter().galley(at, caption, dim_color());
+        if let Some((m, list, name)) = icon {
+            popup::paint_emoji(ui, m, list, name, pos2(at.x + 10., y + 10.), 19., true);
         }
-    });
+        ui.painter().galley(pos2(at.x + pad, y), body, txt_color());
+        ui.painter().hline(
+            r.left() + 10. ..=r.right() - 10.,
+            r.bottom(),
+            Stroke::new(1_f32, line_color()),
+        );
+        if b.hovered() || b.has_focus() {
+            mark(
+                ui,
+                r.right_center() - vec2(17., 0.),
+                "copy",
+                16.,
+                acc_color(),
+            );
+        }
+        copy_value(b, value, l);
+    }
 }
 impl App {
     pub(super) fn panel(&mut self, ctx: &Context, w: f32) {
@@ -183,6 +272,7 @@ impl App {
         let mut channel = None;
         let mut chosen_width = self.dock.cfg.details_width;
         let mut draw_panel = |ui: &mut Ui| {
+            let pins = matches!(panel, Panel::Pinned);
             let caption = match &panel {
                 Panel::Search => t("Поиск", "Search"),
                 Panel::Thread(_) => t("Тред", "Thread"),
@@ -201,6 +291,13 @@ impl App {
             let mut close = false;
             ui.horizontal(|ui| {
                 ui.label(title(caption, 18.));
+                if pins && !s.chat.results.is_empty() {
+                    ui.label(
+                        RichText::new(s.chat.results.len().to_string())
+                            .font(semibold(14.))
+                            .color(acc_color()),
+                    );
+                }
                 if s.running("panel") || s.running("command") {
                     ui.spinner();
                 }
@@ -346,8 +443,29 @@ impl App {
             {
                 ui.label(small(t("Нет сообщений", "No messages")));
             }
+            if matches!(panel, Panel::Pinned)
+                && !busy
+                && s.chat.results.is_empty()
+                && s.error.is_none()
+            {
+                kit::empty(
+                    ui,
+                    "pin",
+                    t("Нет закреплённых сообщений", "No pinned messages"),
+                );
+            }
             let scroll = ScrollArea::vertical()
-                .id_salt(("panel", caption, &s.chat.current, s.chat.extra.result_page))
+                .id_salt((
+                    "panel",
+                    caption,
+                    &s.chat.current,
+                    s.chat.extra.result_page,
+                    if let Panel::Profile(id) = &panel {
+                        id.as_str()
+                    } else {
+                        ""
+                    },
+                ))
                 .auto_shrink([false, false]);
             let draw_rows = |ui: &mut Ui| {
                 let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
@@ -355,6 +473,7 @@ impl App {
                     || s.running("directory-channels")
                     || s.running("directory-files")
                     || s.chat.desk.search_at.is_some();
+                let loading_fields = s.running("profile-fields");
                 let c = &mut s.chat;
                 if matches!(panel, Panel::Search) {
                     let term = c.query.trim().to_lowercase();
@@ -634,8 +753,9 @@ impl App {
                                         0.
                                     })
                                 .min(ui.available_width());
-                                let (heading, _) =
-                                    ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
+                                let (heading, response) =
+                                    ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+                                copy_value(response, &label, l);
                                 super::status::name(
                                     ui,
                                     &mut self.media,
@@ -649,12 +769,32 @@ impl App {
                                     width,
                                 );
                                 if let Some(raw) = u.original_spelling() {
-                                    ui.label(small(raw));
+                                    copy_value(
+                                        ui.add(Label::new(small(&raw)).sense(Sense::click())),
+                                        &raw,
+                                        l,
+                                    );
                                 }
-                                copy_field(ui, l, &u.username, true);
+                                if !u.position.trim().is_empty() {
+                                    copy_value(
+                                        ui.add(
+                                            Label::new(&u.position).wrap().sense(Sense::click()),
+                                        ),
+                                        &u.position,
+                                        l,
+                                    );
+                                }
+                                copy_login(ui, l, &u.username);
                                 if let Some(key) = c.extra.presence.get(id) {
                                     let (caption, exact) = super::status::line(c, u, l);
-                                    let r = ui.colored_label(super::status::color(key), caption);
+                                    let r = ui.add(
+                                        Label::new(
+                                            RichText::new(&caption)
+                                                .color(super::status::color(key)),
+                                        )
+                                        .sense(Sense::click()),
+                                    );
+                                    copy_value(r.clone(), &caption, l);
                                     if let Some(stamp) = exact {
                                         r.on_hover_text(stamp);
                                     }
@@ -671,27 +811,61 @@ impl App {
                                     dm = Some(u.clone())
                                 }
                             });
-                            contact(ui, t("Должность", "Position"), &u.position, l);
+                            if loading_fields {
+                                ui.label(small(t("Загружаем сведения…", "Loading details…")));
+                            }
                             if !u.email.trim().is_empty()
                                 && u.email.contains('@')
                                 && !u.email.contains('*')
                             {
-                                ui.add_space(5.);
-                                ui.label(small("Email"));
-                                copy_field(ui, l, &u.email, false);
+                                contact(ui, "Email", &u.email, l);
                             }
                             contact(ui, t("Никнейм", "Nickname"), &u.nickname, l);
-                            let key = if u.timezone["useAutomaticTimezone"] == "true" {
-                                "automaticTimezone"
-                            } else {
+                            for (label, value) in &c.extra.profile_fields {
+                                contact(ui, label, value, l);
+                            }
+                            let auto = &u.timezone["useAutomaticTimezone"];
+                            let key = if auto == "false" || auto == false {
                                 "manualTimezone"
+                            } else {
+                                "automaticTimezone"
                             };
-                            contact(
-                                ui,
-                                t("Часовой пояс", "Time zone"),
-                                u.timezone[key].as_str().unwrap_or_default(),
-                                l,
-                            );
+                            if let Some(zone) = u.timezone[key].as_str().filter(|z| !z.is_empty())
+                                && let Ok(tz) = jiff::tz::TimeZone::get(zone)
+                            {
+                                let now = jiff::Timestamp::now().to_zoned(tz);
+                                contact(
+                                    ui,
+                                    t("Местное время", "Local time"),
+                                    &format!(
+                                        "{} · {} · UTC{}",
+                                        now.strftime("%H:%M"),
+                                        zone,
+                                        now.strftime("%:z")
+                                    ),
+                                    l,
+                                );
+                                ctx.request_repaint_after(std::time::Duration::from_secs(
+                                    60 - now.second() as u64,
+                                ));
+                            }
+                            if matterflow::status::enabled(&c.extra.cfg)
+                                && let Some(status) =
+                                    matterflow::status::Status::read(u, jiff::Timestamp::now())
+                            {
+                                let value = if status.text.trim().is_empty() {
+                                    format!(":{}:", status.emoji)
+                                } else {
+                                    status.text
+                                };
+                                contact_row(
+                                    ui,
+                                    t("Статус", "Status"),
+                                    &value,
+                                    l,
+                                    Some((&mut self.media, &c.extra.emoji, &status.emoji)),
+                                );
+                            }
                             let contact_button =
                                 ui.add(button(t("Копировать контакт", "Copy contact")));
                             if cfg!(feature = "lab") {
@@ -699,14 +873,11 @@ impl App {
                                     d.insert_temp(Id::new("qa_contact"), contact_button.rect)
                                 });
                             }
-                            if contact_button.clicked() {
-                                ctx.copy_text(format!(
-                                    "{}  @{}  {}",
-                                    u.title(),
-                                    u.username,
-                                    u.email
-                                ))
-                            }
+                            copy_value(
+                                contact_button,
+                                &format!("{}  @{}  {}", u.title(), u.username, u.email),
+                                l,
+                            );
                             if id == &c.me.id {
                                 if ui
                                     .add(button(t("Сменить фото…", "Change picture…")))
@@ -761,6 +932,10 @@ impl App {
                                     c.extra.edit_user = Some(u.clone())
                                 }
                             }
+                        } else if s.running("panel") {
+                            ui.label(small(t("Загружаем профиль…", "Loading profile…")));
+                        } else {
+                            ui.label(small(t("Профиль недоступен", "Profile unavailable")));
                         }
                     }
                     Panel::Directory => {
@@ -1079,117 +1254,289 @@ impl App {
                         };
                         for p in list {
                             ui.scope_builder(UiBuilder::new().id(("details-post", &p.id)), |ui| {
-                                {
-                                    if let Some(channel) =
-                                        c.channels.iter().find(|ch| ch.id == p.channel_id)
-                                    {
-                                        ui.label(small(format!(
-                                            "{}   ·   {}",
-                                            channel.title(&c.me.id, &c.users),
-                                            chats::stamp(p.create_at, true)
-                                        )));
-                                    }
-                                    if let Some(v) = c.extra.tracked.iter().find(|v| v.id == p.id) {
-                                        ui.colored_label(
-                                            acc_color(),
-                                            format!(
-                                                "↳ {}    • {}    @ {}",
-                                                v.reply_count, v.unread_replies, v.unread_mentions
-                                            ),
-                                        );
-                                    }
-                                }
-                                ui.horizontal(|ui| {
-                                    if let Some(u) = c.users.get(&p.user_id) {
-                                        let (rect, r) = ui
-                                            .allocate_exact_size(Vec2::splat(28.), Sense::click());
-                                        self.media.face(
+                                let card = if pins {
+                                    Frame::NONE
+                                        .fill(field_color())
+                                        .corner_radius(12)
+                                        .inner_margin(10)
+                                        .stroke(Stroke::new(1_f32, line_color()))
+                                } else {
+                                    Frame::NONE
+                                };
+                                card.show(ui, |ui| {
+                                    if pins {
+                                        let width = ui.available_width();
+                                        ui.set_min_width(width);
+                                        let reply =
+                                            !p.root_id.is_empty() && !c.inline(&p.channel_id);
+                                        let (head, _) = ui
+                                            .allocate_exact_size(vec2(width, 40.), Sense::hover());
+                                        let user = c.users.get(&p.user_id);
+                                        let left = head.left_center();
+                                        if let Some(user) = user {
+                                            self.media.face(
+                                                ui,
+                                                left + vec2(16., 0.),
+                                                16.,
+                                                user,
+                                                c.extra.presence.get(&user.id),
+                                            );
+                                        } else {
+                                            mark(ui, left + vec2(16., 0.), "pin", 17., acc_color());
+                                        }
+                                        let title_w = (width - 72.).max(20.);
+                                        let author = c.name(&p.user_id);
+                                        truncated(
                                             ui,
-                                            rect.center(),
-                                            14.,
-                                            u,
-                                            c.extra.presence.get(&u.id),
+                                            left + vec2(40., -9.),
+                                            &author,
+                                            semibold(14.),
+                                            txt_color(),
+                                            title_w,
                                         );
-                                        if r.clicked() {
-                                            action = Some(Action::Profile(u.id.clone()))
+                                        let date = format!(
+                                            "{} · {}",
+                                            chats::stamp(p.create_at, true),
+                                            chats::stamp(p.create_at, false)
+                                        );
+                                        truncated(
+                                            ui,
+                                            left + vec2(40., 9.),
+                                            &date,
+                                            font(12.),
+                                            dim_color(),
+                                            title_w,
+                                        );
+                                        if ui
+                                            .interact(
+                                                place(head.left(), head.top(), width - 34., 40.),
+                                                ui.id().with("pin-author"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(author)
+                                            .clicked()
+                                        {
+                                            action = Some(Action::Profile(p.user_id.clone()));
+                                        }
+                                        let at = head.right_center() - vec2(13., 0.);
+                                        let opt = ui.interact(
+                                            Rect::from_center_size(at, Vec2::splat(27.)),
+                                            ui.id().with("pin-options"),
+                                            Sense::click(),
+                                        );
+                                        mark(
+                                            ui,
+                                            at,
+                                            "ellipsis",
+                                            18.,
+                                            if opt.hovered() {
+                                                acc_color()
+                                            } else {
+                                                dim_color()
+                                            },
+                                        );
+                                        Popup::menu(&opt).show(|ui| {
+                                            feed::menu(
+                                                ui,
+                                                c,
+                                                base,
+                                                p,
+                                                l,
+                                                &mut action,
+                                                &mut self.media,
+                                            )
+                                        });
+                                        opt.on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text(t(
+                                                "Действия с сообщением",
+                                                "Message actions",
+                                            ));
+                                        if reply {
+                                            ui.label(
+                                                RichText::new(t("Ответ в треде", "Thread reply"))
+                                                    .font(semibold(12.))
+                                                    .color(acc_color()),
+                                            );
+                                        }
+                                    } else {
+                                        {
+                                            if let Some(channel) =
+                                                c.channels.iter().find(|ch| ch.id == p.channel_id)
+                                            {
+                                                ui.label(small(format!(
+                                                    "{}   ·   {}",
+                                                    channel.title(&c.me.id, &c.users),
+                                                    chats::stamp(p.create_at, true)
+                                                )));
+                                            }
+                                            if let Some(v) =
+                                                c.extra.tracked.iter().find(|v| v.id == p.id)
+                                            {
+                                                ui.colored_label(
+                                                    acc_color(),
+                                                    format!(
+                                                        "↳ {}    • {}    @ {}",
+                                                        v.reply_count,
+                                                        v.unread_replies,
+                                                        v.unread_mentions
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if let Some(u) = c.users.get(&p.user_id) {
+                                                let (rect, r) = ui.allocate_exact_size(
+                                                    Vec2::splat(28.),
+                                                    Sense::click(),
+                                                );
+                                                self.media.face(
+                                                    ui,
+                                                    rect.center(),
+                                                    14.,
+                                                    u,
+                                                    c.extra.presence.get(&u.id),
+                                                );
+                                                if r.clicked() {
+                                                    action = Some(Action::Profile(u.id.clone()))
+                                                }
+                                            }
+                                            let w = (ui.available_width() - 50.).max(32.);
+                                            let (bounds, r) = ui
+                                                .allocate_exact_size(vec2(w, 24.), Sense::click());
+                                            let name = c.name(&p.user_id);
+                                            super::status::name(
+                                                ui,
+                                                &mut self.media,
+                                                c,
+                                                c.users.get(&p.user_id),
+                                                l,
+                                                bounds.left_center(),
+                                                &name,
+                                                semibold(14.),
+                                                feed::author_color(&p.user_id),
+                                                w,
+                                            );
+                                            if r.on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text(name)
+                                                .clicked()
+                                            {
+                                                action = Some(Action::Profile(p.user_id.clone()));
+                                            }
+                                            ui.label(small(chats::stamp(p.create_at, false)));
+                                        });
+                                    }
+                                    let b = feed::detail_body(
+                                        ui,
+                                        c,
+                                        base,
+                                        p,
+                                        l,
+                                        &self.dock.cfg,
+                                        &mut action,
+                                    );
+                                    if !b.code.is_empty() {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), feed::CODE_BAR),
+                                            Sense::hover(),
+                                        );
+                                        feed::code_bar(
+                                            ui,
+                                            rect,
+                                            ui.id().with("detail-code"),
+                                            &b,
+                                            l,
+                                        );
+                                    }
+                                    if !b.job.text.is_empty() {
+                                        let r = ui.add(
+                                            Label::new(b.job.clone())
+                                                .wrap()
+                                                .selectable(true)
+                                                .sense(Sense::click_and_drag()),
+                                        );
+                                        rich::paint(ui, &r, &b, &mut self.media, &c.extra.emoji);
+                                        r.context_menu(|ui| {
+                                            feed::menu(
+                                                ui,
+                                                c,
+                                                base,
+                                                p,
+                                                l,
+                                                &mut action,
+                                                &mut self.media,
+                                            )
+                                        });
+                                        if let Some(url) = rich::link_at(ui, &r, &b) {
+                                            action = Some(Action::Link(url))
                                         }
                                     }
-                                    let w = (ui.available_width() - 50.).max(32.);
-                                    let (bounds, r) =
-                                        ui.allocate_exact_size(vec2(w, 24.), Sense::click());
-                                    let name = c.name(&p.user_id);
-                                    super::status::name(
-                                        ui,
-                                        &mut self.media,
-                                        c,
-                                        c.users.get(&p.user_id),
-                                        l,
-                                        bounds.left_center(),
-                                        &name,
-                                        semibold(14.),
-                                        feed::author_color(&p.user_id),
-                                        w,
-                                    );
-                                    if r.on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text(name)
+                                    if !p.files().is_empty() {
+                                        feed::files(ui, &mut self.media, c, p, l, &mut action)
+                                    }
+                                    if feed::foot(p) {
+                                        feed::footer(
+                                            ui,
+                                            &mut self.media,
+                                            c,
+                                            p,
+                                            l,
+                                            &mut action,
+                                            pins && !p.root_id.is_empty(),
+                                            true,
+                                        )
+                                    }
+                                    if pins {
+                                        ui.add_space(2.);
+                                        ui.separator();
+                                        let (r, btn) = kit::line(ui, 28.);
+                                        let reply =
+                                            !p.root_id.is_empty() && !c.inline(&p.channel_id);
+                                        let label = if reply {
+                                            t("К ответу в треде", "View thread reply")
+                                        } else {
+                                            t("К сообщению", "View post")
+                                        };
+                                        truncated(
+                                            ui,
+                                            r.left_center() + vec2(3., 0.),
+                                            label,
+                                            semibold(13.),
+                                            acc_color(),
+                                            r.width() - 30.,
+                                        );
+                                        mark(
+                                            ui,
+                                            r.right_center() - vec2(12., 0.),
+                                            "arrow-right",
+                                            16.,
+                                            acc_color(),
+                                        );
+                                        if btn.clicked() {
+                                            action = Some(Action::Jump(p.id.clone()));
+                                        }
+                                    } else if tracked
+                                        && ui
+                                            .add(button(t("Открыть тред", "Open thread")))
+                                            .clicked()
+                                    {
+                                        action = Some(Action::Tracked(
+                                            p.channel_id.clone(),
+                                            p.id.clone(),
+                                        ))
+                                    } else if ui
+                                        .add(button(t("К сообщению  ↗", "View post  ↗")))
                                         .clicked()
                                     {
-                                        action = Some(Action::Profile(p.user_id.clone()));
+                                        action = Some(Action::Jump(p.id.clone()))
                                     }
-                                    ui.label(small(chats::stamp(p.create_at, false)));
+                                    if !pins {
+                                        ui.separator();
+                                    }
                                 });
-                                let b = feed::detail_body(
-                                    ui,
-                                    c,
-                                    base,
-                                    p,
-                                    l,
-                                    &self.dock.cfg,
-                                    &mut action,
-                                );
-                                if !b.job.text.is_empty() {
-                                    let r = ui.add(
-                                        Label::new(b.job.clone())
-                                            .wrap()
-                                            .selectable(true)
-                                            .sense(Sense::click_and_drag()),
-                                    );
-                                    rich::paint(ui, &r, &b, &mut self.media, &c.extra.emoji);
-                                    r.context_menu(|ui| {
-                                        feed::menu(ui, c, base, p, l, &mut action, &mut self.media)
-                                    });
-                                    if let Some(url) = rich::link_at(ui, &r, &b) {
-                                        action = Some(Action::Link(url))
-                                    }
+                                if pins {
+                                    ui.add_space(4.);
                                 }
-                                if !p.files().is_empty() {
-                                    feed::files(ui, &mut self.media, c, p, l, &mut action)
-                                }
-                                if feed::foot(p, &b) {
-                                    feed::footer(
-                                        ui,
-                                        &mut self.media,
-                                        c,
-                                        p,
-                                        &b,
-                                        l,
-                                        &mut action,
-                                        false,
-                                        true,
-                                    )
-                                }
-                                if tracked
-                                    && ui.add(button(t("Открыть тред", "Open thread"))).clicked()
-                                {
-                                    action =
-                                        Some(Action::Tracked(p.channel_id.clone(), p.id.clone()))
-                                } else if ui
-                                    .add(button(t("К сообщению  ↗", "View post  ↗")))
-                                    .clicked()
-                                {
-                                    action = Some(Action::Jump(p.id.clone()))
-                                }
-                                ui.separator();
                             });
                         }
                     }

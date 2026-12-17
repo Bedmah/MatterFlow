@@ -159,49 +159,167 @@ impl App {
             let mut profile = None;
             let mut more = false;
             let mut close = false;
-            let nav = &s.chat.navigator;
+            let loading = s.running("reference-members");
+            let nav = &mut s.chat.navigator;
             let modal = kit::modal("mention-group").show(ctx, |ui| {
-                ui.set_width(338.);
-                ui.horizontal(|ui| {
-                    ui.label(title(format!("@{name}"), 18.));
-                    close = ui.button("×").clicked();
+                kit::sheet(ctx, ui, 388.);
+                let group = nav.groups.get(&name);
+                let label = group.map(|v| v.display_name.trim()).filter(|v| {
+                    !v.is_empty() && !v.trim_start_matches('@').eq_ignore_ascii_case(&name)
                 });
-                if let Some(g) = nav.groups.get(&name) {
-                    ui.label(&g.display_name);
-                    if let Some(n) = g.member_count {
-                        ui.label(small(format!("{} · {n}", t("Участники", "Members"))));
-                    }
+                let (header, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
+                kit::tile(ui, header.left_center() + vec2(19., 0.), "users-round");
+                let handle = format!("@{name}");
+                let title = label.unwrap_or(&handle);
+                let sum = group
+                    .and_then(|g| g.member_count)
+                    .map(|v| format!("{} · {v}", t("Участники", "Members")))
+                    .unwrap_or_else(|| t("Участники группы", "Group members").into());
+                truncated(
+                    ui,
+                    header.left_top() + vec2(48., 13.),
+                    title,
+                    semibold(17.),
+                    txt_color(),
+                    header.width() - 88.,
+                );
+                let info = if label.is_some() {
+                    format!("{handle}   ·   {sum}")
+                } else {
+                    sum
+                };
+                truncated(
+                    ui,
+                    header.left_top() + vec2(48., 34.),
+                    &info,
+                    font(13.),
+                    dim_color(),
+                    header.width() - 88.,
+                );
+                ui.scope_builder(
+                    UiBuilder::new().max_rect(Rect::from_center_size(
+                        header.right_center() - vec2(15., 0.),
+                        Vec2::splat(30.),
+                    )),
+                    |ui| {
+                        close = tool(ui, "x", t("Закрыть", "Close"), 30.).clicked();
+                    },
+                );
+                if nav.people.len() > 6 || nav.group_more || !nav.group_filter.is_empty() {
+                    kit::search(
+                        ui,
+                        &mut nav.group_filter,
+                        t("Поиск по списку", "Search loaded members"),
+                    );
                 }
                 ui.separator();
-                ScrollArea::vertical().max_height(350.).show(ui, |ui| {
-                    for user in &nav.people {
-                        if ui
-                            .button(format!("{}   @{}", user.title(), user.username))
-                            .clicked()
-                        {
-                            profile = Some(user.id.clone());
+                let query = nav
+                    .group_filter
+                    .trim()
+                    .trim_start_matches('@')
+                    .to_lowercase();
+                let matches = nav
+                    .people
+                    .iter()
+                    .filter(|u| {
+                        query.is_empty()
+                            || u.title().to_lowercase().contains(&query)
+                            || u.username.to_lowercase().contains(&query)
+                    })
+                    .collect::<Vec<_>>();
+                let height = (ctx.content_rect().height() - 246.).clamp(70., 390.);
+                ScrollArea::vertical()
+                    .id_salt(("group-members", &s.chat.dm_scope, &name, &query))
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show_rows(ui, 50., matches.len(), |ui, range| {
+                        for i in range {
+                            let user = matches[i];
+                            let (rect, btn) = kit::line(ui, 50.);
+                            let at = rect.left_center();
+                            self.media.face(
+                                ui,
+                                at + vec2(23., 0.),
+                                18.,
+                                user,
+                                s.chat.extra.presence.get(&user.id),
+                            );
+                            let w = (rect.width() - 84.).max(40.);
+                            truncated(
+                                ui,
+                                at + vec2(52., -9.),
+                                &user.title(),
+                                semibold(15.),
+                                txt_color(),
+                                w,
+                            );
+                            truncated(
+                                ui,
+                                at + vec2(52., 10.),
+                                &format!("@{}", user.username),
+                                font(13.),
+                                dim_color(),
+                                w,
+                            );
+                            mark(
+                                ui,
+                                rect.right_center() - vec2(14., 0.),
+                                "chevron-right",
+                                15.,
+                                if btn.hovered() {
+                                    acc_color()
+                                } else {
+                                    dim_color()
+                                },
+                            );
+                            if btn
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(t("Открыть профиль", "Open profile"))
+                                .clicked()
+                            {
+                                profile = Some(user.clone())
+                            }
                         }
-                    }
-                });
-                if s.running("reference-members") {
+                    });
+                if loading {
                     ui.spinner();
                 } else if nav.group_denied {
                     ui.label(small(t(
                         "Список участников недоступен",
                         "Member list unavailable",
                     )));
-                } else if nav.group_more {
-                    more = ui.button(t("Показать ещё", "More")).clicked();
+                } else {
+                    if matches.is_empty() {
+                        ui.label(small(if query.is_empty() {
+                            t("Нет доступных участников", "No visible members")
+                        } else {
+                            t("Совпадений нет", "No matches")
+                        }));
+                    }
+                    if nav.group_more {
+                        more = ui.button(t("Загрузить ещё", "Load more")).clicked()
+                    } else if group
+                        .and_then(|v| v.member_count)
+                        .is_some_and(|n| n > nav.people.len())
+                    {
+                        ui.label(small(format!(
+                            "{} · {}",
+                            t("Доступно в списке", "Visible members"),
+                            nav.people.len()
+                        )));
+                    }
                 }
             });
-            if more {
-                s.show_group(name, true);
-            }
             if close || modal.should_close() || profile.is_some() {
                 s.chat.navigator.group = None;
+                s.chat.navigator.people.clear();
+                s.chat.navigator.group_filter.clear();
+            } else if more {
+                s.show_group(name, true);
             }
-            if let Some(id) = profile {
-                s.profile(&id);
+            if let Some(user) = profile {
+                s.profile_user(user)
             }
             return;
         }

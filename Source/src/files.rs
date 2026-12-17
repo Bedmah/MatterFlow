@@ -4,25 +4,98 @@ use std::path::Path;
 
 pub const SIZE: usize = 16 * 1024 * 1024;
 pub fn safe_name(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .filter(|c| c.is_alphanumeric() || ". -_()".contains(*c))
-        .take(106)
-        .collect();
-    let trimmed = clean.trim_matches([' ', '.']);
-    let ext = trimmed
+    // Keep useful document names, but never let untrusted extensions launch code.
+    let clean: String = name.chars().filter(|c| !c.is_control()
+        && !r#"<>:"/\|?*"#.contains(*c)
+        && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')).collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let (stem, ext) = clean
         .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    let suffix = if matches!(
-        ext.as_str(),
-        "png" | "jpg" | "jpeg" | "pdf" | "txt" | "webp" | "zip" | "gif" | "mp3" | "mp4"
+        .filter(|(_, e)| {
+            !e.is_empty() && e.len() <= 16 && e.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or((clean, ""));
+    let mut name = stem
+        .chars()
+        .take(100)
+        .collect::<String>()
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    if name.is_empty() {
+        name = "file".into()
+    }
+    let device = name.split('.').next().unwrap_or("").trim().to_uppercase();
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        device
+            .strip_prefix(prefix)
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    }) {
+        name.insert(0, '_')
+    }
+    if !ext.is_empty() {
+        name.push('.');
+        name.push_str(ext)
+    }
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "pdf"
+            | "txt"
+            | "webp"
+            | "zip"
+            | "gif"
+            | "mp3"
+            | "mp4"
+            | "docx"
+            | "pptx"
+            | "xlsx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "csv"
+            | "tsv"
+            | "rtf"
+            | "doc"
+            | "xls"
+            | "ppt"
+            | "log"
+            | "json"
+            | "md"
+            | "yaml"
+            | "yml"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "gz"
+            | "bz2"
+            | "xz"
+            | "bmp"
+            | "avif"
+            | "heic"
+            | "tif"
+            | "tiff"
+            | "wav"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "aac"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "webm"
+            | "epub"
+            | "vsdx"
+            | "drawio"
     ) {
-        ""
-    } else {
-        ".download"
-    };
-    format!("MatterFlow-{trimmed}{suffix}")
+        name.push_str(".download")
+    }
+    name
 }
 pub fn local(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -72,6 +145,14 @@ pub fn save(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preserves_documents_and_guards_windows_names() {
+        assert_eq!(safe_name("Отчёт [2].XLSX"), "Отчёт [2].XLSX");
+        assert_eq!(safe_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_name("план.docx"), "план.docx");
+        assert!(safe_name("ok.pdf.lnk").ends_with(".download"));
+        assert!(safe_name(&format!("{}.cmd", "а".repeat(220))).ends_with(".cmd.download"));
+    }
     #[test]
     fn does_not_overwrite() {
         let name = safe_name("..\\..\\CON:abc.exe");

@@ -2,6 +2,7 @@
 mod controller;
 #[path = "../assets/mark.rs"]
 mod mark;
+mod tray_loop;
 mod ui;
 fn main() -> std::process::ExitCode {
     // A panic payload or a platform error may contain personal data.
@@ -47,7 +48,7 @@ fn run() -> eframe::Result {
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native(
+    tray_loop::run(
         concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Beta"),
         options,
         Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, true)))),
