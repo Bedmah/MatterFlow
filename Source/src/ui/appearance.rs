@@ -10,6 +10,8 @@ struct Manifest {
     format: u8,
     enabled: bool,
     server: String,
+    #[serde(default)]
+    aliases: Vec<String>,
     name: String,
     name_en: String,
     width: u32,
@@ -57,6 +59,48 @@ fn allowed(requested: &str, active: &str) -> bool {
         && active.starts_with("https://")
         && matterflow::api::normalize(requested).is_ok_and(|v| v == active)
 }
+impl Manifest {
+    fn matches(&self, active: &str) -> bool {
+        self.aliases.len() <= 8
+            && (allowed(&self.server, active)
+                || self.aliases.iter().any(|url| allowed(url, active)))
+    }
+}
+// Managed installations keep immutable packages in Style-<manifest SHA256>.
+// Only inspect direct children of the local profile, once per account/session.
+// Match exact HTTPS bases before loading pixels. This never grants network trust.
+fn deployed(parent: &Path, base: &str) -> Option<Loaded> {
+    matterflow::files::local(parent).ok()?;
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(parent).ok()?.flatten().take(1024) {
+        let name = entry.file_name();
+        let Some(hash) = name.to_str().and_then(|n| n.strip_prefix("Style-")) else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let dir = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) || matterflow::files::local(&dir).is_err() {
+            continue;
+        }
+        let Some(v) = revision(&dir) else { continue };
+        candidates.push((v[0].0, dir, hash.to_owned()));
+        if candidates.len() == 32 {
+            break;
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates.into_iter().find_map(|(_, dir, hash)| {
+        let v = revision(&dir)?;
+        let config = local(&dir, "appearance.json", v[0].1)?;
+        if !format!("{:x}", Sha256::digest(&config)).eq_ignore_ascii_case(&hash) {
+            return None;
+        }
+        let result = read(dir, base)?;
+        (result.version == v).then_some(result)
+    })
+}
 struct Ready {
     info: Manifest,
     texture: TextureHandle,
@@ -95,7 +139,7 @@ fn read(dir: PathBuf, base: &str) -> Option<Loaded> {
             .legacy_sha256
             .as_ref()
             .is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || !allowed(&info.server, base)
+        || !info.matches(base)
         || [&info.name, &info.name_en].iter().any(|label| {
             label.trim().is_empty()
                 || label.chars().count() > 40
@@ -170,11 +214,11 @@ impl Package {
             ));
             self.pending = Some(rx);
             s.rt.spawn_blocking(move || {
-                let data = read(dir, &host);
+                let data = read(dir.clone(), &host).or_else(|| deployed(dir.parent()?, &host));
                 let mismatch = data.is_none()
                     && directory()
                         .and_then(|d| manifest(&d))
-                        .is_some_and(|v| v.enabled && !allowed(&v.server, &host));
+                        .is_some_and(|v| v.enabled && !v.matches(&host));
                 if tx.send((data, mismatch)).is_ok() {
                     ctx.request_repaint();
                 }
@@ -205,6 +249,14 @@ impl Package {
                 self.ready = None;
             }
         }
+    }
+    pub fn managed(&self) -> bool {
+        self.ready.as_ref().is_some_and(|p| {
+            p.path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("Style-"))
+        })
     }
     pub fn mismatch(&self) -> bool {
         self.mismatch
@@ -303,7 +355,7 @@ fn mount(from: &Path, dest: &Path, base: &str) -> Option<bool> {
             return None;
         }
         REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
-        Some(canonical == base)
+        Some(verified.info.matches(base))
     };
     let result = save();
     if result.is_none() {
@@ -355,6 +407,25 @@ mod tests {
         std::fs::write(&settings, meta.to_string()).unwrap();
         assert!(read(dir.clone(), origin).is_some());
         assert!(read(dir.clone(), "https://chat.example.invalid:9443").is_none());
+        let alias = "https://mirror.example.invalid";
+        meta["aliases"] = serde_json::json!(["HTTPS://MIRROR.example.invalid:443/"]);
+        let config = meta.to_string();
+        std::fs::write(&settings, &config).unwrap();
+        let managed = dir.join(format!("Style-{:x}", Sha256::digest(config.as_bytes())));
+        assert_eq!(mount(&dir, &managed, alias), Some(true));
+        for base in [origin, alias] {
+            assert!(deployed(&dir, base).is_some());
+        }
+        for other in [
+            "https://mirror.example.invalid.evil",
+            "http://mirror.example.invalid",
+            "https://mirror.example.invalid:444",
+            "https://mirror.example.invalid/other",
+        ] {
+            assert!(deployed(&dir, other).is_none());
+        }
+        std::fs::write(managed.join("appearance.json"), format!("{config} ")).unwrap();
+        assert!(deployed(&dir, alias).is_none());
         let mounted = dir.join("Appearance");
         assert_eq!(mount(&dir, &mounted, origin), Some(true));
         assert_eq!(mount(&dir, &mounted, "https://other.invalid"), Some(false));

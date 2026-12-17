@@ -622,7 +622,8 @@ impl eframe::App for Check {
                 let rows = [1, 3, 8, 50][index];
                 self.app.light = index % 2 == 0;
                 let scale = [1., 1.25, 1.5, 2.][index];
-                ctx.set_zoom_factor(scale / ctx.native_pixels_per_point().unwrap_or(1.));
+                self.app.dock.cfg.interface_zoom =
+                    (scale / ctx.native_pixels_per_point().unwrap_or(1.) * 100.).round() as i32;
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(if index == 2 {
                     vec2(740., 510.)
                 } else {

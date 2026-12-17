@@ -1962,14 +1962,24 @@ impl App {
             s.chat.loading
         };
         // A fixed strip keeps the scroll viewport and the editor still when typing starts.
-        let bounds = ui.available_rect_before_wrap();
+        let mut bounds = ui.available_rect_before_wrap();
+        if thread {
+            qa_rect(ui, s, "qa_replies_bounds", bounds);
+        }
         if bounds.height() >= 82. {
-            let strip = 22.;
-            ui.set_max_height(bounds.height() - strip);
+            let strip = 30.;
+            bounds.max.y -= strip;
             if s.chat.online
                 && let Some(who) = s.chat.typing_names(root.as_deref().unwrap_or(""))
             {
-                let y = bounds.bottom() - strip * 0.5;
+                let y = bounds.bottom() + strip * 0.5;
+                let indicator = Rect::from_min_max(
+                    bounds.left_bottom(),
+                    bounds.right_bottom() + vec2(0., strip),
+                );
+                let mut line = ui.new_child(UiBuilder::new().max_rect(indicator));
+                line.shrink_clip_rect(indicator);
+                let ui = &line;
                 let x = bounds.left() + margin(bounds.width()).max(14.);
                 for i in 0..3 {
                     ui.painter()
@@ -1985,6 +1995,16 @@ impl App {
                 );
             }
         }
+        // The parent can already contain the thread title, root and bottom editor.
+        // set_max_height on that Ui resets its cursor to the start of the panel.
+        // Keep painting, hit testing, scrolling and read tracking in the same lane.
+        if !bounds.is_positive() {
+            return;
+        }
+        let mut viewport = ui.new_child(UiBuilder::new().max_rect(bounds));
+        viewport.shrink_clip_rect(bounds);
+        ui.advance_cursor_after_rect(bounds);
+        let ui = &mut viewport;
         let available = if thread {
             s.chat.extra.more_thread
         } else {
@@ -1995,7 +2015,7 @@ impl App {
         } else {
             s.chat.history_failed
         };
-        if posts.is_empty() && !available {
+        if posts.is_empty() && !available && !failed {
             ui.centered_and_justified(|ui| {
                 if loading {
                     ui.spinner();
@@ -2756,6 +2776,16 @@ impl App {
                 }
             }
         });
+        qa_rect(
+            ui,
+            s,
+            if thread {
+                "qa_replies_scroll"
+            } else {
+                "qa_main_scroll"
+            },
+            out.inner_rect,
+        );
         if latest {
             let ch = s.chat.current.clone();
             s.chat.desk.anchors.remove(&ch);
@@ -4016,6 +4046,94 @@ mod tests {
                 .any(|(_, v, r)| v.len() > 1000 && r.width() > 64.)
         );
     }
+    #[test]
+    fn replies_never_cover_root_or_editor() {
+        for (width, height, dpi, light, inbox) in [
+            (1270., 730., 1., true, false),
+            (1440., 780., 1.25, false, false),
+            (840., 560., 1.5, true, true),
+            (730., 488., 2., false, true),
+            (680., 520., 1.75, true, false),
+            (1520., 900., 2., false, true),
+        ] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, false);
+            app.light = light;
+            palette(&ctx, light);
+            app.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+            let c = &mut app.state.chat;
+            c.me.id = "self".into();
+            c.current = "a".into();
+            c.channels.push(Channel {
+                id: "a".into(),
+                kind: "O".into(),
+                display_name: "Проект".into(),
+                ..Default::default()
+            });
+            c.extra.crt = true;
+            c.panel = Panel::Thread("p1".into());
+            if inbox {
+                c.desk.page = Shelf::Discussion;
+            }
+            let mut root = post(1);
+            root.message = "Новая тема ".repeat(24);
+            root.reply_count = 40;
+            c.results.push(root.clone());
+            c.feed.upsert(root);
+            for n in 2..=41 {
+                let mut p = post(n);
+                p.root_id = "p1".into();
+                p.message = format!("Ответ-{n} {}", "несколько слов ".repeat(4));
+                c.results.push(p);
+            }
+            for i in 0..10 {
+                if i == 4 {
+                    app.state.chat.thread_ui.search = true;
+                }
+                if i == 7 {
+                    app.state.chat.thread_ui.full_root = true;
+                }
+                let mut raw = RawInput {
+                    screen_rect: Some(place(0., 0., width, height)),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let out = ctx.run(raw, |ctx| app.workspace(ctx));
+                let get = |key| ctx.data(|d| d.get_temp::<Rect>(Id::new(key))).unwrap();
+                let bounds = get("qa_replies_bounds");
+                let feed = get("qa_replies_scroll");
+                let edit = get("qa_reply");
+                assert!(
+                    feed.top() >= bounds.top() - 1.
+                        && feed.bottom() <= bounds.bottom() + 1.
+                        && feed.bottom() <= edit.top() + 1.,
+                    "width {width} dpi {dpi} pass {i} bounds {bounds:?} scroll {feed:?} edit {edit:?}"
+                );
+                if i >= 2 {
+                    assert!(
+                        feed.height() >= 48.
+                            && edit.bottom() <= height
+                            && edit.right() <= width + 1.,
+                        "{width} {height} {i} {feed:?} {edit:?}"
+                    );
+                    for s in &out.shapes {
+                        if let Shape::Text(t) = &s.shape
+                            && t.galley.text().contains("Ответ-")
+                        {
+                            assert!(
+                                s.clip_rect.top() >= bounds.top() - 0.5
+                                    && s.clip_rect.bottom() <= bounds.bottom() + 0.5
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn independent_thread_scroll_and_same_timestamp_updates() {
         let ctx = Context::default();

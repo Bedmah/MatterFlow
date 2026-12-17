@@ -383,7 +383,11 @@ impl App {
                         truncated(
                             ui,
                             r.right_center() - vec2(139., 0.),
-                            &format!("{}  {}", chats::stamp(p.create_at, true), time(p.create_at)),
+                            &format!(
+                                "{}  {}",
+                                chats::stamp(p.create_at, true),
+                                chats::stamp(p.create_at, false)
+                            ),
                             font(12.),
                             dim_color(),
                             111.,
@@ -560,7 +564,11 @@ impl App {
             feed::thread_action(s, a, &id)
         }
         if matches!(&s.chat.panel,Panel::Thread(key) if key==&id) {
-            if s.chat.results.len() == 1 && !s.running("panel") {
+            if s.chat.results.len() == 1
+                && s.chat.results[0].id == id
+                && !s.running("panel")
+                && !s.chat.thread_ui.failed
+            {
                 self.wall.feed(ui, s, &self.dock.cfg, self.light);
                 ui.centered_and_justified(|ui| {
                     ui.label(small(t("Начните обсуждение", "Start the discussion")))
@@ -582,229 +590,250 @@ impl App {
         let mut un = None;
         let mut read = None;
         let filter = &mut self.nav.discussion_filter;
-        let max = (ctx.available_rect().width() * 0.43).clamp(255., 450.);
-        SidePanel::left("discussion-list")
-            .resizable(false)
-            .show_separator_line(false)
-            .exact_width(self.dock.cfg.topics_width.clamp(244., max))
-            .frame(Frame::NONE.fill(surface_color()).inner_margin(Margin {
-                right: 8,
-                ..Default::default()
-            }))
-            .show(ctx, |ui| {
-                chats::grip(ui, &mut self.dock.cfg.topics_width, 244., max, 320., false);
-                if s.chat.lookup.active {
-                    lookup::field(ui, s, l, &mut self.focus);
-                    lookup::results(ui, s, l, &mut self.media, self.dock.cfg.link_cards);
-                    return;
-                }
-                Frame::NONE
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            leave = tool(ui, "arrow-left", t("Назад", "Back"), 28.).clicked();
-                            ui.label(title(t("Обсуждения", "Threads"), 17.));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if tool(
-                                    ui,
-                                    "check-check",
-                                    t("Прочитать все обсуждения", "Mark all threads read"),
-                                    28.,
-                                )
-                                .clicked()
-                                {
-                                    s.read_all()
-                                }
-                                if tool(ui, "refresh-cw", t("Обновить", "Refresh"), 28.).clicked()
-                                {
-                                    s.tracked()
-                                }
-                            });
-                        });
-                        ui.add_space(4.);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.;
-                            ui.selectable_value(filter, 0, t("Все", "All"));
-                            ui.selectable_value(
-                                filter,
-                                1,
-                                format!("{}  {}", t("Новые", "Unread"), s.chat.thread_unread()),
-                            );
-                            ui.selectable_value(filter, 2, "@")
-                                .on_hover_text(t("Упоминания", "Mentions"));
-                        });
-                        ui.add_space(4.);
-                        ui.add(
-                            TextEdit::singleline(&mut s.chat.desk.filter)
-                                .hint_text(t("Канал, автор или текст", "Channel, author or text"))
-                                .margin(Margin::symmetric(9, 6))
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-                let c = &s.chat;
-                let q = c.desk.filter.trim().to_lowercase();
-                let mut rows: Vec<_> = c
-                    .extra
-                    .tracked
-                    .iter()
-                    .filter_map(|v| {
-                        let post = v.post.as_ref()?;
-                        let active = matches!(&c.panel,Panel::Thread(id) if *id==v.id);
-                        if !active
-                            && (*filter == 1 && v.unread_replies + v.unread_mentions == 0
-                                || *filter == 2 && v.unread_mentions == 0)
-                        {
-                            return None;
-                        }
-                        let ch = c.channels.iter().find(|a| a.id == post.channel_id)?;
-                        if c.inline_channel(ch) {
-                            return None;
-                        }
-                        let label = ch.title(&c.me.id, &c.users);
-                        let who = c.name(&post.user_id);
-                        let last = c.desk.previews.get(&v.id).and_then(Option::as_ref);
-                        (q.is_empty()
-                            || label.to_lowercase().contains(&q)
-                            || who.to_lowercase().contains(&q)
-                            || post.message.to_lowercase().contains(&q)
-                            || last.is_some_and(|p| p.message.to_lowercase().contains(&q)))
-                        .then_some((v, post, label, who, active, last))
-                    })
-                    .collect();
-                rows.sort_by_key(|(v, p, ..)| std::cmp::Reverse(v.last_reply_at.max(p.create_at)));
-                if c.extra.more_tracked
-                    && ui
-                        .add(button(t("Ещё обсуждения", "More threads")))
-                        .clicked()
-                {
-                    more = true
-                }
-                if rows.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(32.);
-                        if s.running("tracked") {
-                            ui.spinner();
-                        } else {
-                            ui.label(small(t(
-                                "Нет обсуждений по этому фильтру",
-                                "No matching threads",
-                            )));
-                        }
-                    });
-                }
-                ui.spacing_mut().item_spacing.y = 0.;
-                ScrollArea::vertical()
-                    .id_salt(("thread-list", &c.team, *filter))
-                    .show_rows(ui, 76., rows.len(), |ui, range| {
-                        for i in range {
-                            let (v, p, label, who, active, last) = &rows[i];
-                            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 76.));
-                            let b = ui
-                                .interact(
-                                    r,
-                                    ui.make_persistent_id(("thread-row", &v.id)),
-                                    Sense::click(),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if *active || b.hovered() {
-                                ui.painter().rect_filled(
-                                    r.shrink2(vec2(5., 1.)),
-                                    8,
-                                    if *active {
-                                        selected_color()
-                                    } else {
-                                        field_color()
-                                    },
-                                );
-                            }
-                            let x = r.left() + 15.;
-                            let end = r.right() - 14.;
-                            let y = r.top() + 17.;
-                            let unread = v.unread_replies + v.unread_mentions > 0;
-                            let clock = ui.painter().text(
-                                pos2(end, y),
-                                Align2::RIGHT_CENTER,
-                                time(v.last_reply_at.max(p.create_at)),
-                                font(12.),
-                                if unread { acc_color() } else { dim_color() },
-                            );
-                            truncated(
-                                ui,
-                                pos2(x, y),
-                                label,
-                                semibold(14.5),
-                                if unread { acc_color() } else { txt_color() },
-                                clock.left() - x - 8.,
-                            );
-                            let w = badge(
-                                ui,
-                                pos2(end, y + 24.),
-                                v.unread_replies,
-                                v.unread_mentions > 0,
-                                false,
-                            );
-                            truncated(
-                                ui,
-                                pos2(x, y + 21.),
-                                who,
-                                semibold(13.),
-                                txt_color(),
-                                end - x - w - 4.,
-                            );
-                            let preview_text = post_snippet(s, p, l, self.dock.cfg.link_cards);
-                            truncated(
-                                ui,
-                                pos2(x, y + 40.),
-                                &preview_text,
-                                font(13.),
-                                dim_color(),
-                                end - x - w - 3.,
-                            );
-                            if i == 0 {
-                                qa_rect(ui, s, "qa_discussion_row", r)
-                            }
-                            if b.clicked() {
-                                pick = Some((p.channel_id.clone(), v.id.clone()))
-                            }
-                            b.context_menu(|ui| {
-                                if ui
-                                    .button(t("К сообщению в канале", "Open original"))
+        let available = ctx.available_rect().width();
+        let single = available < 590.;
+        let show_list =
+            !single || !matches!(s.chat.panel, Panel::Thread(_)) || s.chat.lookup.active;
+        let max = (available * 0.43).clamp(255., 450.);
+        if show_list {
+            SidePanel::left("discussion-list")
+                .resizable(false)
+                .show_separator_line(false)
+                .exact_width(if single {
+                    available
+                } else {
+                    self.dock.cfg.topics_width.clamp(244., max)
+                })
+                .frame(Frame::NONE.fill(surface_color()).inner_margin(Margin {
+                    right: 8,
+                    ..Default::default()
+                }))
+                .show(ctx, |ui| {
+                    if !single {
+                        chats::grip(ui, &mut self.dock.cfg.topics_width, 244., max, 320., false);
+                    }
+                    if s.chat.lookup.active {
+                        lookup::field(ui, s, l, &mut self.focus);
+                        lookup::results(ui, s, l, &mut self.media, self.dock.cfg.link_cards);
+                        return;
+                    }
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                leave = tool(ui, "arrow-left", t("Назад", "Back"), 28.).clicked();
+                                ui.label(title(t("Обсуждения", "Threads"), 17.));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if tool(
+                                        ui,
+                                        "check-check",
+                                        t("Прочитать все обсуждения", "Mark all threads read"),
+                                        28.,
+                                    )
                                     .clicked()
-                                {
-                                    jump = Some(v.id.clone());
-                                    ui.close()
-                                }
-                                if unread
-                                    && ui.button(t("Отметить прочитанным", "Mark read")).clicked()
-                                {
-                                    read = Some((v.id.clone(), v.last_reply_at.max(p.create_at)));
-                                    ui.close()
-                                }
-                                if ui.button(t("Отписаться", "Unfollow")).clicked() {
-                                    un = Some(v.id.clone());
-                                    ui.close()
-                                }
+                                    {
+                                        s.read_all()
+                                    }
+                                    if tool(ui, "refresh-cw", t("Обновить", "Refresh"), 28.)
+                                        .clicked()
+                                    {
+                                        s.tracked()
+                                    }
+                                });
                             });
-                            if b.hovered()
-                                && v.reply_count > 0
-                                && !c.desk.previews.contains_key(&v.id)
+                            ui.add_space(4.);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.;
+                                ui.selectable_value(filter, 0, t("Все", "All"));
+                                ui.selectable_value(
+                                    filter,
+                                    1,
+                                    format!("{}  {}", t("Новые", "Unread"), s.chat.thread_unread()),
+                                );
+                                ui.selectable_value(filter, 2, "@")
+                                    .on_hover_text(t("Упоминания", "Mentions"));
+                            });
+                            ui.add_space(4.);
+                            ui.add(
+                                TextEdit::singleline(&mut s.chat.desk.filter)
+                                    .hint_text(t(
+                                        "Канал, автор или текст",
+                                        "Channel, author or text",
+                                    ))
+                                    .margin(Margin::symmetric(9, 6))
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                    let c = &s.chat;
+                    let q = c.desk.filter.trim().to_lowercase();
+                    let mut rows: Vec<_> = c
+                        .extra
+                        .tracked
+                        .iter()
+                        .filter_map(|v| {
+                            let post = v.post.as_ref()?;
+                            let active = matches!(&c.panel,Panel::Thread(id) if *id==v.id);
+                            if !active
+                                && (*filter == 1 && v.unread_replies + v.unread_mentions == 0
+                                    || *filter == 2 && v.unread_mentions == 0)
                             {
-                                preview = Some(v.id.clone())
+                                return None;
                             }
-                            b.on_hover_ui(|ui| {
-                                ui.set_max_width(320.);
-                                ui.label(label);
-                                if let Some(last) = last {
-                                    ui.label(format!(
-                                        "{}   {}",
-                                        c.name(&last.user_id),
-                                        post_snippet(s, last, l, self.dock.cfg.link_cards)
-                                    ));
-                                }
-                            });
-                        }
+                            let ch = c.channels.iter().find(|a| a.id == post.channel_id)?;
+                            if c.inline_channel(ch) {
+                                return None;
+                            }
+                            let label = ch.title(&c.me.id, &c.users);
+                            let who = c.name(&post.user_id);
+                            let last = c.desk.previews.get(&v.id).and_then(Option::as_ref);
+                            (q.is_empty()
+                                || label.to_lowercase().contains(&q)
+                                || who.to_lowercase().contains(&q)
+                                || post.message.to_lowercase().contains(&q)
+                                || last.is_some_and(|p| p.message.to_lowercase().contains(&q)))
+                            .then_some((v, post, label, who, active, last))
+                        })
+                        .collect();
+                    rows.sort_by_key(|(v, p, ..)| {
+                        std::cmp::Reverse(v.last_reply_at.max(p.create_at))
                     });
-            });
+                    if c.extra.more_tracked
+                        && ui
+                            .add(button(t("Ещё обсуждения", "More threads")))
+                            .clicked()
+                    {
+                        more = true
+                    }
+                    if rows.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(32.);
+                            if s.running("tracked") {
+                                ui.spinner();
+                            } else {
+                                ui.label(small(t(
+                                    "Нет обсуждений по этому фильтру",
+                                    "No matching threads",
+                                )));
+                            }
+                        });
+                    }
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ScrollArea::vertical()
+                        .id_salt(("thread-list", &c.team, *filter))
+                        .show_rows(ui, 76., rows.len(), |ui, range| {
+                            for i in range {
+                                let (v, p, label, who, active, last) = &rows[i];
+                                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 76.));
+                                let b = ui
+                                    .interact(
+                                        r,
+                                        ui.make_persistent_id(("thread-row", &v.id)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if *active || b.hovered() {
+                                    ui.painter().rect_filled(
+                                        r.shrink2(vec2(5., 1.)),
+                                        8,
+                                        if *active {
+                                            selected_color()
+                                        } else {
+                                            field_color()
+                                        },
+                                    );
+                                }
+                                let x = r.left() + 15.;
+                                let end = r.right() - 14.;
+                                let y = r.top() + 17.;
+                                let unread = v.unread_replies + v.unread_mentions > 0;
+                                let clock = ui.painter().text(
+                                    pos2(end, y),
+                                    Align2::RIGHT_CENTER,
+                                    time(v.last_reply_at.max(p.create_at)),
+                                    font(12.),
+                                    if unread { acc_color() } else { dim_color() },
+                                );
+                                truncated(
+                                    ui,
+                                    pos2(x, y),
+                                    label,
+                                    semibold(14.5),
+                                    if unread { acc_color() } else { txt_color() },
+                                    clock.left() - x - 8.,
+                                );
+                                let w = badge(
+                                    ui,
+                                    pos2(end, y + 24.),
+                                    v.unread_replies,
+                                    v.unread_mentions > 0,
+                                    false,
+                                );
+                                truncated(
+                                    ui,
+                                    pos2(x, y + 21.),
+                                    who,
+                                    semibold(13.),
+                                    txt_color(),
+                                    end - x - w - 4.,
+                                );
+                                let preview_text = post_snippet(s, p, l, self.dock.cfg.link_cards);
+                                truncated(
+                                    ui,
+                                    pos2(x, y + 40.),
+                                    &preview_text,
+                                    font(13.),
+                                    dim_color(),
+                                    end - x - w - 3.,
+                                );
+                                if i == 0 {
+                                    qa_rect(ui, s, "qa_discussion_row", r)
+                                }
+                                if b.clicked() {
+                                    pick = Some((p.channel_id.clone(), v.id.clone()))
+                                }
+                                b.context_menu(|ui| {
+                                    if ui
+                                        .button(t("К сообщению в канале", "Open original"))
+                                        .clicked()
+                                    {
+                                        jump = Some(v.id.clone());
+                                        ui.close()
+                                    }
+                                    if unread
+                                        && ui
+                                            .button(t("Отметить прочитанным", "Mark read"))
+                                            .clicked()
+                                    {
+                                        read =
+                                            Some((v.id.clone(), v.last_reply_at.max(p.create_at)));
+                                        ui.close()
+                                    }
+                                    if ui.button(t("Отписаться", "Unfollow")).clicked() {
+                                        un = Some(v.id.clone());
+                                        ui.close()
+                                    }
+                                });
+                                if b.hovered()
+                                    && v.reply_count > 0
+                                    && !c.desk.previews.contains_key(&v.id)
+                                {
+                                    preview = Some(v.id.clone())
+                                }
+                                b.on_hover_ui(|ui| {
+                                    ui.set_max_width(320.);
+                                    ui.label(label);
+                                    if let Some(last) = last {
+                                        ui.label(format!(
+                                            "{}   {}",
+                                            c.name(&last.user_id),
+                                            post_snippet(s, last, l, self.dock.cfg.link_cards)
+                                        ));
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
         if leave {
             s.dismiss();
             return;
@@ -830,14 +859,15 @@ impl App {
             s.discussion(ch, id);
             self.focus = true;
         }
+        if single && show_list {
+            self.dialogs(ctx);
+            return;
+        }
         if let Some(e) = s.error {
             TopBottomPanel::top("discussion-error").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(bad_color(), l.error(e));
-                    if tool(ui, "x", t("Закрыть", "Close"), 26.).clicked() {
-                        s.error = None
-                    }
-                });
+                if chats::error_banner(ui, &l.error(e), l) {
+                    s.error = None
+                }
             });
         }
         CentralPanel::default()

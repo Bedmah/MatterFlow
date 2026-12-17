@@ -4,7 +4,11 @@ pub(super) fn field(ui: &mut Ui, s: &mut Controller, l: Lang, focus: &mut bool) 
     let r = kit::search(
         ui,
         &mut s.chat.filter,
-        l.t("Поиск    Ctrl+K", "Search    Ctrl+K"),
+        if ui.available_width() < 196. {
+            l.t("Поиск", "Search")
+        } else {
+            l.t("Поиск    Ctrl+K", "Search    Ctrl+K")
+        },
     );
     qa_rect(ui, s, "qa_lookup", r.rect);
     if std::mem::take(&mut s.chat.list_focus) | std::mem::take(&mut s.chat.lookup.focus) {

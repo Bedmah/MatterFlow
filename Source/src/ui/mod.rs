@@ -415,11 +415,33 @@ impl App {
         self.render(ctx);
         IN_TRAY.set(self.desktop.hidden)
     }
+    // Keep the requested zoom in preferences. Fit only the current window, so
+    // reducing its size or changing monitors never overwrites that preference.
+    fn fit_window(&self, ctx: &Context) {
+        if ctx.viewport_id() != ViewportId::ROOT
+            || ctx.input(|i| i.viewport().minimized == Some(true))
+        {
+            return;
+        }
+        let current = ctx.zoom_factor();
+        let size = ctx.content_rect().size() * current;
+        if !size.is_finite() || size.min_elem() < 100. {
+            return;
+        }
+        let desired = self.dock.cfg.interface_zoom.clamp(60, 200) as f32 / 100.;
+        let limit = (size.x / 650.).min(size.y / 490.).max(0.6);
+        let effective = desired.min(limit);
+        if (effective - current).abs() > 0.002 {
+            ctx.set_zoom_factor(effective);
+            ctx.request_repaint();
+        }
+    }
     fn keyboard_scale(&mut self, ctx: &Context) {
         if self.state.chat.extra.viewer.is_some() || self.uploads.editing() {
             return;
         }
         let old = self.dock.cfg.interface_zoom;
+        let ctx_scale = ctx.zoom_factor();
         let next = ctx
             .input_mut(|i| {
                 if !i.focused || i.modifiers.alt {
@@ -432,7 +454,7 @@ impl App {
                 {
                     old + 10
                 } else if i.consume_key(Modifiers::CTRL, Key::Minus) {
-                    old - 10
+                    old.min((ctx_scale * 10.).ceil() as i32 * 10) - 10
                 } else {
                     old
                 }
@@ -440,12 +462,13 @@ impl App {
             .clamp(60, 200);
         if next != old {
             self.dock.cfg.interface_zoom = next;
-            ctx.set_zoom_factor(next as f32 / 100.);
+            self.fit_window(ctx);
             self.desktop.persist(&self.dock.cfg);
             ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
     pub fn render(&mut self, ctx: &Context) {
+        self.fit_window(ctx);
         if desktop::policy_changed() {
             self.upgrade.invalidate_policy()
         }
@@ -757,7 +780,13 @@ mod tests {
                     if let Some(y) = previous {
                         assert_eq!(input.y, y);
                         let y = at("печатает").unwrap().y;
-                        assert!(y < input.y && y > input.y - 85., "{y} vs {input:?}")
+                        let history = ctx
+                            .data(|d| d.get_temp::<Rect>(Id::new("qa_main_scroll")))
+                            .unwrap();
+                        assert!(
+                            y >= history.bottom() + 3. && y + 17. <= input.y && y > input.y - 85.,
+                            "{y} vs {input:?}, {history:?}"
+                        )
                     }
                     previous = Some(input.y)
                 }
@@ -833,6 +862,40 @@ mod tests {
             modifiers,
         }
     }
+    #[test]
+    fn zoom_fits_and_recovers_without_changing_preferences() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        app.dock.cfg.interface_zoom = 200;
+        for (w, h, dpi) in [
+            (1600., 1100., 1.),
+            (700., 510., 1.5),
+            (1040., 710., 2.),
+            (1920., 1080., 1.25),
+        ] {
+            let mut last = 0.;
+            for frame in 0..6 {
+                let zoom = ctx.zoom_factor();
+                let mut raw = RawInput {
+                    screen_rect: Some(place(0., 0., w / zoom, h / zoom)),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let _ = ctx.run(raw, |ctx| app.fit_window(ctx));
+                if frame >= 3 {
+                    assert!(w / zoom >= 649. && h / zoom >= 489., "{w} {h} {zoom}");
+                    assert_eq!(zoom, last);
+                }
+                last = zoom;
+            }
+            assert_eq!(app.dock.cfg.interface_zoom, 200);
+        }
+        assert_eq!(ctx.zoom_factor(), 2.);
+    }
+
     #[test]
     fn keyboard_scale_roundtrip() {
         let ctx = Context::default();

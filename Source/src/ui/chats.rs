@@ -50,6 +50,18 @@ fn icon(ui: &mut Ui, kind: &str, hint: &str) -> bool {
     )
     .clicked()
 }
+pub(super) fn error_banner(ui: &mut Ui, message: &str, l: Lang) -> bool {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - ui.spacing().item_spacing.x - 28.).max(1.);
+        ui.add_sized(
+            [width, 26.],
+            Label::new(RichText::new(message).color(bad_color())).truncate(),
+        )
+        .on_hover_text(message);
+        tool(ui, "x", l.t("Закрыть", "Dismiss"), 26.).clicked()
+    })
+    .inner
+}
 impl App {
     fn escape(&mut self) {
         let s = &mut self.state;
@@ -81,6 +93,12 @@ impl App {
             return;
         }
         if self.nav.clear_selection() || !std::mem::take(&mut c.filter).is_empty() {
+            return;
+        }
+        if c.desk.page == Shelf::Discussion && matches!(c.panel, Panel::Thread(_)) {
+            s.dismiss();
+            s.chat.panel = Panel::Tracked;
+            s.chat.desk.page = Shelf::Discussion;
             return;
         }
         if !matches!(c.panel, Panel::Closed) {
@@ -554,12 +572,9 @@ impl App {
             TopBottomPanel::top("error")
                 .frame(Frame::NONE.fill(field_color()).inner_margin(8))
                 .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(lang.error(e)).color(bad_color()));
-                        if ui.add(button(t("Закрыть", "Dismiss"))).clicked() {
-                            self.state.error = None
-                        }
-                    });
+                    if error_banner(ui, &lang.error(e), lang) {
+                        self.state.error = None
+                    }
                 });
         }
         if self.state.chat.active().is_some() {

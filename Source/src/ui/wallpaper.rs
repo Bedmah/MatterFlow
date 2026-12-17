@@ -346,20 +346,24 @@ impl Cache {
     }
     pub fn feed(&mut self, ui: &Ui, s: &Controller, cfg: &services::Prefs, light: bool) {
         let r = ui.available_rect_before_wrap();
-        if cfg.classic {
-            ui.painter().rect_filled(r, 0, bg_color());
-            return;
-        }
+        self.local.sync(ui, s);
         let key = scope(s, light);
         let base = Style::preset(light, 0);
         let overlay = cfg.local_overlays.get(&key);
-        if overlay.is_some() {
-            self.local.sync(ui, s);
-        }
+        let automatic = self
+            .local
+            .managed()
+            .then(|| self.local.choice(light, Lang(false)))
+            .flatten();
         let style = overlay
             .filter(|st| self.local.available(st))
             .or_else(|| cfg.wallpapers.get(&key))
+            .or_else(|| automatic.as_ref().map(|(_, style)| style))
             .unwrap_or(&base);
+        if cfg.classic && !self.local.available(style) {
+            ui.painter().rect_filled(r, 0, bg_color());
+            return;
+        }
         if style.fill != Fill::Photo && self.edit.is_none() {
             self.photo = Default::default();
         }
@@ -402,6 +406,13 @@ impl Cache {
                     .cloned()
             })
             .or_else(|| cfg.wallpapers.get(&key).cloned())
+            .or_else(|| {
+                self.local
+                    .managed()
+                    .then(|| self.local.choice(light, l))
+                    .flatten()
+                    .map(|(_, st)| st)
+            })
             .unwrap_or_else(|| preset.clone());
         if let Some(rx) = &self.chooser
             && let Ok(choice) = rx.try_recv()
@@ -706,7 +717,7 @@ impl Cache {
                     cfg.local_overlays.insert(key, st.clone());
                 } else {
                     cfg.local_overlays.remove(&key);
-                    if st == Style::preset(light, 0) {
+                    if st == Style::preset(light, 0) && !self.local.managed() {
                         cfg.wallpapers.remove(&key);
                     } else {
                         cfg.wallpapers.insert(key, st.clone());
