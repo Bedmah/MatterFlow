@@ -7,10 +7,10 @@
 <p>Switch work accounts in tabs or move a conversation to a second monitor.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="324" height="66" alt="Download 0.2.0 Beta — Current version for Windows x64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download 0.1.5 for YADRO — Approved for use at YADRO"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="324" height="66" alt="Download current version · 0.2.0 Beta"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download corporate version · 0.1.5 Beta"></a>
 </p>
-<p><small>MatterFlow is independent. Approval at YADRO applies only to 0.1.5.</small></p>
+<p><small>For use on corporate devices, choose the version approved by your organization.</small></p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Version 0.2.0 Beta" src="https://img.shields.io/badge/Version-0.2.0%20Beta-2264bd"></a>
 <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">

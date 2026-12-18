@@ -7,10 +7,10 @@
 <p>Переключайтесь между рабочими аккаунтами во вкладках<br>или откройте два чата рядом на разных мониторах.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="324" height="66" alt="Скачать 0.2.0 Beta — Актуальная версия Windows x64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать 0.1.5 для YADRO — Согласована для использования в YADRO"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="324" height="66" alt="Скачать актуальную версию · 0.2.0 Beta"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать корпоративную версию · 0.1.5 Beta"></a>
 </p>
-<p><small>MatterFlow — независимый проект. Для использования в YADRO согласована только версия 0.1.5.</small></p>
+<p><small>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</small></p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Версия 0.2.0 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.2.0%20Beta-2264bd"></a>
 <img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
