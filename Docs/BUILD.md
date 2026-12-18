@@ -16,7 +16,7 @@ cargo deny check advisories licenses
 cargo build --release --locked --no-default-features --bin matterflow
 ```
 
-Для локальной сборки установщика 0.1.5 из каталога Source выполните в PowerShell
+Для локальной сборки установщика 0.2.0 из каталога Source выполните в PowerShell
 
 ```powershell
 $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToString("N"))
@@ -25,7 +25,7 @@ $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToStr
 
 Установщик Windows x64, SBOM.json и SHA256SUMS.txt появятся в подпапке release. Нужен makensis.exe в PATH или NSIS в Ubuntu WSL. Для распакованного пакета NSIS в WSL переменная MF_NSIS_ROOT указывает на каталог, содержащий usr/bin и usr/share. При этом файлы сборки и источник должны быть доступны пользователю nobody.
 
-Скрипт release.ps1 рассчитан только на первый импорт 0.1.0. Для следующих версий используйте build.ps1. Скрипт сверяет Cargo.toml и version.txt. Номер для EXE и интерфейса задаётся в Cargo.toml. Обновляйте также Cargo.lock, CHANGELOG и обе версии README.
+Скрипт release.ps1 рассчитан только на первый импорт 0.1.0. Для следующих версий используйте build.ps1. Скрипт читает версию пакета из Cargo.toml через cargo metadata. Её используют EXE, интерфейс, установщик и SBOM. При выпуске обновляйте Cargo.lock, CHANGELOG и обе версии README. Корневой version.txt управляет отдельно предложениями обновления. Для выпуска 0.2.0 Beta он остаётся на 0.1.5.
 
 Примеры с lab предназначены для одноразового сервера и синтетических пользователей. Не запускайте их с рабочими учётными данными. Для обычной сборки опустите lab.
 
@@ -34,3 +34,6 @@ $out = Join-Path $env:LOCALAPPDATA ("MatterFlowBuild/" + [guid]::NewGuid().ToStr
 В `build.rs` из шести локальных SVG в `assets/backgrounds` создаются одноканальные маски 256, 640 и 1280 пикселей. Для преобразования при сборке используется resvg. Клиент загружает подходящую маску по размеру и DPI. Фотографии и отдельные локальные пакеты оформления не участвуют в сборке.
 
 Публичный установщик собирается с `--release --locked --no-default-features --bin matterflow`. Карта сетевых назначений и ограничения хранения данных описаны в [NETWORK.md](NETWORK.md) и [PRIVACY.md](PRIVACY.md).
+
+Для 0.2.0 Beta также нужны g++ с C++17, GNU ar и статическая libstdc++ из комплекта MinGW-w64. Библиотека Hunspell 1.7.3 взята из https://github.com/hunspell/hunspell/releases/tag/v1.7.3 по MPL 1.1. Исходники входят в Source/assets/spell/hunspell. В filemgr.cxx и filemgr.hxx чтение с диска заменено чтением ресурсов EXE. Неизменённые словари ru_RU и en_US взяты из https://github.com/LibreOffice/dictionaries. Тексты лицензий поставляются с исходниками и в THIRD_PARTY_NOTICES.txt.
+Для сортировки исправлений используются локальные частотные таблицы RU и EN. Источники и условия CC BY-SA 4.0 приведены в Source/assets/spell/FREQUENCY.txt и в уведомлениях о сторонних компонентах.

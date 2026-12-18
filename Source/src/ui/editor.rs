@@ -15,6 +15,7 @@ const FORMATS: [(&str, &str, &str); 10] = [
 ];
 #[derive(Clone, Copy)]
 enum Op {
+    Substitute,
     Format(usize),
     Undo,
     Redo,
@@ -546,6 +547,8 @@ impl Field<'_> {
                 .margin(Margin::symmetric(6, 0))
                 .char_limit(65535)
                 .show(ui);
+            let hit=super::spell::paint(ui,id,body,&out,out.state.cursor.char_range().map_or(0,|c|c.primary.index));
+            let mut replace=None;
             let r = &mut out.response;
             if focus {
                 r.request_focus()
@@ -583,24 +586,40 @@ impl Field<'_> {
             let span = cursor.as_sorted_char_range();
             let (a, b) = (span.start.min(n), span.end.min(n));
             let mut image = false;
-            r.context_menu(|ui| {
+            let correction = hit.as_ref().filter(|_|a==b).and_then(|h|
+                h.anchor(&out.galley,out.galley_pos).map(|rect|(h,rect)));
+            let mut popup = egui::Popup::context_menu(r);
+            if let Some((_,rect)) = correction {
+                popup = popup.anchor(rect).align(egui::RectAlign::TOP_START).gap(5.);
+            }
+            popup.show(|ui| {
                 let history = out.state.undoer();
                 let current = (cursor, body.clone());
-                menu(
-                    ui,
-                    l,
-                    a != b,
-                    history.has_undo(&current),
-                    history.has_redo(&current),
-                    images,
-                    &mut cmd,
-                )
+                let actions = |ui: &mut Ui, cmd: &mut Option<Op>| {
+                    menu(ui,l,a!=b,history.has_undo(&current),history.has_redo(&current),images,cmd)
+                };
+                if let Some((h,_)) = correction {
+                    ui.spacing_mut().item_spacing.y=1.;
+                    if let Some(value) = h.menu(ui,l) {
+                        replace=Some(value);
+                        cmd=Some(Op::Substitute);
+                    }
+                    kit::submenu(ui,"ellipsis",l.t("Правка","Edit"),|ui|actions(ui,&mut cmd));
+                } else {actions(ui,&mut cmd);}
             });
             if let Some(op) = cmd {
                 let mut history = out.state.undoer();
                 let before = (cursor, body.clone());
                 let mut after = None;
                 match op {
+                    Op::Substitute=>if let Some((lo,hi,word))=replace{
+                        let d=word.chars().count();
+                        let adjust=|i:usize|if i<lo{i}else if i<hi{lo+d}else{i-hi+lo+d};
+                        let mut next=cursor;
+                        next.primary.index=adjust(cursor.primary.index);
+                        next.secondary.index=adjust(cursor.secondary.index);
+                        after=Some((format!("{}{}{}",chars(body,0,lo),word,chars(body,hi,n)),next));
+                    },
                     Op::All => cursor = range(0, n),
                     Op::Undo => {
                         if let Some((c, text)) = history.undo(&before).cloned() {

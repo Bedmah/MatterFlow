@@ -1,5 +1,6 @@
 #[path = "conversation.rs"]
 pub mod conversation;
+#[path="jira_people.rs"] pub mod jira_people;
 #[path = "links.rs"]
 pub(crate) mod links;
 #[path = "navigation.rs"]
@@ -107,6 +108,7 @@ pub enum Delivery {
 }
 #[derive(Clone)]
 pub struct Attachment {
+    pub(crate) _lease: Option<std::sync::Arc<crate::ui::relay::Lease>>,
     pub id: u64,
     pub path: std::path::PathBuf,
     pub image: Option<std::sync::Arc<Vec<u8>>>,
@@ -148,6 +150,11 @@ pub fn slot(ch: &str, root: &str) -> String {
 }
 #[derive(Default)]
 pub struct ThreadUi {
+    pub edge:i64,
+    pub opening:bool,
+    pub after:bool,
+    pub unread:usize,
+    pub resume:Option<(String,f32)>,
     pub failed: bool,
     pub search: bool,
     pub query: String,
@@ -166,9 +173,17 @@ pub struct ThreadUi {
 }
 #[derive(Default)]
 pub struct Chat {
+    pub view:contacts::queue::View,
+    pub dictionary:std::sync::Arc<std::collections::BTreeSet<String>>,
+    pub dict_dirty:bool,
+    pub conveniences:bool,
+    dict_flush:Option<Instant>,
+    pub removals:matterflow::removals::Journal,
+    pub jira_people: jira_people::Directory,
     pub navigator: navigation::Navigator,
     pub dm_scope: String,
     pub quick: quick::Quick,
+    pub hide_quick:bool,
     reaction_queue: std::collections::VecDeque<(String, String, bool)>,
     pending_link: Option<links::Destination>,
     pub drag_nonce: u64,
@@ -215,12 +230,15 @@ pub struct Chat {
     pub panel: Panel,
     pub results: Vec<Post>,
     pub found: Vec<User>,
+    pub found_partial:bool,
     pub query: String,
     pub filter: String,
     pub edit: Option<(String, String)>,
     pub delete: Option<String>,
     pub anchor: Option<(String, f32)>,
     pub just_opened: bool,
+    pub browsing:bool,
+    pub thread_history:HashMap<String,(String,f32,i64)>,
     pub confirmed: Option<Instant>,
     pub last_visible: Option<(String, f32)>,
     pub go_end: bool,
@@ -306,10 +324,12 @@ impl Chat {
         self.found.clear();
         self.query.clear()
     }
-    pub(super) fn install_window(&mut self, w: WindowPage) {
+    pub(super) fn install_window(&mut self, mut w: WindowPage) {
+        self.clean_page(&mut w.posts);
         self.feed = Timeline::default();
         self.epoch = self.epoch.wrapping_add(1);
         self.feed.page(w.posts);
+        self.restore_markers();
         self.feed.before = w.before;
         self.history_failed = false;
         self.extra.after = w.after;
@@ -324,6 +344,7 @@ impl Chat {
         self.extra.pending_newer = false;
         self.reading = Default::default();
         self.guard_read = false;
+        self.browsing=false;
         self.extra.jump = None;
         self.extra.typing.clear();
         self.saved_file = None;
@@ -343,6 +364,7 @@ impl Chat {
         self.confirmed = None;
     }
     fn remove(&mut self, id: &str) {
+        self.removals.forget(id);
         self.parked_threads.remove(id);
         self.reminder = None;
         self.pending_edit = None;
@@ -412,31 +434,56 @@ impl Chat {
             }
         }
     }
-    fn deleted(&mut self, ch: &str, id: &str) {
-        self.preview.deleted(ch, id);
-        self.quotes.removed(id);
-        self.retired_alerts.push((ch.into(), Some(id.into())));
-        if self.pending_edit.as_ref().is_some_and(|p| p.0 == id) {
-            self.pending_edit = None;
+    fn clean_page(&mut self,posts:&mut Vec<Post>){
+        for p in posts.iter(){
+            if p.delete_at>0||self.removals.find(&p.id).is_some_and(|v|v.channel_id==p.channel_id&&((v.create_at<=0&&p.create_at>0)||(v.author.is_empty()&&!p.user_id.is_empty()))){
+                self.deleted_at(matterflow::removals::Position::from_post(p));
+            }
         }
+        posts.retain(|p|!self.removals.contains(&p.id)&&p.delete_at==0);
+    }
+    fn restore_markers(&mut self){
+        for pos in self.removals.for_channel(&self.current){self.feed.mark(&pos.id,pos.create_at,&pos.root_id);}
+    }
+    pub fn deleted_tail(&self,ch:&Channel)->Option<i64>{
+        let direct=self.peer_dialog(ch);
+        let last=self.removals.tail(&ch.id,direct)?;
+        let clock=if direct{ch.last_post_at}else{ch.last_root_post_at};
+        (last>=clock && self.preview_post(ch).is_none_or(|p|p.create_at<last)).then_some(last)
+    }
+    fn deleted(&mut self,ch:&str,id:&str){
+        let item=self.feed.posts.iter().chain(&self.results).chain(self.extra.snippets.get(ch))
+            .chain(self.extra.cache.get(ch).into_iter().flat_map(|t|t.posts.iter())).find(|p|p.id==id&&p.channel_id==ch);
+        let pos=item.map(matterflow::removals::Position::from_post).unwrap_or_else(||matterflow::removals::Position{id:id.into(),channel_id:ch.into(),..Default::default()});
+        self.deleted_at(pos);
+    }
+    fn deleted_at(&mut self,mut pos:matterflow::removals::Position){
+        if (pos.author.is_empty() || pos.create_at <= 0)
+            && let Some(p) = self.feed.posts.iter().chain(&self.results)
+                .chain(self.extra.cache.get(&pos.channel_id).into_iter().flat_map(|f| f.posts.iter()))
+                .chain(self.extra.snippets.get(&pos.channel_id))
+                .find(|p| p.id == pos.id && p.channel_id == pos.channel_id)
+        {
+            if pos.author.is_empty() { pos.author = p.user_id.clone(); }
+            if pos.create_at <= 0 { pos.create_at = p.create_at; }
+            if pos.root_id.is_empty() { pos.root_id = p.root_id.clone(); }
+        }
+        let ch=pos.channel_id.as_str();let id=pos.id.as_str();
+        self.preview.deleted(ch,id);
+        self.quotes.removed(id);
+        self.desk.previews.retain(|root,p|root!=id&&p.as_ref().is_none_or(|p|p.id!=id));
+        self.retired_alerts.push((ch.into(), Some(id.into())));
+        if self.pending_edit.as_ref().is_some_and(|p| p.0 == id) {self.pending_edit = None;}
         if self.current == ch {
             self.navigator.remove(id);
             self.extra.arrivals.remove(id);
-            if let Some(p) = self
-                .results
-                .iter()
-                .find(|p| p.id == id && p.channel_id == ch && !p.root_id.is_empty())
-            {
-                self.feed.deleted_reply(p);
-            } else {
-                self.feed.delete(id.into());
-            }
+            self.feed.mark(id,pos.create_at,&pos.root_id);
         }
         if self.extra.snippets.get(ch).is_some_and(|p| p.id == id) {
             self.extra.snippets.remove(ch);
         }
         if let Some(feed) = self.extra.cache.get_mut(ch) {
-            feed.delete(id.to_owned())
+            feed.mark(id,pos.create_at,&pos.root_id)
         }
         self.extra.viewer = None;
         self.extra.alerts.retain(|(_, p, _)| p != id);
@@ -456,10 +503,12 @@ impl Chat {
         self.drafts.clear(&key);
         self.attached.remove(&key);
         self.outbox.remove(&key);
+        self.removals.record(pos);
     }
 }
 #[derive(Default)]
 pub struct Lookup {
+    pub people_partial:bool,
     pub active: bool,
     pub focus: bool,
     pub scope: Option<String>,
@@ -479,6 +528,9 @@ const LOOKUPS: [&str; 4] = [
     "lookup-files",
 ];
 enum Reply {
+    RemovedSince(String,i64,Option<Vec<matterflow::removals::Position>>),
+    JiraBatch(u64,Vec<String>,Result<Vec<User>>),
+    JiraPerson(String, u64, bool, Box<Result<User>>),
     Groups(String, Vec<GroupRef>, HashSet<String>),
     GroupPeople(String, Option<Vec<User>>),
     Missed(String, Vec<navigation::Target>),
@@ -488,7 +540,7 @@ enum Reply {
     ThreadLink(String, String),
     Reminder,
     Quote(String, quote::State),
-    LookupPeople(Vec<User>),
+    LookupPeople(Vec<User>,bool),
     LookupChannels(Vec<Channel>),
     LookupPosts(Vec<Post>, bool, usize),
     LookupFiles(Vec<FileInfo>),
@@ -514,7 +566,7 @@ enum Reply {
     ManualRead(reading::ManualRead, Result<()>, Result<()>),
     Previews(Vec<previews::Entry>),
     Results(Vec<Post>, usize, bool, Option<String>),
-    People(Vec<User>),
+    People(Vec<User>,bool),
     Direct(Channel),
     Placed(String, String, Channel),
     Checked,
@@ -523,12 +575,16 @@ enum Reply {
     Saved(Option<matterflow::downloads::Record>),
 }
 type Envelope = (&'static str, u64, Result<Reply>);
+#[path="contacts.rs"] pub mod contacts;
 pub struct Controller {
+    pub ad: contacts::Directory,
     pub isolated: bool,
     pub slot: u8,
     pub progress: Progress,
     pub thread_progress: Progress,
     pub saving: Progress,
+    pub relay:crate::ui::relay::Relay,
+    pub transfer:crate::ui::transfer::Transfer,
     activity: matterflow::activity::Settings,
     typing: Option<mpsc::Sender<(String, String)>>,
     pub serial_session: u64,
@@ -571,12 +627,14 @@ impl Controller {
     pub fn with_runtime(ctx: egui::Context, restore: bool, rt: std::sync::Arc<Runtime>) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let mut s = Self {
-            isolated: !restore,
+            ad:Default::default(), isolated: !restore,
             history_writer: Default::default(),
             slot: 0,
             progress: Default::default(),
             thread_progress: Default::default(),
             saving: Default::default(),
+            relay:Default::default(),
+            transfer:Default::default(),
             activity: Default::default(),
             typing: None,
             serial_session: rand::random::<u64>() >> 1,
@@ -819,6 +877,8 @@ impl Controller {
         self.chat.me = me;
         self.receipts.progress.journal = journal;
         if self.saved_ok && !self.isolated {
+            self.chat.removals=matterflow::removals::Journal::restore(self.slot,&self.chat.dm_scope);
+            self.chat.dictionary=matterflow::dictionary::words(self.slot,&self.chat.dm_scope);
             self.chat.downloads =
                 matterflow::downloads::History::restore(self.slot, &self.chat.dm_scope)
                     .unwrap_or_default();
@@ -831,6 +891,7 @@ impl Controller {
             self.chat.drafts = drafts
         }
         self.error = None;
+        self.transfer.cancel();self.relay.cancel();
         self.serial_session += 1;
         self.settings();
         self.start_live();
@@ -871,6 +932,12 @@ impl Controller {
             self.error = Some(Error::Address);
         }
     }
+    fn flush_local(&mut self){
+        if self.saved_ok && !self.isolated {self.chat.removals.flush(self.slot,&self.chat.dm_scope,true);}
+        if self.saved_ok && !self.isolated && self.chat.dict_dirty{
+            self.chat.dict_dirty=!matterflow::dictionary::save_words(self.slot,&self.chat.dm_scope,&self.chat.dictionary);
+        }
+    }
     fn store_drafts(&self) {
         if self.saved_ok
             && !self.isolated
@@ -881,6 +948,7 @@ impl Controller {
         }
     }
     fn stop(&mut self) {
+        self.flush_local();
         self.history_writer.flush();
         if let Some((_, job)) = self.live.take() {
             job.abort()
@@ -888,6 +956,7 @@ impl Controller {
         for (_, (_, job)) in self.jobs.drain() {
             job.abort()
         }
+        self.transfer.cancel();self.relay.cancel();
         self.serial_session += 1;
         self.typing = None;
         self.refresh_at = None;
@@ -900,6 +969,7 @@ impl Controller {
         // UI caches are invalidated for this session only by the window owner.
     }
     pub fn logout(&mut self, reason: Option<Error>) {
+        self.ad=Default::default();
         self.paused = false;
         let api = self.api.take();
         let address = api.as_ref().map(|a| a.base.clone()).unwrap_or_default();
@@ -907,7 +977,9 @@ impl Controller {
         let clear = !self.isolated && (self.saved_ok || self.form.saved);
         if clear {
             self.history_writer.clear(self.slot);
+            self.chat.removals=Default::default();self.chat.dict_dirty=false;matterflow::dictionary::clear(self.slot);
             matterflow::downloads::clear(self.slot);
+            matterflow::directory::clear(self.slot);
             matterflow::drafts::clear(self.slot)
         }
         if self.running("exit") {
@@ -1044,9 +1116,18 @@ impl Controller {
         })
     }
     pub fn open(&mut self, id: String) {
+        if self.ad.active() && let Some(uid)=self.chat.channels.iter().find(|c|c.id==id&&c.kind=="D").and_then(|c|c.peer(&self.chat.me.id)){ self.ad.want(uid); }
         self.activate_channel(id, false);
     }
+    pub fn latest_chat(&mut self){
+        let id=self.chat.current.clone();
+        self.chat.desk.anchors.remove(&id);
+        self.chat.go_end=true;
+        self.open(id);
+        self.chat.go_end=true;
+    }
     fn activate_channel(&mut self, id: String, context: bool) {
+        let force_tail=self.chat.go_end && self.chat.current==id && !context;
         self.cancel("receipt-peer");
         self.receipts.opened();
         self.close_lookup();
@@ -1070,7 +1151,8 @@ impl Controller {
                 d.last_channels.remove(0);
             }
             d.last_channels.push(self.chat.current.clone());
-            if let Some(point) = self.chat.last_visible.clone() {
+            d.anchors.remove(&self.chat.current);
+            if self.chat.browsing && let Some(point) = self.chat.last_visible.clone() {
                 d.anchors.insert(self.chat.current.clone(), point);
             }
         }
@@ -1093,6 +1175,8 @@ impl Controller {
                 .insert(old, std::mem::take(&mut self.chat.feed));
         }
         self.chat.reset_feed();
+        self.chat.navigator.channel.clear();
+        self.chat.go_end=force_tail;
         self.chat.extra.unread = self.chat.members.get(&id).map_or(0, |m| m.last_viewed_at);
         self.chat.feed = self.chat.extra.cache.remove(&id).unwrap_or_default();
         if let Some(c) = self.chat.channels.iter().find(|v| v.id == id)
@@ -1110,6 +1194,7 @@ impl Controller {
         }
         self.chat.anchor = self.chat.desk.anchors.get(&id).cloned();
         self.chat.current = id;
+        self.chat.restore_markers();
         if let Some(peer) = self.chat.active().and_then(|c| c.peer(&self.chat.me.id)) {
             self.presence(vec![peer.to_owned()]);
         }
@@ -1117,6 +1202,7 @@ impl Controller {
         self.error = None;
         if context {
             self.chat.feed = Timeline::default();
+            self.chat.restore_markers();
             self.chat.anchor = None;
             self.chat.extra.context = true;
             self.chat.just_opened = false;
@@ -1166,8 +1252,18 @@ impl Controller {
         if !older {
             self.chat.reading.fetching = self.chat.activity(&ch);
         }
+        let resume=if !older && !self.chat.reading.loaded {self.chat.anchor.clone().filter(|(id,_)|!self.chat.feed.posts.iter().any(|p|p.id==*id))}else{None};
+        let edge=self.chat.extra.unread;
+        let around=!older && self.chat.just_opened && edge>0 && !self.chat.go_end &&
+            self.chat.active().is_some_and(|c|self.chat.unread_count(c)>=PAGE as i64/2);
         self.chat.loading = true;
         self.run("page", async move {
+            if let Some((pid,_))=resume && let Ok((channel,w))=a.around_mode(&pid,!crt).await && channel==ch {
+                return Ok(Reply::RawPage(ch,w))
+            }
+            if around && let Ok(w)=a.unread_window(&ch,crt,edge).await{
+                return Ok(Reply::RawPage(ch,w))
+            }
             let part = a.window_page(&ch, before.as_deref(), false, crt).await?;
             if older {
                 Ok(Reply::Window(ch, false, part))
@@ -1188,6 +1284,7 @@ impl Controller {
             let v = self.chat.attached.entry(ch).or_default();
             if v.len() < 10 && !v.iter().any(|f| f.path == path) {
                 v.push(Attachment {
+                    _lease: None,
                     id: rand::random(),
                     path,
                     uploaded: None,
@@ -1261,6 +1358,7 @@ impl Controller {
         }
     }
     pub fn send_to(&mut self, ch: String, retry: bool) {
+        if self.relay.pending(&ch){return}
         let (channel, root) = ch.split_once(':').unwrap_or((&ch, ""));
         let lane = if root.is_empty() {
             "send"
@@ -1477,6 +1575,14 @@ impl Controller {
         self.chat.panel = Panel::Thread(id.clone());
         self.chat.extra.more_thread = false;
         self.chat.thread_ui.editor_focus = true;
+        self.chat.thread_ui.opening=true;
+        if let Some(t)=self.chat.extra.tracked.iter().find(|t|t.id==id && t.unread_replies>0){
+            self.chat.thread_ui.edge=t.last_viewed_at;
+            self.chat.thread_ui.unread=t.unread_replies as usize;
+        }
+        if let Some((pid,d,_))=self.chat.thread_history.get(&id){
+            self.chat.thread_ui.resume=Some((pid.clone(),*d));
+        }
         if let Some(p) = self
             .chat
             .feed
@@ -1489,6 +1595,7 @@ impl Controller {
         self.thread_page(false);
     }
     pub fn close_lookup(&mut self) {
+        if self.chat.lookup.active {self.ad.close_search();}
         for key in LOOKUPS {
             self.cancel(key)
         }
@@ -1528,10 +1635,13 @@ impl Controller {
                 ..Default::default()
             };
         }
-        let Some(api) = self.api.clone() else { return };
         if q.is_empty() {
             return;
         }
+        if page == 0 && scope.is_none() {
+            c.lookup.people = contacts::private_hits(c, &q);
+        }
+        let Some(api) = self.api.clone() else { return };
         let team = c.team.clone();
         let mut terms = planner::search_terms(&q);
         if let Some(ch) = scope
@@ -1553,9 +1663,9 @@ impl Controller {
             let q2 = q.clone();
             self.run(LOOKUPS[0], async move {
                 tokio::time::sleep(delay).await;
-                let mut users = a.people(&q2).await?;
+                let (mut users,partial)=a.people_page(&q2).await?;
                 users.truncate(100);
-                Ok(Reply::LookupPeople(users))
+                Ok(Reply::LookupPeople(users,partial))
             });
             if !team.is_empty() {
                 let a = api.clone();
@@ -1595,7 +1705,8 @@ impl Controller {
         self.chat.extra.result_next = false;
         self.chat.extra.result_page = 0;
         self.cancel("panel");
-        self.chat.found.clear();
+        for key in ["directory-people","directory-channels","directory-files"] {self.cancel(key)}
+        self.chat.found=contacts::private_hits(&self.chat,&self.chat.query);
         self.chat.desk.people_cursor = 0;
         self.chat.desk.search_at = Some(Instant::now() + Duration::from_millis(260));
         self.ctx.request_repaint_after(Duration::from_millis(265))
@@ -1621,6 +1732,8 @@ impl Controller {
         self.cancel("panel");
         self.chat.results.clear();
         self.chat.found.clear();
+        self.chat.found_partial=false;
+        self.cancel("directory-people");
         self.chat.extra.directory.clear();
         self.chat.extra.files.clear();
         self.chat.extra.result_term = None;
@@ -1646,17 +1759,21 @@ impl Controller {
             });
             return;
         }
+        if matches!(self.chat.panel,Panel::People|Panel::Search){
+          let hits=contacts::private_hits(&self.chat,&q);
+          self.chat.found=hits;
+        }
         if matches!(self.chat.panel, Panel::People) {
             self.run(
                 "panel",
-                async move { Ok(Reply::People(a.people(&q).await?)) },
+                async move {let (users,partial)=a.people_page(&q).await?; Ok(Reply::People(users,partial)) },
             );
         } else {
             self.result_page(0);
             if matches!(self.chat.panel, Panel::Search) && !q.is_empty() {
                 let (api, term) = (a.clone(), q.clone());
                 self.run("directory-people", async move {
-                    Ok(Reply::People(api.people(&term).await?))
+                    let (users,partial)=api.people_page(&term).await?; Ok(Reply::People(users,partial))
                 });
                 if !team.is_empty() {
                     let (api, term, tid) = (a.clone(), q.clone(), team.clone());
@@ -1691,6 +1808,7 @@ impl Controller {
         self.chat.desk.search_at = None;
     }
     fn error(&mut self, key: &str, e: Error) {
+        if key=="directory-people"||key=="panel"&&matches!(self.chat.panel,Panel::People){self.chat.found_partial=true;}
         if key == "command" && (e.uncertain() || matches!(e, Error::Missing | Error::Rejected(409)))
         {
             self.chat.extra.category_stale = true;
@@ -1703,6 +1821,7 @@ impl Controller {
         match key {
             k if LOOKUPS.contains(&k) && e != Error::Unauthorized => {
                 self.chat.lookup.failed = true;
+                if key==LOOKUPS[0]{self.chat.lookup.people_partial=true;}
                 return;
             }
             "findemoji" | "restorepoint" => return,
@@ -1776,17 +1895,27 @@ impl Controller {
     }
     fn apply(&mut self, reply: Reply) {
         match reply {
-            Reply::LookupPeople(v) => {
+            Reply::LookupPeople(mut v,partial) => {
+                self.chat.lookup.people_partial=partial;
+                v.retain(|u|u.contactable()&&u.id!=self.chat.me.id);
+                self.ad.decorate_hits(&mut v,&self.chat.filter);
                 self.presence(v.iter().map(|u| u.id.clone()).collect());
-                self.chat.lookup.people = v;
+                contacts::queue::merge(&mut self.chat.lookup.people,v);
             }
             Reply::LookupChannels(v) => self.chat.lookup.channels = v,
-            Reply::LookupPosts(v, n, i) => {
+            Reply::RemovedSince(ch,edge,items)=>{
+                if self.chat.channels.iter().any(|c|c.id==ch){
+                    if let Some(items)=items { for item in items{self.chat.deleted_at(item);} }
+                    else {self.chat.removals.retry(&ch,edge);self.ctx.request_repaint_after(Duration::from_secs(60));}
+                }
+            }
+            Reply::LookupPosts(mut v, n, i) => {
+                self.chat.clean_page(&mut v);
                 self.chat.lookup.posts = v;
                 self.chat.lookup.next = n;
                 self.chat.lookup.page = i;
             }
-            Reply::LookupFiles(v) => self.chat.lookup.files = v,
+            Reply::LookupFiles(mut v) => {v.retain(|f|!self.chat.removals.contains(&f.post_id));self.chat.lookup.files = v},
             Reply::Work(w) => self.completed_work(w),
             Reply::Extra(v) => self.update_extra(v),
             Reply::Logout(remote) => {
@@ -1983,6 +2112,14 @@ impl Controller {
                         m.mention_count_root = old.mention_count_root;
                         m.last_viewed_at = old.last_viewed_at;
                     }
+                    if self.chat.just_opened && let Some(m)=incoming.get(&self.chat.current)
+                        && self.chat.members.get(&self.chat.current).is_some_and(|old|m.last_viewed_at>old.last_viewed_at)
+                        && let Some(ch)=channels.iter().find(|c|c.id==self.chat.current){
+                        let pending=if self.chat.collapsed(ch){ch.total_msg_count_root>m.msg_count_root}else{ch.total_msg_count>m.msg_count};
+                        self.chat.extra.unread=if pending{m.last_viewed_at}else{0};
+                        self.chat.navigator.read_through(m.last_viewed_at,false);
+                        if !pending{self.chat.go_end=true;}
+                    }
                     self.chat.members = incoming;
                 }
                 self.chat.channels = channels;
@@ -2014,6 +2151,7 @@ impl Controller {
                 self.profiles()
             }
             Reply::Quote(id, state) => {
+                if self.chat.removals.contains(&id){self.chat.quotes.removed(&id);return}
                 if let quote::State::Found(p) = &state
                     && !self.chat.users.contains_key(&p.user_id)
                 {
@@ -2021,7 +2159,8 @@ impl Controller {
                 }
                 self.chat.quotes.finish(id, state)
             }
-            Reply::Profiles(users) => {
+            Reply::Profiles(mut users) => {
+                self.ad.decorate(&mut users);
                 self.presence(users.iter().map(|u| u.id.clone()).collect());
                 let old = self.chat.users.len();
                 for u in users {
@@ -2042,15 +2181,17 @@ impl Controller {
                     self.profiles()
                 }
             }
-            Reply::Window(ch, forward, w) => {
+            Reply::Window(ch, forward, mut w) => {
+                self.chat.clean_page(&mut w.posts);
                 if self.chat.current != ch {
                     return;
                 }
                 let c = &mut self.chat;
                 c.loading = false;
                 c.history_failed = false;
-                c.anchor = c.last_visible.clone();
+                if c.browsing || forward {c.anchor = c.last_visible.clone();}
                 if forward {
+                    c.paged_targets(&w.posts);
                     if w.after.is_some() || !c.extra.pending_newer {
                         c.extra.after = w.after;
                     }
@@ -2085,7 +2226,16 @@ impl Controller {
                     self.chat.loading = false;
                     return;
                 }
+                if window.after.is_some() && self.chat.go_end{
+                    self.chat.loading=false;self.page(false);return
+                }
+                if window.after.is_some(){
+                    self.chat.loading=false;
+                    self.chat.paged_targets(&window.posts);self.chat.install_window(window);self.replay_reactions();self.profiles();return;
+                }
                 let mut posts = window.posts;
+                self.chat.clean_page(&mut posts);
+                if let Some(at)=posts.iter().map(|p|p.update_at.max(p.create_at)).max(){self.chat.removals.observe(&ch,at);}
                 self.chat.history_failed = false;
                 self.chat.reading.loaded = true;
                 self.chat.reading.fetched = self.chat.reading.fetching.take();
@@ -2128,6 +2278,8 @@ impl Controller {
                         return;
                     }
                     self.chat.confirm(&ch, &key);
+                    if self.chat.removals.contains(&p.id){return}
+
                     if self.chat.current == p.channel_id && p.root_id.is_empty() {
                         self.receipts.progress.wake(true)
                     }
@@ -2136,9 +2288,7 @@ impl Controller {
                         && self.chat.extra.context
                         && (p.root_id.is_empty() || self.chat.inline(&p.channel_id))
                     {
-                        self.chat.desk.anchors.remove(&p.channel_id);
-                        self.open(p.channel_id.clone());
-                        self.chat.go_end = true;
+                        self.latest_chat();
                     }
                     if self.chat.current == p.channel_id {
                         if !p.root_id.is_empty()
@@ -2166,6 +2316,8 @@ impl Controller {
                 }
             },
             Reply::Edited(p) => {
+                if self.chat.removals.contains(&p.id){return}
+
                 self.remember_preview(&p);
                 if p.channel_id == self.chat.current {
                     self.chat.edit = None;
@@ -2181,6 +2333,8 @@ impl Controller {
                     .get_or_insert(Instant::now() + Duration::from_millis(250));
                 self.chat.delete = None;
             }
+            Reply::JiraBatch(epoch,names,batch)=>self.jira_batch_answer(epoch,names,batch),
+            Reply::JiraPerson(name,epoch,open,answer)=>self.jira_answer(name,epoch,open,*answer),
             Reply::PersonLink(u, direct) => {
                 if direct {
                     self.direct(*u)
@@ -2215,15 +2369,19 @@ impl Controller {
                 self.finish_manual_read(item, channel, threads)
             }
             Reply::Previews(rows) => self.receive_previews(rows),
-            Reply::People(users) => {
+            Reply::People(mut users,partial) => {
+                self.chat.found_partial=partial;
+                users.retain(|u|u.contactable()&&u.id!=self.chat.me.id);
+                self.ad.decorate_hits(&mut users,&self.chat.query);
                 self.presence(users.iter().map(|u| u.id.clone()).collect());
                 self.chat.desk.people_cursor = 0;
-                self.chat.found = users
+                contacts::queue::merge(&mut self.chat.found,users);
             }
             Reply::Pins(channel, mut posts) => {
                 if !matches!(self.chat.panel, Panel::Pinned) || channel != self.chat.current {
                     return;
                 }
+                self.chat.clean_page(&mut posts);
                 posts.retain(|p| p.channel_id == channel && p.delete_at == 0 && p.is_pinned);
                 posts.sort_by_key(|p| std::cmp::Reverse(p.create_at));
                 self.chat.reconcile(&posts);
@@ -2232,6 +2390,7 @@ impl Controller {
                 self.profiles();
             }
             Reply::Results(mut posts, page, next, term) => {
+                self.chat.clean_page(&mut posts);
                 self.chat.reconcile(&posts);
                 if term.as_ref().is_some_and(|q| {
                     q != self.chat.query.trim() || !matches!(self.chat.panel, Panel::Search)
@@ -2327,6 +2486,7 @@ impl Controller {
                 self.cancel("presence");
                 self.refresh_status();
                 if reconnect {
+                    self.chat.removals.reconnect();
                     let id = self.chat.current.clone();
                     let thread = if let Panel::Thread(id) = &self.chat.panel {
                         Some(id.clone())
@@ -2366,6 +2526,9 @@ impl Controller {
                 self.chat.reminder_ack = Some((ch, at, Instant::now()));
             }
             Event::Post(p, new) => {
+                if self.chat.removals.contains(&p.id){return}
+                if new && p.delete_at==0 && p.user_id!=self.chat.me.id && self.chat.users.contains_key(&p.user_id) {self.ad.want(&p.user_id);}
+
                 if new
                     && p.user_id == self.chat.me.id
                     && self.chat.desk.planned.iter().any(|j| {
@@ -2465,7 +2628,7 @@ impl Controller {
                     }
                 }
                 if self.chat.current == p.channel_id {
-                    if new
+                    if new && !self.chat.thread_ui.after
                         && self.chat.results.len() < LIMIT
                         && matches!(&self.chat.panel,Panel::Thread(id) if *id==p.root_id)
                         && !self.chat.results.iter().any(|r| r.id == p.id)
@@ -2479,9 +2642,13 @@ impl Controller {
                     }
                 }
             }
-            Event::Deleted(ch, id) => {
+            event @ (Event::Deleted(_,_)|Event::DeletedAt(_))=>{
                 self.cancel("quote");
-                self.chat.deleted(&ch, &id);
+                let ch=match event{
+                    Event::Deleted(ch,id)=>{self.chat.deleted(&ch,&id);ch},
+                    Event::DeletedAt(pos)=>{let ch=pos.channel_id.clone();self.chat.deleted_at(pos);ch},
+                    _=>unreachable!()
+                };
                 self.list_at
                     .get_or_insert(Instant::now() + Duration::from_millis(250));
                 if ch == self.chat.current {
@@ -2514,9 +2681,13 @@ impl Controller {
                 self.chat.extra.viewer = None;
                 self.chat.extra.picker = None;
                 self.chat.remove(&ch);
+                self.flush_local();
                 self.channels()
             }
             Event::Revoked => {
+                self.relay.cancel();self.cancel("removed-since");
+                self.chat.removals=Default::default();
+                if self.saved_ok && !self.isolated && let Ok(d)=matterflow::updates::local(){let _=std::fs::remove_file(d.join(format!("removed-{}.dat",self.slot)));}
                 if self.saved_ok && !self.isolated {
                     self.history_writer.clear(self.slot);
                 }
@@ -2653,7 +2824,7 @@ impl Controller {
     pub fn resume_native(&mut self) {
         self.paused = false;
         if self.api.is_some() {
-            self.check_at = Instant::now();
+            self.chat.removals.reconnect();self.check_at = Instant::now();
             self.refresh_connection();
             self.start_live();
             self.settings();
@@ -2666,7 +2837,9 @@ impl Controller {
     pub fn erase_local(&mut self) {
         if !self.isolated {
             self.history_writer.clear(self.slot);
+            self.chat.removals=Default::default();self.chat.dict_dirty=false;matterflow::dictionary::clear(self.slot);
             matterflow::downloads::clear(self.slot);
+            matterflow::directory::clear(self.slot);
             matterflow::drafts::clear(self.slot)
         }
         self.paused = false;
@@ -2688,6 +2861,17 @@ impl Controller {
         self.chat
             .downloads
             .tick(&self.rt, move || ctx.request_repaint());
+        if self.saved_ok&&!self.isolated&&self.chat.dict_dirty{
+            let due=*self.chat.dict_flush.get_or_insert_with(||Instant::now()+Duration::from_secs(2));
+            if Instant::now()>=due{self.flush_local();self.chat.dict_flush=None}
+            else{self.ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))}
+        }
+        if self.saved_ok && !self.isolated && let Some(delay)=self.chat.removals.flush(self.slot,&self.chat.dm_scope,false){self.ctx.request_repaint_after(delay);}
+        if self.chat.online&&!self.running("removed-since")&&!self.chat.current.is_empty()
+            && let Some(a)=self.api.clone() && let Some(at)=self.chat.removals.since(&self.chat.current){
+            let ch=self.chat.current.clone();
+            self.run("removed-since",async move{let result=a.removed_since(&ch,at).await.ok();Ok(Reply::RemovedSince(ch,at,result))});
+        }
         self.work_tick();
         self.quote_tick();
         self.tick_extra();
@@ -2808,6 +2992,43 @@ mod tests {
         Controller::new(egui::Context::default(), false)
     }
     #[test]
+    fn position_open_server_window_and_deletion(){
+        use std::{net::TcpListener,io::{Read,Write}};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut s=create(); s.check_at=Instant::now()+Duration::from_secs(60);
+        let ch="a".repeat(26);let me="m".repeat(26);let id="p".repeat(26);
+        s.api=Some(Api::new(&format!("http://{}",listener.local_addr().unwrap())).unwrap());
+        s.chat.me.id=me.clone();s.chat.current=ch.clone();s.chat.extra.unread=100;s.chat.just_opened=true;
+        s.chat.channels.push(Channel{id:ch.clone(),kind:"O".into(),total_msg_count:1750,total_msg_count_root:1750,last_post_at:1750,..Default::default()});
+        s.chat.members.insert(ch.clone(),Membership{channel_id:ch.clone(),last_viewed_at:100,..Default::default()});
+        s.page(false);
+        s.mark_read(true);
+        assert!(s.chat.loading&&!s.running("view"));
+        let start=Instant::now();let mut seen=vec![];
+        while s.running("page"){
+                assert!(start.elapsed()<Duration::from_secs(6));
+                if let Ok((mut stream,_))=listener.accept(){
+                    stream.set_nonblocking(false).unwrap();stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut buf=[0;4096];let len=stream.read(&mut buf).unwrap();
+                    let req=String::from_utf8_lossy(&buf[..len]);let url=req.split_whitespace().nth(1).unwrap_or_default();
+                    let post=serde_json::json!({"id":id,"channel_id":ch,"user_id":me,"create_at":101,"message":"Initial"});
+                    let body=if url.contains("/posts/unread?"){
+                        assert!(url.contains("limit_before=30&limit_after=60"));
+                        std::thread::sleep(Duration::from_millis(100));seen.push(1);
+                        serde_json::json!({"order":[id],"posts":{(id.clone()):post}})
+                    }else{serde_json::json!([])}.to_string();
+                    let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                }
+                std::thread::sleep(Duration::from_millis(2));s.tick();
+            }
+        assert!(s.chat.extra.context);s.mark_read(true);assert!(!s.running("view"));
+        assert_eq!(seen,[1]);
+        s.chat.deleted_at(matterflow::removals::Position::from_post(&s.chat.feed.posts[0]));
+        assert!(s.chat.feed.posts.is_empty());
+        assert_eq!(s.chat.removals.find(&id).unwrap().author,me);
+    }
+    #[test]
     fn pinned_feed_thread_routes_and_live_changes() {
         use serde_json::json;
         use std::{
@@ -2848,6 +3069,7 @@ mod tests {
                 while s.running("panel") || s.running("jump") || s.running("command") {
                     assert!(now.elapsed() < Duration::from_secs(4), "timeout {kind}");
                     if let Ok((mut stream, _)) = server.accept() {
+                        stream.set_nonblocking(false).unwrap();
                         stream
                             .set_read_timeout(Some(Duration::from_secs(1)))
                             .unwrap();
@@ -2930,17 +3152,40 @@ mod tests {
         };
         c.apply(Reply::RawPage(ch.clone(), page(62, 121, true)));
         let anchor = Some((format!("{:026}", 64), 3.5));
+        // feed_view records the first visible row even at the bottom. Only
+        // readers who scrolled up should pin it across a prepend.
         c.chat.last_visible = anchor.clone();
+        c.chat.browsing = true;
         c.apply(Reply::Window(ch.clone(), false, page(2, 61, true)));
         assert_eq!(c.chat.anchor, anchor);
         c.open("b".repeat(26));
         c.open(ch.clone());
+        assert_eq!(c.chat.anchor, anchor);
         c.apply(Reply::RawPage(ch.clone(), page(62, 121, true)));
         assert_eq!(c.chat.feed.before, Some(format!("{:026}", 2)));
         c.apply(Reply::Window(ch.clone(), false, page(1, 1, false)));
         c.apply(Reply::RawPage(ch.clone(), page(62, 121, true)));
         assert_eq!(c.chat.feed.posts.len(), 121);
         assert!(c.chat.feed.before.is_none());
+    }
+    #[test]
+    fn history_prefetch_at_bottom_does_not_pin_first_visible_row() {
+        let mut c = create();
+        c.isolated = true;
+        let ch = "a".repeat(26);
+        c.chat.current = ch.clone();
+        let post = |i| Post {
+            id: format!("{i:026}"), channel_id: ch.clone(), create_at: i,
+            ..Default::default()
+        };
+        c.chat.feed.page(vec![post(2), post(3)]);
+        c.chat.browsing = false;
+        c.chat.last_visible = Some((post(2).id, 3.5));
+        c.apply(Reply::Window(ch.clone(), false, WindowPage {
+            posts: vec![post(1)], before: None, after: None,
+        }));
+        assert!(c.chat.anchor.is_none());
+        assert_eq!(c.chat.feed.posts.last().unwrap().id, post(3).id);
     }
     #[test]
     fn repeated_window_does_not_discard_the_tail() {
@@ -2967,6 +3212,39 @@ mod tests {
             assert_eq!(s.chat.feed.posts.len(), n);
             assert!(!s.chat.extra.context);
         }
+    }
+    #[test]
+    fn deleted_sparse_backfill_only_reply(){
+        let mut s=create();s.isolated=true;s.chat.current="room".into();
+        s.live_event(Event::DeletedAt(matterflow::removals::Position{id:"gone".into(),channel_id:"room".into(),..Default::default()}));
+        let mut page=vec![Post{id:"gone".into(),user_id:"author".into(),root_id:"root".into(),channel_id:"room".into(),create_at:124,message:"discard".into(),..Default::default()}];
+        s.chat.clean_page(&mut page);assert!(page.is_empty());
+        s.chat.restore_markers();
+        assert_eq!(s.chat.removals.find("gone").unwrap().author,"author");
+        assert_eq!(s.chat.feed.markers(Some("root"),false).collect::<Vec<_>>(),[124]);
+        assert_eq!(s.chat.feed.markers(None,false).count(),0);
+    }
+    #[test]
+    fn removed_stays_redacted_through_late_history_and_thread(){
+      for kind in ["D","G","P","O"]{
+        let mut s=create();s.isolated=true;
+        s.chat.channels.push(Channel{id:"room".into(),kind:kind.into(),..Default::default()});
+        s.chat.current="room".into();
+        let post=Post{id:"p".into(),channel_id:"room".into(),message:"private".into(),create_at:100,..Default::default()};
+        s.chat.feed.upsert(post.clone());
+        s.apply(Reply::Deleted("room".into(),"p".into()));
+        s.chat.install_window(WindowPage{posts:vec![post.clone()],..Default::default()});
+        s.live_event(Event::Post(Box::new(post.clone()),false));
+        assert!(s.chat.feed.posts.is_empty());
+        assert_eq!(s.chat.feed.markers(None,false).collect::<Vec<_>>(),[100]);
+        let reply=Post{id:"r".into(),root_id:"other".into(),create_at:135,..post.clone()};
+        s.chat.panel=Panel::Thread("other".into());
+        s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(&reply)));
+        s.apply(Reply::Extra(Update::Thread("other".into(),false,vec![reply])));
+        assert!(s.chat.results.is_empty());
+        assert_eq!(s.chat.feed.markers(Some("other"),false).collect::<Vec<_>>(),[135]);
+        assert_eq!(s.chat.feed.markers(None,false).count(),1);
+      }
     }
     #[test]
     fn repeated_delete_does_not_restore_sidebar_secret() {
@@ -3525,7 +3803,7 @@ mod tests {
         c.chat.feed.upsert(p.clone());
         c.chat.results.push(p.clone());
         c.chat.extra.tracked.push(Thread {
-            last_reply_at: 0,
+            last_viewed_at:0,last_reply_at: 0,
             participants: None,
             id: p.id.clone(),
             post: Some(p.clone()),
@@ -3731,7 +4009,7 @@ mod tests {
             threads: Some(
                 (start..end)
                     .map(|id| Thread {
-                        last_reply_at: 0,
+                        last_viewed_at:0,last_reply_at: 0,
                         participants: None,
                         id: id.to_string(),
                         post: None,

@@ -854,6 +854,7 @@ impl Controller {
             && c.desk.page == Shelf::Chat;
         let dm_idle = !self.running("receipt-dm");
         let lists_idle = !self.running("receipt-read");
+        let panel_ready=!self.running("panel");
         let mark_idle = !self.running("receipt-mark");
         let seen_idle = !self.running("receipt-seen");
         let b = &mut self.receipts;
@@ -964,6 +965,7 @@ impl Controller {
                 .is_some_and(|(key, t)| *key == ch && *t >= tail);
         let view = active && !thread && (ready || c.reading.opened.is_some());
         let read_thread = if thread
+            && !c.thread_ui.after && !c.thread_ui.opening && panel_ready && c.navigator.pending.is_none()
             && ready
             && c.extra.crt
             && let Panel::Thread(id) = &c.panel

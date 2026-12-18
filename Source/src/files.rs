@@ -4,7 +4,8 @@ use std::path::Path;
 
 pub const SIZE: usize = 16 * 1024 * 1024;
 pub fn safe_name(name: &str) -> String {
-    // Keep useful document names, but never let untrusted extensions launch code.
+    // Preserve the original suffix. Reject shell metadata that Explorer may
+    // process while simply listing the destination folder.
     let clean: String = name.chars().filter(|c| !c.is_control()
         && !r#"<>:"/\|?*"#.contains(*c)
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200b}'..='\u{200f}' | '\u{feff}')).collect();
@@ -39,63 +40,22 @@ pub fn safe_name(name: &str) -> String {
         name.push('.');
         name.push_str(ext)
     }
-    if !matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png"
-            | "jpg"
-            | "jpeg"
-            | "pdf"
-            | "txt"
-            | "webp"
-            | "zip"
-            | "gif"
-            | "mp3"
-            | "mp4"
-            | "docx"
-            | "pptx"
-            | "xlsx"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "csv"
-            | "tsv"
-            | "rtf"
-            | "doc"
-            | "xls"
-            | "ppt"
-            | "log"
-            | "json"
-            | "md"
-            | "yaml"
-            | "yml"
-            | "7z"
-            | "rar"
-            | "tar"
-            | "gz"
-            | "bz2"
-            | "xz"
-            | "bmp"
-            | "avif"
-            | "heic"
-            | "tif"
-            | "tiff"
-            | "wav"
-            | "m4a"
-            | "ogg"
-            | "opus"
-            | "flac"
-            | "aac"
-            | "mov"
-            | "mkv"
-            | "avi"
-            | "webm"
-            | "epub"
-            | "vsdx"
-            | "drawio"
-    ) {
+    if matches!(name.rsplit('.').next().unwrap_or("").trim().to_ascii_lowercase().as_str(),
+        "lnk"|"url"|"scf"|"library-ms"|"search-ms"|"searchconnector-ms"|"local"|"website"|"settingcontent-ms"|"desklink"|"pif"|"appref-ms")
+        || name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("autorun.inf"){
         name.push_str(".download")
     }
     name
+}
+// Mark the file before handing the final name to Explorer. The ADS is
+// independent of the file contents and contains no URL or credentials.
+#[cfg(windows)]
+pub fn mark_download(tmp:&Path)->Result<()> {
+    local(tmp)?;
+    let mut stream=tmp.as_os_str().to_os_string();
+    stream.push(":Zone.Identifier");
+    let mut f=std::fs::File::create_new(stream).map_err(|_|Error::LocalFile)?;
+    f.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n").map_err(|_|Error::LocalFile)
 }
 pub fn local(path: &Path) -> Result<()> {
     #[cfg(windows)]
@@ -151,13 +111,22 @@ mod tests {
         assert_eq!(safe_name("CON.txt"), "_CON.txt");
         assert_eq!(safe_name("план.docx"), "план.docx");
         assert!(safe_name("ok.pdf.lnk").ends_with(".download"));
-        assert!(safe_name(&format!("{}.cmd", "а".repeat(220))).ends_with(".cmd.download"));
+        assert!(safe_name(&format!("{}.cmd", "а".repeat(220))).ends_with(".cmd"));
+    }
+    #[test]
+    fn preserves_non_document_suffixes() {
+        for name in ["Скрипт (1).ps1","Setup.PS1","sample.psm1","data.tar.gz","task.cmd","build.rs","LICENSE","данные.bin"]{
+            assert_eq!(safe_name(name),name);
+        }
+        assert_eq!(safe_name("..\\..\\CON.ps1"),"_CON.ps1");
+        assert!(safe_name("desktop.ini").ends_with(".download"));
+        assert!(safe_name("x.URL").ends_with(".download"));
     }
     #[test]
     fn does_not_overwrite() {
         let name = safe_name("..\\..\\CON:abc.exe");
         assert!(!name.contains(['\\', '/', ':']));
-        assert!(name.ends_with(".download"));
+        assert!(name.ends_with(".exe"));
         let path = std::env::temp_dir().join(format!("flow-{:x}", rand::random::<u128>()));
         save(&path, b"first").unwrap();
         assert_eq!(save(&path, b"second").err(), Some(Error::LocalFile));

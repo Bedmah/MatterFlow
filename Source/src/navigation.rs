@@ -130,6 +130,20 @@ fn select(list: &mut Vec<Target>, n: usize, m: usize, known: &HashSet<String>) {
         }
     }
 }
+impl Chat{
+    pub(super) fn paged_targets(&mut self,posts:&[Post]){
+        let edge=self.extra.unread;
+        if edge==0||self.navigator.channel!=self.current{return}
+        let mut batch=Vec::new();
+        for p in posts{
+            if p.channel_id==self.current && p.create_at>edge && !p.kind.starts_with("system_") && p.delete_at==0 && p.user_id!=self.me.id
+             && (p.root_id.is_empty()||self.inline(&self.current)) && !self.removals.contains(&p.id){
+                batch.push(Target::new(p,false,self.navigator.confirmed.contains(&p.id)));
+            }
+        }
+        self.navigator.merge(batch);
+    }
+}
 impl Navigator {
     pub fn counts(&self) -> (usize, usize) {
         (
@@ -139,6 +153,9 @@ impl Navigator {
     }
     pub(super) fn merge(&mut self, mut targets: Vec<Target>) {
         let mut ids: HashSet<_> = self.pane.iter().map(|t| t.id.clone()).collect();
+        for t in targets.iter().filter(|t|t.mention&&ids.contains(&t.id)){
+            if let Some(old)=self.pane.iter_mut().find(|x|x.id==t.id){old.mention=true}
+        }
         targets.retain(|t| !self.seen.contains(&t.id) && ids.insert(t.id.clone()));
         self.pane.extend(targets);
         self.pane.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
@@ -153,6 +170,7 @@ impl Navigator {
         });
     }
     pub(super) fn remove(&mut self, id: &str) {
+        self.seen.insert(id.into());
         self.pane.retain(|p| p.id != id);
         if !self.channel.is_empty() {
             self.seen.insert(id.into());
@@ -334,7 +352,8 @@ impl Controller {
                 let mut list = Vec::new();
                 let mut cursor: Option<(String, i64)> = None;
                 let thread = !root.is_empty();
-                loop {
+                // Do not crawl a whole channel on entry. The viewport pages from the server boundary.
+                for _ in 0..3 {
                     let page = if thread {
                         api.thread_page(&root, cursor.as_ref().map(|(p, ts)| (p.as_str(), *ts)))
                             .await

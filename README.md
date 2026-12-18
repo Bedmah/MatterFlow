@@ -6,9 +6,13 @@
 <p><strong>Клиент Mattermost и eXpress для Windows</strong></p>
 <p>Переключайтесь между рабочими аккаунтами во вкладках<br>или откройте два чата рядом на разных мониторах.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru.svg" alt="Скачать MatterFlow для Windows x64"></a></p>
+<p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="324" height="66" alt="Скачать 0.2.0 Beta — Актуальная версия Windows x64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать 0.1.5 для YADRO — Согласована для использования в YADRO"></a>
+</p>
+<p><small>MatterFlow — независимый проект. Для использования в YADRO согласована только версия 0.1.5.</small></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Версия 0.1.5 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.1.5%20Beta-2264bd"></a>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Версия 0.2.0 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.2.0%20Beta-2264bd"></a>
 <img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
@@ -37,19 +41,31 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ## Установка
 
-1. [Скачайте установщик для Windows x64](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) и запустите его под своей учётной записью. Права администратора не нужны.
+1. [Скачайте установщик для Windows x64](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe) и запустите его под своей учётной записью. Права администратора не нужны.
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Сервисы».
 
-**Обновление.** Закройте MatterFlow через трей и запустите установщик поверх предыдущей версии. Локальные пакеты оформления хранятся отдельно. Проверку обновлений через GitHub можно отключить в настройках.
+**Ручное обновление.** Клиент 0.1.5 не предложит установить 0.2.0. Если в вашей организации разрешена новая версия, закройте MatterFlow через трей и запустите установщик 0.2.0 поверх предыдущей версии. Настройки и локальные пакеты оформления сохраняются.
 
-**Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
+**Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SBOM.json)
 
-## Что попробовать в 0.1.5
+## Что попробовать в 0.2.0
 
-- Выделите часть сообщения и нажмите правую кнопку мыши. Можно скопировать только фрагмент или весь текст.
-- Включите «Масштабировать фото колёсиком» в «Удобствах». По умолчанию для масштабирования нужно удерживать Ctrl.
-- Откройте «Настройки → Основные», чтобы отключить анимации. MatterFlow также учитывает системный запрет анимаций Windows.
+- **Jira Data Center.** Добавьте сервер в «Сервисах». Выберите сразу несколько статусов, откройте заявку и прочитайте комментарии. В чатах нажмите на значок Jira на аватарке или сгруппируйте переписки по заявкам в папке Jira.
+- **Active Directory.** Ищите сотрудников по имени и логину. Совпадения из каталога добавляются к локальным результатам и ответам Mattermost. Jira и AD подключаются по желанию. Адреса серверов заранее не заданы.
+- **Файлы.** Перетащите файл на чат. Чтобы сменить папку, задержите курсор над ней. Удерживайте Shift для переноса всех вложений сообщения. Оригиналы останутся в черновике до отправки.
+- **Орфография.** Нажмите правой кнопкой на подчёркнутое слово, чтобы выбрать исправление или добавить его в личный словарь. Проверка русского и английского текста работает локально.
+- **Переписка.** Переходите к первому непрочитанному сообщению и возвращайтесь к месту чтения. В списке чатов видны эмодзи. Если известны исходные данные сообщения, отметка об удалении остаётся на его месте.
+- **Мастер настройки.** Посмотрите, как будут выглядеть тема, переписка и уведомления. Повторно пройти пять шагов можно в «Настройки → Удобства».
+
+<details>
+<summary>Новые экраны на демонстрационных данных</summary>
+
+![Заявки Jira с фильтром по нескольким статусам](Docs/screenshots/jira.png)
+
+[Мастер настройки](Docs/screenshots/setup.png) · [Поиск сотрудников](Docs/screenshots/people.png) · [Орфография](Docs/screenshots/spelling.png) · [Перенос файла в чат](Docs/screenshots/drag.png)
+
+</details>
 
 <details>
 <summary>Настройки чатов и отметки прочтения</summary>
@@ -63,6 +79,8 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 </details>
 
 ## Документация
+
+[Jira](Docs/JIRA.md) · [Active Directory](Docs/AD.md) · [Сетевые обращения и хранение данных](Docs/SECURITY-AD-JIRA.md)
 
 [Возможности и ограничения](Docs/COMPATIBILITY_MATRIX.md) · [Развёртывание](Docs/DEPLOYMENT.md) · [Приватность](Docs/PRIVACY.md) · [Безопасность](Docs/SECURITY.md) · [Сборка](Docs/BUILD.md) · [Замеры производительности](Docs/PERFORMANCE.md) · [Лицензии](Docs/THIRD_PARTY_NOTICES.md)
 

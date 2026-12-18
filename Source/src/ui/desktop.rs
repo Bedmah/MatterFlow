@@ -8,6 +8,7 @@ use windows_sys::Win32::System::RemoteDesktop::{
 thread_local! {static SUBSCRIBED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 thread_local! {static LOCKED:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};}
 enum Target {
+    Jira(u64,usize,usize),
     Native(Page, u64, String, crate::controller::Alert),
     Test,
     Web(Page, u64, express::Notice),
@@ -18,7 +19,7 @@ impl Target {
     }
     fn valid(&self) -> bool {
         match self {
-            Self::Native(..) | Self::Test => true,
+            Self::Native(..) | Self::Jira(..) | Self::Test => true,
             Self::Web(_, _, n) => !n.cancelled(),
         }
     }
@@ -253,7 +254,7 @@ impl Drop for BalloonIcon {
         }
     }
 }
-fn balloon_icon(img: &ColorImage) -> Option<BalloonIcon> {
+fn portrait_pixels(img:&ColorImage)->Option<([u8;288],[u8;9216])> {
     const N: usize = 48;
     let [w, h] = img.size;
     if w == 0 || h == 0 {
@@ -264,7 +265,8 @@ fn balloon_icon(img: &ColorImage) -> Option<BalloonIcon> {
     let side = w.min(h);
     for y in 0..N {
         for x in 0..N {
-            let at = (N - 1 - y) * N + x;
+            // CreateIcon takes scan lines top first for both masks (unlike bottom-up DIBs).
+            let at = y * N + x;
             let dx = 2 * x as i32 + 1 - N as i32;
             let dy = 2 * y as i32 + 1 - N as i32;
             if dx * dx + dy * dy > (N * N) as i32 {
@@ -273,10 +275,16 @@ fn balloon_icon(img: &ColorImage) -> Option<BalloonIcon> {
             }
             let [r, g, b, a] =
                 img[((w - side) / 2 + x * side / N, (h - side) / 2 + y * side / N)].to_array();
+            if a==0{mask[at/8]|=128>>(at%8);continue;}
             bits[at * 4..at * 4 + 4].copy_from_slice(&[b, g, r, a]);
         }
     }
-    // SAFETY: 48 is DWORD-aligned for both the 1-bit AND and 32-bit BGRA masks.
+    Some((mask,bits))
+}
+fn balloon_icon(img:&ColorImage)->Option<BalloonIcon>{
+    const N:usize=48;
+    let (mask,bits)=portrait_pixels(img)?;
+    // SAFETY: the AND stride is 6 bytes (WORD aligned), BGRA stride is 192 bytes.
     let h = unsafe {
         CreateIcon(
             GetModuleHandleW(std::ptr::null()),
@@ -364,7 +372,7 @@ impl Desktop {
             return;
         }
         let old = &self.opts.services;
-        let flush = old.animations != cfg.animations
+        let flush = old.ad!=cfg.ad || old.ad_seen!=cfg.ad_seen || old.jira != cfg.jira || old.animations != cfg.animations
             || old.interface_zoom != cfg.interface_zoom
             || old.channel_notice != cfg.channel_notice
             || old.wallpapers != cfg.wallpapers
@@ -566,7 +574,7 @@ impl Desktop {
         }) {
             self.last_float = Some(p)
         }
-        let revoked = |t: &Target| matches!(t,Target::Web(p,rev,_) if dock.webs.get(p).is_none_or(|w|w.revision!=*rev||!w.allow_notifications));
+        let revoked = |t: &Target| matches!(t,Target::Jira(id,..) if !dock.jira.valid(*id)) || matches!(t,Target::Web(p,rev,_) if dock.webs.get(p).is_none_or(|w|w.revision!=*rev||!w.allow_notifications));
         self.queue.retain(|t| !revoked(t));
         if self.target.as_ref().is_some_and(revoked) {
             self.dismiss_balloon()
@@ -729,6 +737,7 @@ impl Desktop {
                 && self.target.as_ref().is_some_and(|t| {
                     dock.detached.contains(&match t {
                         Target::Web(p, ..) | Target::Native(p, ..) => *p,
+                        Target::Jira(..) => Page::Jira,
                         _ => Page::Mattermost,
                     })
                 });
@@ -746,6 +755,7 @@ impl Desktop {
             {
                 self.switch = Some(match &t {
                     Target::Web(p, ..) | Target::Native(p, ..) => *p,
+                        Target::Jira(..) => Page::Jira,
                     _ => Page::Mattermost,
                 });
                 match t {
@@ -760,6 +770,7 @@ impl Desktop {
                             self.switch = None;
                         }
                     }
+                    Target::Jira(id,..) => {if dock.jira.valid(id){self.switch=Some(Page::Jira)}}
                     Target::Test => {}
                     Target::Web(p, _, n) => {
                         if let Some(w) = dock.webs.get_mut(&p) {
@@ -885,6 +896,9 @@ impl Desktop {
             self.discard(false);
             self.discard(true)
         }
+        if let Some((id,n,c))=dock.jira.notice.take() && !dock.cfg.mute_jira && !quiet && level<3 {
+            self.queue.push_back(Target::Jira(id,n,c));
+        }
         if self.testing && !self.queue.iter().any(|a| matches!(a, Target::Test)) {
             self.queue.push_front(Target::Test)
         }
@@ -922,6 +936,7 @@ impl Desktop {
         let unread = |t: &Target| {
             t.valid()
                 && match t {
+                    Target::Jira(id,..) => dock.jira.valid(*id),
                     Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
                         v.serial_session == *rev
                             && v.chat.members.get(&a.channel).is_none_or(|m| {
@@ -1056,6 +1071,7 @@ impl Desktop {
             };
             self.icon.dwInfoFlags = mode | NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND;
             let source = match &t {
+                Target::Jira(..) => "Jira".to_owned(),
                 Target::Web(p, ..) | Target::Native(p, ..) => tray::profile_label(dock, *p),
                 _ => "Mattermost".to_owned(),
             };
@@ -1334,6 +1350,7 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8) -> S
         return generic.to_owned();
     }
     match t {
+        Target::Jira(_,n,c) => format!("{} · {n}    {} · {c}",l.t("Назначения","Assignments"),l.t("Заявки с комментариями","Issues with comments")),
         Target::Test => l
             .t(
                 "Проверка уведомлений MatterFlow",
@@ -1357,6 +1374,7 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8) -> S
                 .users
                 .get(&a.user)
                 .map(|u| {
+                    if u.local.as_ref().is_some_and(|p|!p.label.is_empty()){return u.title()}
                     let full = format!("{} {}", u.first_name.trim(), u.last_name.trim());
                     if full.trim().is_empty() {
                         u.title()
@@ -1675,6 +1693,10 @@ mod tests {
                 assert!(full.contains(part));
             }
             assert_eq!(notice_body(&t, &c, Lang(false), 2), "Новое сообщение");
+            c.users.get_mut("s").unwrap().local=Some(std::sync::Arc::new(matterflow::directory::Person::default().identity(&Default::default(),&User::default(),"Локальное имя")));
+            assert_eq!(notice_body(&t,&c,Lang(false),1),"Локальное имя");
+            assert_eq!(notice_body(&t,&c,Lang(false),2),"Новое сообщение");
+            c.users.get_mut("s").unwrap().local=None;
         }
     }
     #[test]
@@ -1690,6 +1712,16 @@ mod tests {
             assert_eq!(restored.level(false), old.unwrap_or(0));
             assert_eq!(restored.level(true), old.unwrap_or(0).max(2));
         }
+    }
+    #[test]
+    fn portrait_top_down_bgra_and_mask(){
+        let mut photo=ColorImage::filled([48,48],Color32::BLUE);
+        photo[(24,5)]=Color32::RED;photo[(24,24)]=Color32::TRANSPARENT;
+        let (mask,bits)=portrait_pixels(&photo).unwrap();
+        let at=|y:usize|&bits[(48*y+24)*4..(48*y+25)*4];
+        assert_eq!(at(5),[0,0,255,255]);assert_eq!(at(42),[255,0,0,255]);
+        assert_eq!(mask[0]&128,128);assert_eq!(mask[24*6+3]&128,128);
+        assert_eq!(mask[5*6+3]&128,0);
     }
     #[test]
     fn native_portrait_is_private_and_owned() {

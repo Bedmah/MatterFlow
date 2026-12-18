@@ -8,3 +8,9 @@
 - Установщик собран средствами [NSIS](https://nsis.sourceforge.io/License). Набор инструментов и компилятор в поставку не входят.
 
 SBOM.json охватывает разрешённый Cargo граф обычных зависимостей для x86_64-pc-windows-gnu, загрузчик и Lucide. Это список пакетов, а не отчёт о байтах, оставшихся после линковки. Windows, браузерный Runtime, серверы, их веб-клиенты и внешние плагины в дистрибутив не входят. Названия Mattermost и eXpress принадлежат их владельцам.
+
+## Орфография
+
+- Изменённый [Hunspell 1.7.3](https://github.com/hunspell/hunspell/tree/v1.7.3) распространяется по [MPL 1.1](../Source/assets/spell/COPYING.MPL). Первоначальный разработчик — Németh László. Hunspell основан на MySpell Кевина Хендрикса. Для чтения встроенных словарей изменён FileMgr. [Исходники этой версии](https://github.com/Bedmah/MatterFlow/tree/v0.2.0/Source/assets/spell) и [перечень изменений](../Source/assets/spell/MODIFICATIONS.md) доступны вместе с выпуском.
+- Неизменённые словари из [LibreOffice](https://github.com/LibreOffice/dictionaries) сохраняют исходные уведомления и условия распространения для [ru_RU](../Source/assets/spell/README_ru_RU.txt) и [en_US](../Source/assets/spell/README_en_US.txt).
+- Частотные таблицы основаны на [FrequencyWords](https://github.com/hermitdave/FrequencyWords) Hermit Dave, OPUS OpenSubtitles2018. [Отфильтрованные данные](../Source/assets/spell/FREQUENCY.txt) распространяются по [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Исходные частоты слов сохранены.

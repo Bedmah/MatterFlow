@@ -102,6 +102,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
     }
     let c = &s.chat;
     let v = &c.lookup;
+    if v.scope.is_none()&&matches!(v.kind,0|2){ad::results(ui,s,&c.filter,&v.people,s.running("lookup-people"));}
     let mut rows = Vec::new();
     if q.is_empty() {
         if v.scope.is_some() {
@@ -129,7 +130,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
                     .take(if v.kind == 0 { 4 } else { usize::MAX })
                     .peekable();
                 if items.peek().is_some() {
-                    rows.push(Row::Heading(id));
+                    if v.kind!=2 {rows.push(Row::Heading(id));}
                     rows.extend(items)
                 }
             }
@@ -157,7 +158,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
         group(4, &mut (0..v.posts.len()).rev().map(Row::Post));
         group(5, &mut (0..v.files.len()).map(Row::File));
     }
-    if v.failed {
+    if v.failed && (v.scope.is_some() || !matches!(v.kind,0|2)) {
         ui.label(small(t(
             "Часть результатов недоступна",
             "Some results unavailable",
@@ -178,7 +179,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
             }
         });
     }
-    if !loading && rows.is_empty() {
+    if !loading && rows.is_empty() && (q.is_empty() || v.scope.is_some() || !matches!(v.kind,0|2)) {
         kit::empty(ui, "search", t("Нет совпадений", "No matches"))
     }
     let mut chosen = None;
@@ -241,6 +242,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
                     }
                     Row::Person(i) => {
                         let u = &v.people[i];
+                        if ui.is_rect_visible(b.rect){c.view.seen(ui.ctx(),&u.id,0)}
                         if u.id != c.me.id {
                             nav::Chats::begin(&b, c, vec![], Some(u));
                         }

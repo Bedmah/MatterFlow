@@ -288,10 +288,11 @@ mod tests {
     fn versions_and_assets() {
         assert!(parse("0.0.8") < parse("0.1.0\n"));
         assert!(parse("0.1.9") < parse("0.1.10\r\n"));
-        assert_eq!(
-            parse(include_str!("../../version.txt")),
-            parse(env!("CARGO_PKG_VERSION"))
-        );
+        // A manual beta may be ahead of the public update channel.
+        let channel = parse(include_str!("../../version.txt")).expect("valid update pointer");
+        let installed = parse(env!("CARGO_PKG_VERSION")).expect("valid build version");
+        assert!(channel <= installed);
+        assert!(parse("0.1.5") < parse("0.2.0"));
         for s in [
             "0.0.8\n\n",
             "-1.0.1",

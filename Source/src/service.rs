@@ -454,6 +454,47 @@ impl Api {
     /// Resolve replies to roots before requesting the same timeline on both sides.
     // Seek by the server's ordered IDs. A non-empty response with no visible
     // roots is still a page. Resume from its raw edge, never from a filtered ID.
+    pub async fn removed_since(&self, ch: &str, at: i64) -> Result<Vec<crate::removals::Position>> {
+        #[derive(serde::Deserialize)]
+        struct Delta {
+            posts: std::collections::HashMap<String, crate::removals::Position>,
+        }
+        let data: Delta = self
+            .get(&format!(
+                "channels/{}/posts?since={}&collapsedThreads=false",
+                id(ch)?,
+                at.max(1)
+            ))
+            .await?;
+        Ok(data
+            .posts
+            .into_iter()
+            .filter_map(|(k, p)| {
+                (k == p.id
+                    && p.channel_id == ch
+                    && p.delete_at > 0
+                    && p.create_at > 0
+                    && id(&k).is_ok())
+                .then_some(p)
+            })
+            .collect())
+    }
+    pub async fn unread_window(&self,ch:&str,crt:bool,edge:i64)->Result<WindowPage>{
+        let path=format!("users/me/channels/{}/posts/unread?limit_before=30&limit_after=60&collapsedThreads={crt}&collapsedThreadsExtended={crt}",id(ch)?);
+        let list:PostList=self.get(&path).await?;
+        let mut posts:Vec<_>=list.ordered().into_iter().filter(|p|p.channel_id==ch && (!crt||p.root_id.is_empty())).collect();
+        posts.sort_by_key(|p|p.create_at);
+        if !posts.iter().any(|p|p.create_at>edge && p.delete_at==0){return Err(Error::Missing)}
+        Ok(WindowPage{before:posts.first().map(|p|p.id.clone()),after:posts.last().map(|p|p.id.clone()),posts})
+    }
+    pub async fn thread_since(&self,root:&str,ts:i64,cursor:Option<&str>)->Result<Vec<Post>>{
+        let mut path=format!("posts/{}/thread?perPage=60&direction=down&fromCreateAt={ts}",id(root)?);
+        if let Some(pid)=cursor{path.push_str("&fromPost=");path.push_str(id(pid)?);}
+        let result:PostList=self.get(&path).await?;
+        let mut posts:Vec<_>=result.posts.into_values().filter(|p|p.id==root||p.root_id==root).collect();
+        posts.sort_by_key(|p|p.create_at);
+        Ok(posts)
+    }
     pub async fn window_page(
         &self,
         ch: &str,
@@ -493,9 +534,7 @@ impl Api {
             result.posts = list
                 .ordered()
                 .into_iter()
-                .filter(|p| {
-                    p.channel_id == ch && p.delete_at == 0 && (!crt || p.root_id.is_empty())
-                })
+                .filter(|p| p.channel_id == ch && (!crt || p.root_id.is_empty() || p.delete_at > 0))
                 .collect();
             if !more {
                 return Ok(result);
@@ -622,6 +661,28 @@ impl Api {
         progress: impl Fn(u64, u64),
     ) -> Result<()> {
         local(path)?;
+        let tmp = path.with_file_name(format!(".matterflow-{:032x}.part", rand::random::<u128>()));
+        let mut partial = PartialFile(None);
+        let mut out = tokio::fs::File::create_new(&tmp)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        partial.0 = Some(tmp.clone());
+        self.download_into(f, &mut out, progress).await?;
+        drop(out);
+        #[cfg(windows)]
+        crate::files::mark_download(&tmp)?;
+        tokio::fs::hard_link(&tmp, path)
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        drop(partial);
+        Ok(())
+    }
+    pub async fn download_into(
+        &self,
+        f: &FileInfo,
+        out: &mut tokio::fs::File,
+        progress: impl Fn(u64, u64),
+    ) -> Result<()> {
         let size = u64::try_from(f.size).map_err(|_| Error::Protocol)?;
         let mut r = self
             .request(
@@ -630,12 +691,6 @@ impl Api {
                     .timeout(Duration::from_secs(3600)),
             )
             .await?;
-        let tmp = path.with_file_name(format!(".matterflow-{:032x}.part", rand::random::<u128>()));
-        let mut partial = PartialFile(None);
-        let mut out = tokio::fs::File::create_new(&tmp)
-            .await
-            .map_err(|_| Error::LocalFile)?;
-        partial.0 = Some(tmp.clone());
         let mut done = 0;
         while let Some(b) = r.chunk().await? {
             done += b.len() as u64;
@@ -649,11 +704,6 @@ impl Api {
             return Err(Error::Protocol);
         }
         out.flush().await.map_err(|_| Error::LocalFile)?;
-        drop(out);
-        tokio::fs::hard_link(&tmp, path)
-            .await
-            .map_err(|_| Error::LocalFile)?;
-        drop(partial);
         Ok(())
     }
 }

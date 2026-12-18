@@ -178,7 +178,7 @@ impl Manager {
     #[allow(dead_code)]
     pub fn fixture(&mut self) {
         assert!(!self.enabled);
-        self.offer = Some(("0.1.6".into(), String::new()));
+        self.offer = Some(("0.2.1".into(), String::new()));
     }
     pub fn available(&self) -> Option<&str> {
         let (v, _) = self.offer.as_ref()?;
@@ -443,6 +443,8 @@ mod tests {
         for version in [
             "0.0.8",
             "0.1.1",
+            "0.1.5",
+            include_str!("../../../version.txt").trim_end(),
             env!("CARGO_PKG_VERSION"),
             "0.1.3/",
             "0.1",
@@ -451,19 +453,19 @@ mod tests {
             m.offer = Some((version.into(), String::new()));
             assert!(m.available().is_none());
         }
-        m.offer = Some(("0.1.6".into(), String::new()));
-        assert_eq!(m.available(), Some("0.1.6"));
+        m.offer = Some(("0.2.1".into(), String::new()));
+        assert_eq!(m.available(), Some("0.2.1"));
         m.opts.later = now() + 1800;
         assert!(m.available().is_none());
         m.opts.later = 0;
-        m.opts.skip = "0.1.6".into();
+        m.opts.skip = "0.2.1".into();
         assert!(m.available().is_none());
         m.opts.skip.clear();
         m.policy.updates = false;
         assert!(m.available().is_none());
-        assert!(!m.visit("0.1.6"));
+        assert!(!m.visit("0.2.1"));
         assert_eq!(
-            updates::release("0.1.6").unwrap(),
+            updates::release("0.2.1").unwrap(),
             "https://github.com/Bedmah/MatterFlow"
         );
     }

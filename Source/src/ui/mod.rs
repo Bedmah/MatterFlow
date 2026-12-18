@@ -3,6 +3,7 @@ use crate::controller::{Controller, Delivery, Panel};
 use eframe::egui::{self, *};
 use matterflow::{api::Error, model::*, timeline::LIMIT};
 use std::time::Duration;
+mod spell;
 mod auth;
 mod icons;
 mod inbox;
@@ -11,6 +12,8 @@ pub mod protocol;
 mod settings;
 mod status;
 mod tray;
+pub(crate) mod transfer;
+pub(crate) mod relay;
 mod upgrade;
 use crate::controller::planner::{self, Shelf};
 use icons::{mark, tool};
@@ -39,6 +42,8 @@ pub use paste::{Pasted, clipboard_sequence, paste_hook, read_paste};
 mod playback;
 mod popup;
 mod rich;
+mod jira;
+mod ad;
 pub mod services;
 mod video;
 mod viewer;
@@ -498,7 +503,7 @@ impl App {
             }
         }
         if !self.state.chat.dm_scope.is_empty() {
-            let on = self.dock.cfg.flat_dms.contains(&self.state.chat.dm_scope);
+            let on = self.dock.cfg.inline_for(&self.state.chat.dm_scope);
             self.state.set_inline_dm(on);
         }
         let ex = &self.state.chat.extra;
@@ -563,9 +568,15 @@ impl App {
             self.auth(ctx)
         } else {
             self.video_overlay(ctx);
-            self.photos(ctx);
+            relay::pre(ctx,&mut self.state);
+            if self.state.relay.drag.is_none(){self.photos(ctx);}
             self.keyboard_scale(ctx);
             self.uploads.cleanup(&self.state);
+            let scope=Id::new((&self.state.chat.dm_scope,self.state.serial_session,self.state.slot));
+            if let Some(w)=spell::configure(ctx,scope,self.dock.cfg.spell,self.state.chat.dictionary.clone()) && self.state.chat.dictionary.len()<4096{
+                std::sync::Arc::make_mut(&mut self.state.chat.dictionary).insert(w);
+                self.state.chat.dict_dirty=true;
+            }
             self.workspace(ctx);
             self.uploads.dialog(ctx, &mut self.state, self.lang);
             if !self.state.chat.thread_ui.detached || self.state.chat.extra.picker.is_none() {
@@ -580,6 +591,13 @@ impl App {
             self.dock.cfg.sync_quick(&mut self.state);
             self.choice_sheet(ctx);
             self.channel_invite(ctx);
+            if relay::finish(ctx,&mut self.state,self.lang){
+                if self.viewer.as_ref().is_some_and(|v|v.full){ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false))}
+                self.state.chat.extra.viewer=None;
+                self.viewer=None;
+                self.focus=true;
+            }
+            transfer::progress(ctx,&mut self.state);
         }
     }
 }

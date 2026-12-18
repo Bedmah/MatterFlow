@@ -1,7 +1,7 @@
 //! Independent credential targets. No plaintext fallback.
 use crate::api::{Error, Result, Session};
 #[cfg(windows)]
-mod windows {
+pub(crate) mod windows {
     use super::*;
     use windows_sys::Win32::{
         Foundation::{ERROR_NOT_FOUND, GetLastError},
@@ -11,7 +11,7 @@ mod windows {
     fn target(key: &str) -> Vec<u16> {
         key.encode_utf16().chain([0]).collect()
     }
-    pub fn read(key: &str) -> Result<Option<Session>> {
+    pub fn read<T: serde::de::DeserializeOwned>(key: &str) -> Result<Option<T>> {
         let mut ptr = std::ptr::null_mut();
         // SAFETY: NUL terminated key lives through the call. A successful CredReadW
         // returns the complete allocation, including its blob, valid until CredFree.
@@ -39,7 +39,7 @@ mod windows {
             result
         }
     }
-    pub fn write(key: &str, s: &Session) -> Result<()> {
+    pub fn write<T: serde::Serialize>(key: &str, s: &T) -> Result<()> {
         let mut name = target(key);
         let mut user = target("MatterFlow");
         let mut bytes = Zeroizing::new(serde_json::to_vec(s).map_err(|_| Error::Vault)?);
@@ -88,7 +88,7 @@ mod windows {
             .unwrap();
         write(&key, &api.session(&u)).unwrap();
         drop(api);
-        let session = read(&key).unwrap().unwrap();
+        let session = read::<Session>(&key).unwrap().unwrap();
         clear(&key).unwrap();
         let fresh = Api::restore(&session).unwrap();
         assert_eq!(fresh.me().await.unwrap().id, u.id);
@@ -103,9 +103,9 @@ mod windows {
         )
         .unwrap();
         write(&key, &sample).unwrap();
-        let restored = read(&key).unwrap().unwrap();
+        let restored = read::<Session>(&key).unwrap().unwrap();
         clear(&key).unwrap();
-        assert!(read(&key).unwrap().is_none());
+        assert!(read::<Session>(&key).unwrap().is_none());
         assert_eq!(restored.base, sample.base);
         assert!(serde_json::to_vec(&sample).unwrap() == serde_json::to_vec(&restored).unwrap());
     }

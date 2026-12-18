@@ -205,6 +205,7 @@ pub(super) enum Update {
     Directory(Vec<Channel>),
     Files(Vec<FileInfo>),
     Thread(String, bool, Vec<Post>),
+    ThreadRange(String,bool,Vec<Post>),
     Tracked(String, Option<String>, Threads),
     Jump(String, String, WindowPage, Option<String>, bool),
     MissingOriginal(String),
@@ -966,6 +967,18 @@ impl Controller {
             Ok(Reply::Extra(Update::Tracked(team, Some(cursor), items)))
         })
     }
+    pub fn next_replies(&mut self){
+        if self.running("panel") || !self.chat.thread_ui.after{return}
+        let Panel::Thread(id)=self.chat.panel.clone()else{return};
+        let Some(p)=self.chat.results.iter().rev().find(|p|p.root_id==id)else{return};
+        let (pid,ts)=(p.id.clone(),p.create_at);
+        if let Some(a)=self.api.clone(){
+            self.run("panel",async move{
+                let page=a.thread_since(&id,ts,Some(&pid)).await?;
+                Ok(Reply::Extra(Update::ThreadRange(id,false,page)))
+            })
+        }
+    }
     pub fn thread_page(&mut self, older: bool) {
         let Panel::Thread(id) = self.chat.panel.clone() else {
             return;
@@ -980,7 +993,19 @@ impl Controller {
             None
         };
         if let Some(a) = self.api.clone() {
+            let view=&self.chat.thread_ui;
+            let from=self.chat.thread_history.get(&id).map(|p|p.2.saturating_sub(1)).or_else(||(view.unread>=30).then_some(view.edge));
+            let start=!older && view.opening;
             self.run("panel", async move {
+                if start && let Some(edge)=from.filter(|t|*t>0)
+                    && let Ok(mut list)=a.thread_since(&id,edge,None).await
+                    && list.iter().any(|p|p.root_id==id && p.create_at>edge){
+                    if let Some(first)=list.iter().find(|p|p.root_id==id).map(|p|(p.id.clone(),p.create_at))
+                        && let Ok(before)=a.thread_page(&id,Some((&first.0,first.1))).await{
+                        list.extend(before);
+                    }
+                    return Ok(Reply::Extra(Update::ThreadRange(id,true,list)))
+                }
                 let list = a
                     .thread_page(&id, cursor.as_ref().map(|(p, t)| (p.as_str(), *t)))
                     .await?;
@@ -1113,6 +1138,7 @@ impl Controller {
                     let files = self.chat.attached.entry(ch).or_default();
                     if files.len() < 10 {
                         files.push(Attachment {
+                            _lease: None,
                             id: rand::random(),
                             path: "Clipboard.png".into(),
                             uploaded: None,
@@ -1167,7 +1193,8 @@ impl Controller {
                     ex.presence.remove(&id);
                 }
             }
-            Update::Me(u) => {
+            Update::Me(mut u) => {
+                self.ad.attach(&mut u);
                 if !self.chat.extra.editor.dirty {
                     self.chat.extra.editor.reset(&u)
                 }
@@ -1179,7 +1206,8 @@ impl Controller {
                     self.chat.extra.profile_fields = rows;
                 }
             }
-            Update::Profile(u) => {
+            Update::Profile(mut u) => {
+                self.ad.attach(&mut u);
                 if u.id == self.chat.me.id {
                     self.chat.me = (*u).clone();
                     if !self.chat.extra.editor.dirty {
@@ -1188,7 +1216,8 @@ impl Controller {
                 }
                 self.chat.users.insert(u.id.clone(), *u);
             }
-            Update::Members(page, users) => {
+            Update::Members(page, mut users) => {
+                self.ad.decorate(&mut users);
                 self.presence(users.iter().map(|u| u.id.clone()).collect());
                 self.chat.extra.members_page = page;
                 self.chat.found.extend(users)
@@ -1214,7 +1243,8 @@ impl Controller {
                     return;
                 }
                 let ex = &mut self.chat.extra;
-                let batch = t.threads.unwrap_or_default();
+                let mut batch = t.threads.unwrap_or_default();
+                batch.retain(|t|!self.chat.removals.contains(&t.id)&&t.post.as_ref().is_none_or(|p|p.delete_at==0&&!self.chat.removals.contains(&p.id)));
                 for item in &batch {
                     if self
                         .chat
@@ -1277,7 +1307,17 @@ impl Controller {
                 self.replay_reactions();
                 self.profiles()
             }
-            Update::Thread(root, older, posts) => {
+            Update::ThreadRange(root,initial,posts)=>{
+                if !matches!(&self.chat.panel,Panel::Thread(id) if *id==root){return}
+                let before=self.chat.results.len();
+                let full=posts.iter().filter(|p|p.root_id==root).count()>=59;
+                let prev=self.chat.extra.more_thread;
+                self.update_extra(Update::Thread(root,false,posts));
+                self.chat.thread_ui.after=full && self.chat.results.len()>before && self.chat.results.len()<LIMIT;
+                if !initial{self.chat.extra.more_thread=prev;}
+            }
+            Update::Thread(root, older, mut posts) => {
+                self.chat.clean_page(&mut posts);
                 if !matches!(&self.chat.panel,Panel::Thread(id) if *id==root) {
                     return;
                 }
@@ -1306,6 +1346,7 @@ impl Controller {
                 self.chat.thread_ui.limited =
                     full && (merged.len() >= LIMIT || (older && merged.len() == previous));
                 self.chat.extra.more_thread = full && !self.chat.thread_ui.limited;
+                if self.chat.thread_ui.opening && self.chat.thread_ui.edge==0 && self.chat.thread_ui.unread>0 && let Some(first)=merged.iter().filter(|p|p.id!=root).rev().take(self.chat.thread_ui.unread).last(){self.chat.thread_ui.edge=first.create_at.saturating_sub(1);}
                 self.chat.results = merged;
                 self.replay_reactions();
                 // The visible thread viewport, not a history fetch, advances the read marker.
@@ -1315,7 +1356,9 @@ impl Controller {
                 self.chat.quotes.removed(&pid);
                 self.error = Some(Error::Missing);
             }
-            Update::Jump(pid, ch, window, reply, flat) => {
+            Update::Jump(pid, ch, mut window, reply, flat) => {
+                self.chat.clean_page(&mut window.posts);
+                if reply.as_ref().is_some_and(|id|self.chat.removals.contains(id)){self.error=Some(Error::Missing);return}
                 let posts = &window.posts;
                 if flat != self.chat.inline(&ch) {
                     self.jump(reply.unwrap_or(pid));
@@ -1525,6 +1568,8 @@ impl Controller {
         }
     }
     pub(super) fn merge(&mut self, mut p: Post) {
+        if p.delete_at>0{self.chat.deleted_at(matterflow::removals::Position::from_post(&p));return}
+        if self.chat.removals.contains(&p.id){return}
         self.chat.quotes.changed(&p);
         if p.metadata.is_none()
             && let Some(old) = self.chat.feed.posts.iter().find(|v| v.id == p.id)
@@ -1563,6 +1608,7 @@ impl Controller {
                 }
                 self.chat.extra.pending_newer = true;
             } else {
+                if self.chat.browsing && p.user_id!=self.chat.me.id && self.chat.extra.arrivals.len()<1000 && self.chat.feed.posts.last().is_some_and(|last|last.create_at<p.create_at){self.chat.extra.arrivals.insert(p.id.clone());}
                 self.chat.feed.upsert(p)
             }
         }

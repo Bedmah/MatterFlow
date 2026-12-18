@@ -24,6 +24,7 @@ pub enum Event {
     Offline(Error, u64),
     Post(Box<Post>, bool),
     Deleted(String, String),
+    DeletedAt(crate::removals::Position),
     Removed(String),
     Reload,
     Viewed(String),
@@ -72,12 +73,25 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
             };
             Event::PersonalReminder(p.channel_id, at.as_millisecond())
         }
-        "posted" | "post_edited" | "post_deleted" => {
+        "post_deleted" => {
+            // Deletion events may contain only identifiers. Do not decode a message body.
+            let mut p:crate::removals::Position = match &data["post"] {
+                Value::String(raw) => serde_json::from_str(raw),
+                Value::Object(_) => serde_json::from_value(data["post"].clone()),
+                _ => Ok(Default::default()),
+            }.map_err(|_|Error::Protocol)?;
+            if p.channel_id.is_empty() { p.channel_id=ch(); }
+            if p.id.is_empty() {p.id=data["post_id"].as_str().unwrap_or_default().into();}
+            if p.id.is_empty() || p.channel_id.is_empty() || (!ch().is_empty() && p.channel_id!=ch()) {return Err(Error::Protocol)}
+            if let Some(actor)=data["delete_by"].as_str().filter(|v|v.len()==26&&v.bytes().all(|c|c.is_ascii_alphanumeric())){p.actor=actor.into();}
+            Event::DeletedAt(p)
+        }
+        "posted" | "post_edited" => {
             let mut post: Post =
                 serde_json::from_str(data["post"].as_str().ok_or(Error::Protocol)?)
                     .map_err(|_| Error::Protocol)?;
-            if kind == "post_deleted" || post.delete_at != 0 {
-                Event::Deleted(post.channel_id, post.id)
+            if post.delete_at != 0 {
+                Event::DeletedAt(crate::removals::Position::from_post(&post))
             } else {
                 post.direct_event = matches!(data["channel_type"].as_str(), Some("D" | "G"));
                 Event::Post(Box::new(post), kind == "posted")
@@ -423,4 +437,12 @@ fn ephemeral_reminder_is_private() {
         Some(Event::PersonalReminder(_, 1800000000000))
     ));
     assert!(parse(&v, "other").unwrap().is_none());
+}
+#[test]
+fn deleted_sparse_event_with_no_message_body() {
+    for post in [serde_json::json!({"id":"p","create_at":170,"user_id":"peer","root_id":"root"}),
+        serde_json::json!({"id":"p","create_at":170,"user_id":"peer","root_id":"root"}).to_string().into()] {
+        let v = serde_json::json!({"event":"post_deleted","broadcast":{"channel_id":"ch"},"data":{"post":post}});
+        assert!(matches!(parse(&v,"me"), Ok(Some(Event::DeletedAt(p))) if p.channel_id=="ch" && p.author=="peer" && p.root_id=="root" && p.create_at==170));
+    }
 }

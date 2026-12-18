@@ -134,7 +134,7 @@ impl Controller {
                 .or_insert(p.create_at);
             return;
         }
-        if !p.sidebar_post(!c.peer_dialog(ch)) || c.preview.dead.contains(&p.id) {
+        if !p.sidebar_post(!c.peer_dialog(ch)) || c.removals.contains(&p.id) || c.preview.dead.contains(&p.id) {
             return;
         }
         if c.preview
@@ -334,7 +334,7 @@ impl Controller {
                     {
                         self.chat.extra.snippets.remove(&id);
                     }
-                    if self.chat.preview.dead.contains(&p.id) {
+                    if self.chat.removals.contains(&p.id)||self.chat.preview.dead.contains(&p.id) {
                         self.chat
                             .preview
                             .retry

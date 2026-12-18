@@ -1,5 +1,21 @@
 use super::*;
 
+fn deferred_zoom(ui:&mut Ui, current:&mut i32)->Response{
+    let id=ui.id().with(("zoom-draft",ui.ctx().viewport_id()));
+    let frame=ui.ctx().cumulative_frame_nr();
+    let draft=ui.data_mut(|d|d.remove_temp::<(u64,i32)>(id))
+        .filter(|(stamp,_)|stamp.saturating_add(1)>=frame);
+    let mut value=draft.map_or(*current,|(_,v)|v);
+    let r=ui.add(Slider::new(&mut value,60..=200).step_by(5.).suffix("%"));
+    let (down,released,focus)=ui.input(|i|(i.pointer.primary_down(),i.pointer.primary_released(),i.focused));
+    if focus && down && (r.changed() || draft.is_some() || r.is_pointer_button_down_on()){
+        ui.data_mut(|d|d.insert_temp(id,(frame,value)));
+    }else if focus && (r.changed() || draft.is_some() && released){
+        *current=value;
+    }
+    r
+}
+
 // The preview is local and never displays real names or messages.
 fn sample(ui: &mut Ui, l: Lang, classic: bool, flat: bool, quotes: bool) {
     let t = |a, b| l.t(a, b);
@@ -93,6 +109,7 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
     );
     if flat != s.chat.inline_dm {
         let key = s.chat.dm_scope.clone();
+        cfg.flat_chosen.insert(key.clone());
         if flat {
             cfg.flat_dms.insert(key);
         } else {
@@ -136,6 +153,7 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
     sample(ui, l, cfg.classic, flat, cfg.link_cards);
 }
 use services::Page;
+include!("guide.rs");
 pub(super) struct Setup {
     stamp: Option<String>,
     defer: bool,
@@ -144,6 +162,18 @@ pub(super) struct Setup {
     resume: Option<Page>,
 }
 struct Guide {
+    intro: Intro,
+    skipped:[bool;5],
+    integration:usize,
+    dismissed:[bool;2],
+    animations:bool,
+    wheel:bool,
+    joins:bool,
+    ctrl:bool,
+    spell:spell::Options,
+    quick:bool,
+    recent:bool,
+    standard:bool,
     page: Page,
     identity: String,
     scope: String,
@@ -201,16 +231,19 @@ impl App {
             .cloned()
             .unwrap_or_default();
         Guide {
+            intro:Intro::Full,skipped:[false;5],integration:0,dismissed:[false;2],
+            animations:cfg.animations,wheel:cfg.wheel_zoom,joins:cfg.hide_joins,ctrl:cfg.ctrl_enter,
+            spell:cfg.spell,quick:!cfg.hide_quick,recent:pref.mode("all")=="recent",standard:false,
             page,
             identity,
             scope,
             manual,
-            step: usize::from(folders_only),
+            step: if folders_only{2}else{0},
             folders_only,
             light: self.light,
             compact: cfg.strip == 2,
             classic: cfg.classic,
-            flat: v.is_some_and(|v| v.chat.inline_dm),
+            flat: v.filter(|v|!v.chat.dm_scope.is_empty()).map_or(cfg.flat_default,|v|cfg.inline_for(&v.chat.dm_scope)),
             quotes: cfg.link_cards,
             flags: pref.guide_flags(),
             hide: pref.hide_filed,
@@ -230,9 +263,15 @@ impl App {
             .as_ref()
             .is_some_and(|v| *v != cfg.setup_stamp);
         let manual = self.setup.request;
+        let upgrade=queued && self.setup.stamp.as_deref().is_some_and(|s|s.starts_with("update-"));
+        if upgrade && !manual && cfg.news_seen==env!("CARGO_PKG_VERSION"){
+            self.dock.cfg.setup_stamp=self.setup.stamp.take().unwrap();
+            self.desktop.persist(&self.dock.cfg);
+            return
+        }
         let signed = self.dock.controller(&self.state, page).is_some_and(|s| {
             !account_key(s).is_empty()
-                && !cfg.chat_setup.contains(&s.chat.dm_scope)
+                && cfg.deferred_folders && !cfg.chat_setup.contains(&s.chat.dm_scope)
                 && matches!(s.chat.panel, Panel::Closed)
                 && s.chat.extra.viewer.is_none()
                 && s.chat.reminder.is_none()
@@ -252,7 +291,7 @@ impl App {
             self.setup.resume = Some(page);
             self.dock.select(ctx, &mut self.state, Page::Settings);
         }
-        let p = if page == Page::Settings {
+        let p = if matches!(page,Page::Settings|Page::Jira) {
             self.dock
                 .cfg
                 .order
@@ -284,14 +323,63 @@ impl App {
             manual,
             !manual && !queued && self.dock.cfg.deferred_folders && signed,
         ));
+        if !manual && queued && let Some(g)=self.setup.draft.as_mut(){
+            if upgrade{g.intro=Intro::News}
+            else if self.setup.stamp.as_deref().is_some_and(|s|s.starts_with("again-"))||!self.dock.cfg.setup_stamp.is_empty(){g.intro=Intro::Again;}
+        }
         self.setup.request = false;
+    }
+    fn jira_folder_offer(&mut self,ctx:&Context){
+        if !self.dock.jira.suggest_folder||self.desktop.hidden||self.dock.page.web(){return}
+        let page=jira::owner(&self.state,&self.dock.cfg.jira);
+        let Some(s)=self.dock.controller(&self.state,page).filter(|s|self.dock.jira.for_user(s).is_some())else{return};
+        let key=account_key(s);if key.is_empty(){return}
+        let pref=self.desktop.folders().entry(key).or_default();
+        pref.enable_jira_default();
+        self.dock.jira.suggest_folder=false;
+        self.desktop.persist(&self.dock.cfg);
+        ctx.request_repaint();
+    }
+    fn ad_offer(&mut self,ctx:&Context){
+        let page=self.dock.page;
+        if self.desktop.hidden||!matches!(page,Page::Mattermost|Page::Native(_))||self.dock.cfg.ad.enabled{return}
+        let Some(ctrl)=self.dock.controller(&self.state,page)else{return};
+        let key=ctrl.chat.dm_scope.clone();
+        if key.is_empty()||ctrl.api.is_none()||!self.dock.cfg.chat_setup.contains(&key)||self.dock.cfg.ad_seen.contains(&key){return}
+        let slot=ctrl.slot;
+        let mut open=false;let mut skip=false;
+        let result=kit::modal("ad-intro").show(ctx,|ui|{
+            kit::sheet(ctx,ui,410.);
+            ui.label(small("Дополнительно  ·  Active Directory"));
+            ui.label(title("Привычные имена коллег",20.));
+            ui.label("Показывайте ФИО и должность из справочника Windows в чатах и заявках Jira.");
+            Frame::NONE.fill(ui.visuals().faint_bg_color).inner_margin(12).corner_radius(10).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.label(small("Пример  ·  Ivan Ivanov"));
+                ui.label(title("Иванов Иван",17.));
+                ui.label(small("Инженер  ·  Отдел разработки"));
+            });
+            ui.label(small("Подключение необязательно. До включения в настройках запросов к домену не будет."));
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui|{
+                skip=ui.add(button("Пропустить")).clicked();
+                open=ui.add(primary("Настроить")).clicked();
+            });
+        });
+        if skip||open||result.should_close(){
+            self.dock.cfg.ad_seen.insert(key.clone());
+            if open{
+                self.dock.cfg.ad.scope=key;self.dock.cfg.ad.slot=slot;
+                self.dock.select(ctx,&mut self.state,Page::Settings);self.dock.settings_section=7;
+            }
+            self.desktop.persist(&self.dock.cfg)
+        }
     }
     pub(super) fn first_chat(&mut self, ctx: &Context) {
         let Some(mut g) = self.setup.draft.take() else {
+            if self.dock.jira.suggest_folder {self.jira_folder_offer(ctx);}else{self.ad_offer(ctx);}
             return;
         };
-        let l = self.lang;
-        let t = |a, b| l.t(a, b);
         let mut skip = false;
         let mut commit = false;
         let mut pick = None;
@@ -306,6 +394,7 @@ impl App {
             g.identity = tmp.identity;
             g.scope = tmp.scope;
             g.flags = tmp.flags;
+            g.recent=tmp.recent;
             g.hide = tmp.hide;
             g.flat = tmp.flat;
         }
@@ -315,91 +404,13 @@ impl App {
             g.step = 0;
             g.folders_only = false;
         }
-        let count = if web {
-            1
-        } else if active {
-            3
-        } else {
-            2
-        };
-        let restore = !self.dock.cfg.chat_setup.is_empty()
-            || g.manual
-            || !self.dock.cfg.setup_stamp.is_empty();
         let res=kit::modal("first_chat").show(ctx,|ui|{
-       kit::sheet(ctx,ui,480.);
-       let (back,x)=kit::heading(ui,l,t("Быстрая настройка","Quick setup"),false);skip=x||back;
-       if !g.folders_only{
-        let(r,_)=ui.allocate_exact_size(vec2(ui.available_width(),5.),Sense::hover());
-        let w=(r.width()-6.*(count-1) as f32)/count as f32;
-        for j in 0..count{ui.painter().rect_filled(place(r.left()+j as f32*(w+6.),r.top(),w,4.),2,if j<=g.step{acc_color()}else{field_color()});}
-       }
-       let h=[t("Рабочее пространство","Workspace"),t("Папки","Folders"),t("Уведомления и переписка","Notifications and chats")][g.step];
-       kit::section(ui,h);
-       kit::scroll(ctx,("quick-step",g.step),216.).show(ui,|ui|{
-       match g.step{
-        0=>{
-          ui.horizontal_wrapped(|ui|{
-            for &page in &self.dock.cfg.order{
-              let label=if let Some(v)=self.dock.controller(&self.state,page)&&v.api.is_some(){v.chat.me.title()}else{self.dock.label(page)};
-              let b=ui.selectable_label(page==g.page,label);qa_rect(ui,&self.state,if page.web(){"qa_guide_web"}else{"qa_guide_native"},b.rect);
- if b.clicked(){pick=Some(page)}
-            }
-          });
-          if !web && !active{ui.label(small(t("Войти можно после настройки. Папки предложим при подключении Mattermost.","Sign in after setup. Choose folders when you connect Mattermost.")));}
-          ui.label(small(t("Общие настройки MatterFlow","Shared MatterFlow settings")));kit::setting(ui,"layout-grid",t("Светлая тема","Light theme"),"",&mut g.light);
-          kit::setting(ui,"panel-left",t("Компактная панель сервисов","Compact service bar"),"",&mut g.compact);
-          if !web{kit::setting(ui,"message-circle",t("Классический вид без пузырьков","Classic view without bubbles"),"",&mut g.classic);
-          let old=IS_LIGHT.replace(g.light);sample(ui,l,g.classic,g.flat,g.quotes);IS_LIGHT.set(old);}else{ui.label(small(t("Оформление переписки и уведомлений меняется в eXpress.","Manage chat appearance and notifications in eXpress.")));}
-        }
-        1=>{
-          for(i,(icon,label,hint))in [
-            ("inbox",t("Непрочитанные","Unread"),t("Чаты с новыми сообщениями","Chats with new messages")),
-            ("at-sign",t("Упоминания","Mentions"),t("Где вас упомянули","Where you were mentioned")),
-            ("message-circle",t("Личные","Direct"),t("Один на один","One-to-one chats")),
-            ("users-round",t("Группы","Groups"),t("Личные беседы с несколькими людьми","Group messages")),
-            ("hash",t("Каналы","Channels"),t("Открытые и закрытые","Public and private"))
-          ].into_iter().enumerate(){kit::setting(ui,icon,label,hint,&mut g.flags[i]);}
-          ui.separator();kit::setting(ui,"list-filter",t("Скрывать чаты из папок в «Все»","Hide filed chats in All"),"",&mut g.hide);
-        }
-        _=>{
-          for (i,name) in [t("Отправитель и сообщение","Sender and message"),t("Только отправитель","Sender only"),t("Скрывать содержимое","Hide content"),t("Отключить уведомления","Turn off notifications")].into_iter().enumerate(){
-           if kit::choice(ui,g.level==i as u8,name).clicked(){g.level=i as u8}
-          }
-          Frame::NONE.fill(field_color()).corner_radius(10).inner_margin(10).show(ui,|ui|{
-            ui.set_width(ui.available_width());ui.label(title(if g.level<2{t("Анна · Студия","Anna · Studio")}else if g.level==2{t("Новое сообщение","New message")}else{t("Показ выключен","Notifications off")},14.));
-            if g.level==0{ui.label(small(t("Встречаемся в 11:00","See you at 11:00")));}
-          });
-          kit::setting(ui,"volume-2",t("Звуки Mattermost","Mattermost sounds"),"",&mut g.sound);
-          if active{kit::setting(ui,"reply",t("Личные сообщения без обсуждений","Inline replies in DMs"),"",&mut g.flat);}
-          kit::setting(ui,"quote",t("Ссылки на сообщения как цитаты","Message links as quotes"),"",&mut g.quotes);
-          ui.label(small(t("Изменить выбор можно в «Настройки → Удобства».","You can revisit these choices in Settings → Convenience.")));
-        }
-       }});
-       ui.separator();
-       ui.horizontal_wrapped(|ui|{
-        if g.step!=0&&!g.folders_only{
-          let b=ui.add(button(t("Назад","Back")));qa_rect(ui,&self.state,"qa_guide_back",b.rect);
-          if b.clicked(){g.step=if active{g.step-1}else{0}}
-        }
-        let b=ui.add(button(if restore{t("Оставить как есть","Keep current")}else{t("Пропустить","Skip")}));qa_rect(ui,&self.state,"qa_guide_skip",b.rect);skip|=b.clicked();
-        let done=web||g.step==2||g.folders_only;
-        let b=ui.add(primary(if done{t("Готово","Done")}else{t("Далее","Next")}));qa_rect(ui,&self.state,"qa_guide_next",b.rect);
-        if b.clicked(){if done{commit=true}else{g.step=if active{g.step+1}else{2}}}
-       });
-    });
-        if let Some(page) = pick {
-            let tmp = self.guide_seed(page, g.manual, false);
-            g.page = page;
-            g.step = 0;
-            g.classic = tmp.classic;
-            g.quotes = tmp.quotes;
-            g.level = tmp.level;
-            g.sound = tmp.sound;
-            g.identity = tmp.identity;
-            g.scope = tmp.scope;
-            g.flags = tmp.flags;
-            g.hide = tmp.hide;
-            g.flat = tmp.flat;
+            self.guide_ui(ctx,ui,&mut g,&mut pick,&mut skip,&mut commit,active);
+        });
+        if let Some(page)=pick{
+            let tmp=self.guide_seed(page,g.manual,false);
+            g.page=page;g.scope=tmp.scope;g.identity=tmp.identity;g.flags=tmp.flags;g.hide=tmp.hide;g.flat=tmp.flat;
+            g.recent=tmp.recent;g.standard=false;
         }
         if !skip && !commit && !res.should_close() {
             self.setup.draft = Some(g);
@@ -407,53 +418,45 @@ impl App {
         }
         let apply = commit && !skip && !res.should_close();
         if let Some(stamp) = self.setup.stamp.take() {
+            if stamp.starts_with("update-"){self.dock.cfg.news_seen=env!("CARGO_PKG_VERSION").into();}
             self.dock.cfg.setup_stamp = stamp;
         }
+        let step=|i:usize|apply && !g.skipped[i] && (!g.folders_only||i==2||i==3);
         if !g.manual && !web {
-            self.dock.cfg.deferred_folders = apply && !active;
+            self.dock.cfg.deferred_folders = !active && (step(2)||step(3));
             self.dock.cfg.setup_skip = !active && !apply;
         }
         if active {
+            // Marking setup complete must not change the default for this identity.
+            let flat=if step(1){g.flat}else{self.dock.cfg.inline_for(&g.identity)};
+            if flat {self.dock.cfg.flat_dms.insert(g.identity.clone());}else{self.dock.cfg.flat_dms.remove(&g.identity);}
+            if step(1){
+                self.dock.cfg.flat_chosen.insert(g.identity.clone());
+                if let Some(s)=self.dock.controller_mut(&mut self.state,g.page){s.set_inline_dm(flat);}
+            }
             self.dock.cfg.chat_setup.insert(g.identity.clone());
-        }
-        if apply {
-            if active {
-                let pref = self.desktop.folders().entry(g.scope).or_default();
-                pref.apply_flags(g.flags);
-                pref.hide_filed = g.hide;
-                if !g.folders_only
-                    && let Some(s) = self.dock.controller_mut(&mut self.state, g.page)
-                    && s.chat.inline_dm != g.flat
-                {
-                    s.set_inline_dm(g.flat);
-                    if g.flat {
-                        self.dock.cfg.flat_dms.insert(g.identity);
-                    } else {
-                        self.dock.cfg.flat_dms.remove(&g.identity);
-                    }
-                }
+            self.dock.cfg.jira_seen.insert(g.identity.clone());
+            self.dock.cfg.ad_seen.insert(g.identity.clone());
+            if step(2){
+                let pref=self.desktop.folders().entry(g.scope).or_default();
+                pref.apply_flags(g.flags);pref.hide_filed=g.hide;
+                if g.recent{pref.use_recent();}
             }
-            if !g.folders_only {
-                let cfg = &mut self.dock.cfg;
-                self.light = g.light;
-                if g.compact != (cfg.strip == 2) {
-                    cfg.strip = if g.compact { 2 } else { 0 }
-                }
-                if !web {
-                    cfg.classic = g.classic;
-                    cfg.link_cards = g.quotes;
-                    if g.level != cfg.level(false) {
-                        cfg.preview_mode = Some(g.level);
-                        cfg.private = g.level >= 2
-                    }
-                }
+            if step(0)&&g.standard && let Some(s)=self.dock.controller(&self.state,g.page){
+                let key=wallpaper::scope(s,g.light);
+                self.dock.cfg.wallpapers.remove(&key);self.dock.cfg.local_overlays.remove(&key);
             }
+        }else if step(1)&&!web{self.dock.cfg.flat_default=g.flat;}
+        let cfg=&mut self.dock.cfg;
+        if step(0){
+            self.light=g.light;cfg.animations=g.animations;
+            if g.compact!=(cfg.strip==2){cfg.strip=if g.compact{2}else{0};}
+            if !web{cfg.classic=g.classic;}
         }
-        let sound = if apply && !web && !g.folders_only {
-            g.sound
-        } else {
-            self.desktop.setup_audio()
-        };
+        if !web && step(1){cfg.link_cards=g.quotes;cfg.wheel_zoom=g.wheel;cfg.hide_joins=g.joins;cfg.ctrl_enter=g.ctrl;}
+        if !web && step(2) && g.level!=cfg.level(false){cfg.preview_mode=Some(g.level);cfg.private=g.level>=2;}
+        if !web && step(4){cfg.spell=g.spell;cfg.hide_quick=!g.quick;}
+        let sound=if !web && step(2){g.sound}else{self.desktop.setup_audio()};
         self.desktop.finish_setup(&self.dock.cfg, self.light, sound);
         let resume = self.setup.resume.take();
         if let Some(p) = if apply
@@ -470,8 +473,9 @@ impl App {
         ctx.request_repaint();
     }
     pub(super) fn preferences(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.state.chat.conveniences){self.settings_page=5;}
         if std::mem::take(&mut self.state.chat.quick.setup) {
-            self.settings_page = 5;
+            self.settings_page = 18;
         }
         if self.state.chat.extra.picker.as_deref() == Some("favorite/") {
             return;
@@ -511,10 +515,21 @@ impl App {
         let mut back = false;
         let mut close = false;
         let mut services = false;
+        let groups=[
+ ("folder-open",t("Папки и навигация","Folders and navigation"),t("Список чатов и фильтры","Chat list and filters")),
+ ("users-round",t("Имена и сотрудники","People and names"),t("ФИО, поиск и кэш","Names, search and cache")),
+ ("panels-top-left",t("Интеграции","Integrations"),"Jira и Active Directory"),
+ ("messages-square",t("Сообщения и переписки","Conversations"),t("Ответы, цитаты и фото","Replies, quotes and photos")),
+ ("smile",t("Реакции","Reactions"),t("Избранное и частые","Favorites and history")),
+ ("check",t("Орфография","Spelling"),t("Языки и личный словарь","Languages and personal dictionary"))];
+        let jira_status=self.dock.jira.summary();
+        let jira_link=self.dock.jira.for_user(s).is_some();
+        let ad_status=if s.ad.blocked{"Ограничено политикой"}else if s.ad.fail>0{"Нет связи"}else if s.ad.active()&&s.ad.last>0{"Подключено"}else if s.ad.active(){"Включено"}else{"Не подключено"};
+        let mut section=None;
         let cfg = &mut self.dock.cfg;
         let modal=kit::modal("preferences").show(ctx,|ui|{
   kit::sheet(ctx,ui,480.);
-  (back,close)=kit::heading(ui,l,if page==0{t("Настройки","Settings")}else if page==13{t("Фон чата","Chat background")}else{rows[page-1].1},page!=0);
+  (back,close)=kit::heading(ui,l,if page==0{t("Настройки","Settings")}else if page==13{t("Фон чата","Chat background")}else if page>=14{groups[page-14].1}else{rows[page-1].1},page!=0);
   kit::scroll(ctx,("settings",page),120.).show(ui,|ui|{
    let me=&s.chat.me;
    match page{
@@ -571,7 +586,7 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
     ui.horizontal_wrapped(|ui|{
         ui.spacing_mut().slider_width=(ui.available_width()-174.).clamp(92.,340.);
         let old=cfg.interface_zoom;
-        ui.add(Slider::new(&mut cfg.interface_zoom,60..=200).step_by(5.).suffix("%"));
+        deferred_zoom(ui,&mut cfg.interface_zoom);
         if ui.button(t("Сбросить","Reset")).clicked(){cfg.interface_zoom=100}
         if old!=cfg.interface_zoom{ctx.set_zoom_factor(cfg.interface_zoom as f32/100.);}
     });
@@ -610,10 +625,27 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
     ui.label(small(t("Только на этом устройстве. Сервер определяет видимость имён.","Only on this device. Name visibility depends on the server.")));
    }
    5=>{
+for(i,(icon,label,sub))in groups.iter().enumerate(){
+ if i==3{ui.separator();}
+ let (r,b)=kit::line(ui,61.);
+ let level=motion::level(ctx,b.id,b.hovered(),true);
+ let pos=r.left_center()+vec2(23.,0.);
+ ui.painter().rect_filled(Rect::from_center_size(pos,Vec2::splat(35.)),11,acc_color().gamma_multiply(0.13+0.12*level));
+ mark(ui,pos,icon,18.,acc_color());
+ let width=(r.width()-84.).max(28.);
+ truncated(ui,r.left_center()+vec2(52.,-10.),label,semibold(15.),txt_color(),width);
+ truncated(ui,r.left_center()+vec2(52.,11.),sub,font(13.),dim_color(),width);
+ mark(ui,r.right_center()-vec2(18.-level*2.,0.),"chevron-right",16.,motion::mix(dim_color(),acc_color(),level));
+ if b.clicked(){self.settings_page=14+i;}
+}
+ui.separator();
 let run=kit::row(ui,"sliders-horizontal",t("Пройти быструю настройку","Run quick setup"),"");
 qa_rect(ui,s,"qa_restart_setup",run.rect);
 if run.clicked(){self.setup.request=true;close=true;}
-kit::section(ui,t("Папки","Folders"));
+   }
+   19=>spell::spelling(ui,s,&mut cfg.spell,l),
+   14=>{
+ kit::toggle(ui,&mut cfg.classic_nav,t("Классические категории","Classic categories"));
     if !cfg.classic_nav{
  for (flag,name) in [(false,t("Управление папками","Manage folders")),(true,t("Рекомендуемые папки","Recommended folders"))]{
  let entry=kit::row(ui,if flag{"list-filter"}else{"folder-open"},name,"");
@@ -621,9 +653,46 @@ kit::section(ui,t("Папки","Folders"));
  if entry.clicked(){self.nav.show_folders(flag,Some(page));close=true;}
  }
 }
-let scope=format!("{}-{}-{}",s.slot,s.chat.dm_scope,s.chat.team);nav::filed_switch(ui,self.desktop.folders().entry(scope).or_default(),l);
-kit::section(ui,t("Переписка","Conversations"));
+let scope=format!("{}-{}-{}",s.slot,s.chat.dm_scope,s.chat.team);
+let folder=self.desktop.folders().entry(scope).or_default();
+if !cfg.classic_nav{
+ kit::toggle(ui,&mut cfg.narrow_folders,t("Папки без подписей","Folder icons only"));
+ kit::toggle(ui,&mut cfg.avatars,t("Только аватары чатов","Chat avatars only"));
+}
+kit::toggle(ui,&mut cfg.hide_empty,t("Скрывать пустые категории","Hide empty categories"));
+nav::filed_switch(ui,folder,l);
+if jira_link&&!cfg.classic_nav{
+ kit::section(ui,"Jira");let mut on=folder.has_jira();
+ kit::setting(ui,"folder-open","Папка Jira","Сотрудники из активных заявок",&mut on);
+ if on!=folder.has_jira(){folder.toggle_jira(on)}
+ if on{let mut grouped=folder.grouped();kit::setting(ui,"list","Группировать по заявкам","Объединять заявки с одинаковыми участниками",&mut grouped);if grouped!=folder.grouped(){folder.jira_by_issue=Some(grouped);}}
+}
+   }
+   15=>{
+ if kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
+ if s.ad.active(){
+ ad::names(ui,&mut cfg.ad,l);ad::retention(ui,&mut cfg.ad,Some(&s.ad));
+ if ui.add(button("Очистить кэш имён")).clicked(){s.ad.erase()}
+ }else{
+ ui.label(small("Для русских ФИО и поиска по каталогу подключите справочник Windows."));
+ }
+ kit::section(ui,"Отображение в Mattermost");
+ for (i,v) in ["Согласно Mattermost","Имя и фамилия","Никнейм","Логин"].iter().enumerate(){if kit::choice(ui,cfg.names==i as u8,v).clicked(){cfg.names=i as u8;}}
+ kit::toggle(ui,&mut cfg.transliterate,"Кириллица для знакомых имён");
+   }
+   16=>{
+ if kit::row(ui,"panels-top-left","Jira",jira_status).clicked(){section=Some(6)}
+ if kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
+ super::jira::preferences(ui,cfg);
+ if jira_link&&kit::row(ui,"folder-open","Настроить папку Jira","").clicked(){self.settings_page=14;}
+   }
+   17=>{
 chat_choices(ui,s,cfg,l);
+kit::toggle(ui,&mut cfg.hide_joins,t("Скрывать вход и выход участников","Hide channel joins and leaves"));
+kit::toggle(ui,&mut cfg.ctrl_enter,t("Отправлять по Ctrl+Enter","Send with Ctrl+Enter"));
+   }
+   18=>{
+let mut quick=!cfg.hide_quick;kit::toggle(ui,&mut quick,t("Быстрые реакции в меню сообщения","Quick reactions in the message menu"));cfg.hide_quick=!quick;
 kit::section(ui,&format!("{}   {} / 6",t("Быстрые реакции","Quick reactions"),s.chat.quick.favorites.len()));
 ui.label(small(t("До шести избранных. Перетащите для сортировки или нажмите, чтобы убрать.","Pick up to six. Drag to reorder, click to remove.")));
 let favorites=s.chat.quick.favorites.clone();
@@ -684,14 +753,15 @@ contact(ui,l);}
    if let Some(e)=s.error{kit::error(ui,&l.error(e))}
   });});
         let exit = modal.should_close();
-        if services {
+        if services||section.is_some() {
             s.dismiss();
             self.dock.native_settings(s.slot);
             self.dock.select(ctx, s, services::Page::Settings);
+            if let Some(selected)=section{self.dock.settings_section=selected}
         } else if close || exit && page == 0 {
             s.leave_preferences()
         } else if back || exit {
-            if page == 13 {
+            if page>=14{self.settings_page=5;}else if page == 13 {
                 self.wall.cancel();
                 self.settings_page = 2;
             } else {
@@ -748,6 +818,25 @@ pub(super) fn contact(ui: &mut Ui, l: Lang) -> (Rect, Rect) {
 mod contact_tests {
     use super::*;
     #[test]
+    fn deferred_zoom_commits_on_release(){
+        let ctx=Context::default();
+        let mut current=100;
+        let mut pos=Pos2::ZERO;
+        for i in 0..8{
+            if i>=3 && i<=5{pos.x+=42.;}
+            let mut events=vec![Event::PointerMoved(pos)];
+            if matches!(i,2|6){events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed:i==2,modifiers:Default::default()});}
+            let _=ctx.run(RawInput{events,..Default::default()},|ctx|{
+                CentralPanel::default().show(ctx,|ui|{
+                    ui.spacing_mut().slider_width=250.;
+                    let r=deferred_zoom(ui,&mut current);
+                    if i==0{pos=r.rect.left_center()+vec2(61.,0.);}
+                });
+            });
+            if i<6 {assert_eq!(current,100)}else{assert!(current>140)}
+        }
+    }
+    #[test]
     fn telegram_is_click_only() {
         for lang in [Lang(false), Lang(true)] {
             let ctx = Context::default();
@@ -802,6 +891,35 @@ mod contact_tests {
 }
 
 #[test]
+fn guide_defaults_and_migration(){
+ let mut p=services::Prefs::default();assert!(p.inline_for("a"));
+ p.flat_chosen.insert("a".into());assert!(!p.inline_for("a")&&p.inline_for("b"));
+ let old:services::Prefs=serde_json::from_str(r#"{"flat_dms":["b"],"chat_setup":["a","b"]}"#).unwrap();
+ assert!(!old.inline_for("a")&&old.inline_for("b"));
+ let restored:services::Prefs=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();assert!(!restored.inline_for("a"));
+}
+#[test]
+fn guide_upgrade_only_once_and_preferences_preserved(){
+    let ctx=Context::default();
+    let mut app=App::new(&ctx,false);
+    app.state.isolated=false;
+    app.setup.stamp=Some("update-1".into());
+    app.dock.cfg.strip=0;app.dock.cfg.ctrl_enter=true;app.dock.cfg.hide_quick=true;app.dock.cfg.spell.tech=true;
+    app.setup_start(&ctx);
+    let g=app.setup.draft.take().unwrap();
+    assert!(g.intro==Intro::News && !g.compact&&g.ctrl&&!g.quick&&g.spell.tech);
+    app.dock.cfg.news_seen=env!("CARGO_PKG_VERSION").into();
+    app.setup.stamp=Some("update-2".into());
+    app.state.isolated=true;
+    app.setup_start(&ctx);
+    assert!(!app.initial_choices());
+    app.setup.request=true;app.setup_start(&ctx);
+    assert!(app.setup.draft.take().unwrap().intro==Intro::Full);
+    let cfg=services::Prefs::default();
+    assert!(cfg.strip==2&&cfg.animations&&cfg.link_cards&&cfg.flat_default&&!cfg.classic&&!cfg.ctrl_enter&&!cfg.wheel_zoom&&!cfg.hide_joins);
+    assert!(cfg.spell.enabled&&cfg.spell.ru&&cfg.spell.en&&!cfg.spell.tech&&!cfg.hide_quick&&!cfg.ad.enabled&&!cfg.jira.enabled);
+}
+#[test]
 fn setup_only_on_interactive_install_and_reinstall() {
     let ctx = Context::default();
     let mut app = App::new(&ctx, false);
@@ -824,6 +942,7 @@ fn setup_only_on_interactive_install_and_reinstall() {
     app.dock.cfg.preview_mode = Some(2);
     app.setup_start(&ctx);
     let guide = app.setup.draft.take().unwrap();
+    assert!(guide.intro==Intro::Again);
     assert!(guide.classic);
     assert_eq!(guide.level, 2);
     app.state.isolated = true;

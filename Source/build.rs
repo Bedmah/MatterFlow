@@ -8,6 +8,62 @@ fn main() {
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     wallpaper_masks(&dir);
+    println!("cargo:rerun-if-changed=assets/spell");
+    let lib = dir.join("libmfspell.a");
+    let mut objects = vec![];
+    for file in fs::read_dir("assets/spell/hunspell").unwrap().flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|x| x != "cxx") {
+            continue;
+        }
+        let obj = dir.join(path.file_name().unwrap()).with_extension("o");
+        if !obj.exists()
+            || fs::metadata(&obj).unwrap().modified().unwrap()
+                < fs::metadata(&path).unwrap().modified().unwrap()
+            || fs::read_dir("assets/spell/hunspell")
+                .unwrap()
+                .flatten()
+                .any(|f| {
+                    f.path().extension().is_some_and(|x| x == "hxx" || x == "h")
+                        && f.metadata().unwrap().modified().unwrap()
+                            > fs::metadata(&obj).unwrap().modified().unwrap()
+                })
+        {
+            assert!(
+                Command::new("g++")
+                    .args(["-std=c++17", "-DHUNSPELL_STATIC", "-O2", "-c"])
+                    .arg(path)
+                    .arg("-o")
+                    .arg(&obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        objects.push(obj);
+    }
+    objects.sort();
+    assert!(
+        Command::new("ar")
+            .arg("rcs")
+            .arg(lib)
+            .args(objects)
+            .status()
+            .unwrap()
+            .success()
+    );
+    println!("cargo:rustc-link-search=native={}", dir.display());
+    println!("cargo:rustc-link-lib=static=mfspell");
+    let stdcpp = Command::new("g++")
+        .arg("-print-file-name=libstdc++.a")
+        .output()
+        .unwrap();
+    let cpp = PathBuf::from(String::from_utf8(stdcpp.stdout).unwrap().trim());
+    println!(
+        "cargo:rustc-link-search=native={}",
+        cpp.parent().unwrap().display()
+    );
+    println!("cargo:rustc-link-lib=static=stdc++");
     // The pinned sys crate already contains the SDK redistributable.
     use sha2::{Digest, Sha256};
     let cargo = env::var_os("CARGO_HOME")

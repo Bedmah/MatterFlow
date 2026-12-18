@@ -22,12 +22,16 @@ impl Timeline {
             .iter()
             .filter_map(move |(_, at, owner)| (inline || owner == root).then_some(*at))
     }
-    pub fn deleted_reply(&mut self, p: &Post) {
-        if !self.removed.contains(&p.id) && !self.posts.iter().any(|v| v.id == p.id) {
-            self.markers
-                .push_back((p.id.clone(), p.create_at, p.root_id.clone()));
+    pub fn deleted_reply(&mut self,p:&Post){self.mark(&p.id,p.create_at,&p.root_id)}
+    pub fn mark(&mut self,id:&str,at:i64,root:&str){
+        self.delete(id.into());
+        if at>0&&!self.markers.iter().any(|(key,..)|key==id){
+            self.markers.push_back((id.to_owned(),at,root.to_owned()));self.version+=1;
         }
-        self.delete(p.id.clone());
+    }
+    pub fn positions<'a>(&'a self,root:Option<&'a str>,inline:bool)->impl Iterator<Item=(i64,&'a str)>+'a{
+        let root=root.unwrap_or("");
+        self.markers.iter().filter_map(move |(id,at,r)|(inline||r==root).then_some((*at,id.as_str())))
     }
     pub fn delete(&mut self, id: String) {
         if self.removed.contains(&id) {
@@ -48,7 +52,7 @@ impl Timeline {
     }
     pub fn upsert(&mut self, post: Post) {
         if post.delete_at != 0 {
-            self.delete(post.id);
+            self.deleted_reply(&post);
             return;
         }
         if self.removed.contains(&post.id) {
@@ -89,7 +93,7 @@ impl Timeline {
         let mut removed = std::collections::HashSet::new();
         for p in posts.iter().filter(|p| p.delete_at != 0) {
             if removed.insert(p.id.clone()) {
-                self.delete(p.id.clone());
+                self.deleted_reply(p);
             }
         }
         let mut positions: HashMap<_, _> = self

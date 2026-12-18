@@ -47,6 +47,10 @@ pub(super) fn draw(
     if !ui.is_rect_visible(place(at.x, at.y - 12., width.max(1.), 24.)) {
         return;
     }
+    let hover=place(at.x,at.y-10.,width.min(label.chars().count() as f32 * f.size*0.58),20.);
+    if ui.rect_contains_pointer(hover)&&let Some(original)=user.and_then(User::original_spelling){
+        Tooltip::always_open(ui.ctx().clone(),ui.layer_id(),ui.id().with(("original",label)),hover).show(|ui|{ui.label(original);});
+    }
     let now = Timestamp::now();
     let Some((u, s)) = user
         .filter(|_| width >= 28. && status::enabled(cfg))

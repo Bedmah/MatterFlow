@@ -623,20 +623,33 @@ impl Api {
         self.get(&format!("users/username/{name}")).await
     }
     pub async fn people(&self, term: &str) -> Result<Vec<User>> {
-        let q = term.trim().trim_start_matches('@');
-        if q.is_empty() {
-            return Ok(vec![]);
-        }
+        self.people_page(term).await.map(|p|p.0)
+    }
+    pub async fn people_page(&self,term:&str)->Result<(Vec<User>,bool)> {
+        let q=term.trim().trim_start_matches('@');
+        if q.is_empty(){return Ok((vec![],false))}
+        let mut partial=false;
         let find =
             |term: &str| self.post::<Vec<User>>("users/search", json!({"term":term,"limit":100}));
-        let mut users = find(q).await?;
-        if users.is_empty()
-            && let Some(other) = swap_layout(q)
-        {
-            users = find(&other).await?;
+        let mut users=Vec::new();
+        let mut seen=std::collections::HashSet::new();
+        let mut error=None;
+        let mut success=false;
+        for variant in crate::directory::mm_terms(q){
+            match find(&variant).await{
+                Ok(batch)=>{success=true;partial |= batch.len()>=100;
+                    users.extend(batch.into_iter().filter(|u|u.contactable() && seen.insert(u.id.clone())));
+                }
+                Err(e)=>{error=Some(e);partial=true;break}
+            }
+        }
+        if !success && let Some(e)=error{return Err(e)}
+        if !partial && users.is_empty() && let Some(other)=swap_layout(q){
+            users=find(&other).await?;partial |= users.len()>=100;
+            users.retain(|u|u.contactable()&&seen.insert(u.id.clone()));
         }
         users.sort_by_cached_key(|u| (people_score(u, q), u.full_name().to_lowercase()));
-        Ok(users)
+        Ok((users,partial))
     }
     pub async fn teams(&self) -> Result<Vec<Team>> {
         self.get("users/me/teams").await

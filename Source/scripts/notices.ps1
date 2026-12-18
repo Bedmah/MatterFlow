@@ -46,6 +46,9 @@ try {
     }
     if($UpdateList){Set-Content -LiteralPath '../Docs/DEPENDENCIES.md' -Value $summary.ToString().TrimEnd() -Encoding utf8NoBOM}
     elseif ((Get-Content '../Docs/DEPENDENCIES.md' -Raw).Replace("`r","").TrimEnd() -cne $summary.ToString().Replace("`r","").TrimEnd()){throw "Dependency list is stale"}
+    [void]$output.AppendLine("Hunspell 1.7.3 (MPL 1.1), modified FileMgr for embedded data. Source included in Source/assets/spell/hunspell. https://github.com/hunspell/hunspell/releases/tag/v1.7.3")
+    [void]$output.AppendLine("Unmodified dictionaries from https://github.com/LibreOffice/dictionaries (ru_RU, en/en_US)")
+    foreach($part in 'COPYING.MPL','README_ru_RU.txt','README_en_US.txt','FREQUENCY.txt'){[void]$output.AppendLine((Get-Content "assets/spell/$part" -Raw))}
     Set-Content -LiteralPath "$OutDir/THIRD_PARTY_NOTICES.txt" -Value $output.ToString() -Encoding utf8NoBOM
 } finally {
     Pop-Location

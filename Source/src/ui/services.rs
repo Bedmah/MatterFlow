@@ -15,6 +15,7 @@ pub enum Page {
     Native(u8),
     Express,
     Instance(u64),
+    Jira,
     Settings,
 }
 impl Page {
@@ -25,6 +26,12 @@ impl Page {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub ad:matterflow::directory::Settings,
+    pub ad_seen:HashSet<String>,
+    pub hide_jira_tab:bool,pub mute_jira:bool,
+    pub hide_jira_badges:bool,pub hide_jira_cards:bool,
+    pub jira: matterflow::jira::Config,
+    pub(super) jira_resume: jira::Resume,
     pub(super) wallpapers: HashMap<String, wallpaper::Style>,
     pub(super) local_overlays: HashMap<String, wallpaper::Style>,
     pub quick: HashMap<String, crate::controller::quick::Quick>,
@@ -33,8 +40,15 @@ pub struct Prefs {
     pub sharing: HashSet<String>,
     pub accounts: Vec<Account>,
     pub flat_dms: HashSet<String>,
+    // Existing profiles predating this switch used threaded DMs unless opted in.
+    #[serde(default)]
+    pub flat_default:bool,
+    pub flat_chosen:HashSet<String>,
+    pub jira_seen:HashSet<String>,
     pub chat_setup: HashSet<String>,
     pub setup_stamp: String,
+    pub news_seen:String,
+    pub hide_quick:bool,
     pub interface_zoom: i32,
     pub channel_notice: HashMap<String, String>,
     pub animations: bool,
@@ -42,6 +56,7 @@ pub struct Prefs {
     pub setup_skip: bool,
     pub link_cards: bool,
     pub wheel_zoom: bool,
+    pub(super) spell:super::spell::Options,
     pub list_width: f32,
     pub order: Vec<Page>,
     migrated: bool,
@@ -90,6 +105,7 @@ pub struct Prefs {
 }
 impl Prefs {
     pub(crate) fn sync_quick(&mut self, s: &mut Controller) {
+        s.chat.hide_quick=self.hide_quick;
         let q = &mut s.chat.quick;
         if s.chat.dm_scope.is_empty() || q.loaded && !q.dirty {
             return;
@@ -109,6 +125,11 @@ impl Prefs {
         }
     }
 }
+impl Prefs {
+    pub(super) fn inline_for(&self,key:&str)->bool{
+        self.flat_dms.contains(key) || (self.flat_default && !self.flat_chosen.contains(key) && !self.chat_setup.contains(key))
+    }
+}
 impl Default for Prefs {
     fn default() -> Self {
         Self {
@@ -120,15 +141,20 @@ impl Default for Prefs {
             mm_name: String::new(),
             sharing: HashSet::new(),
             flat_dms: HashSet::new(),
+            flat_default:true,flat_chosen:Default::default(),jira_seen:Default::default(),
             chat_setup: HashSet::new(),
             setup_stamp: String::new(),
+            news_seen:String::new(),hide_quick:false,
             interface_zoom: 100,
             channel_notice: HashMap::new(),
             animations: true,
+            jira: Default::default(),
+            jira_resume: Default::default(),ad:Default::default(),ad_seen:Default::default(),hide_jira_tab:false,mute_jira:false,hide_jira_badges:false,hide_jira_cards:false,
             deferred_folders: false,
             setup_skip: false,
             link_cards: true,
             wheel_zoom: false,
+            spell:Default::default(),
             list_width: 0.,
             order: vec![],
             migrated: false,
@@ -148,7 +174,7 @@ impl Default for Prefs {
             compact_rows: false,
             hide_empty: true,
             ctrl_enter: false,
-            strip: 0,
+            strip: 2,
             reversed: false,
             background_consent: false,
             zoom: 100,
@@ -220,6 +246,7 @@ enum Confirm {
     Remove(Page),
 }
 pub struct Services {
+    pub(super) jira: jira::Manager,
     pub(crate) natives: HashMap<Page, Box<Native>>,
     mm_settings: Page,
     focus_account: Option<Page>,
@@ -375,6 +402,7 @@ impl Services {
             mm_initial: true,
             natives: Default::default(),
             mm_settings: Page::Mattermost,
+            jira: Default::default(),
             focus_account: None,
             return_to: page,
             drag: None,
@@ -508,6 +536,7 @@ impl Services {
                 self.mm_on(s);
                 self.focus_mm = true
             }
+            Page::Jira => { if !self.jira.visible() { return; } }
             Page::Settings => {
                 if old != p {
                     self.return_to = old;
@@ -732,7 +761,7 @@ impl Services {
         {
             s.resume_native()
         }
-        if self.page != Page::Settings {
+        if !matches!(self.page, Page::Settings | Page::Jira) {
             self.cfg.last_instance =
                 matches!(self.page, Page::Instance(_) | Page::Native(_)).then_some(self.page);
             self.cfg.tab = if self.cfg.last_instance.is_some() {
@@ -1075,6 +1104,9 @@ impl App {
                                     let status = w.map_or("", |w| w.phase.label(lang.0));
                                     r.on_hover_text(format!("{label}{key}   {status}"));
                                 }
+                                if !d.cfg.hide_jira_tab && d.jira.visible() && jira::tab(ui, d.page == Page::Jira).clicked() {
+                                    switch = Some(Page::Jira);
+                                }
                                 if let (Some(a), Some(b)) = (from, hit)
                                     && a != b
                                 {
@@ -1088,12 +1120,13 @@ impl App {
                             if d.page == Page::Settings {
                                 "x"
                             } else {
-                                "settings"
+                                "service-plug"
                             },
-                            t(
-                                "Настройки сервисов · ПКМ для меню трея",
-                                "Service settings · Right click for tray menu",
-                            ),
+                            if d.page == Page::Settings {
+                                t("Закрыть настройки сервисов", "Close service settings")
+                            } else {
+                                t("Подключения и аккаунты · ПКМ — меню трея", "Connections and accounts · Right-click for tray menu")
+                            },
                             if compact { 28. } else { 36. },
                         );
                         qa_rect(ui, s, "services_tab", gear.rect);
@@ -1166,7 +1199,7 @@ impl App {
                                     if !matches!(v.chat.panel, Panel::Settings) {
                                         v.collection(Panel::Settings);
                                     }
-                                    v.chat.quick.setup = true;
+                                    v.chat.conveniences=true;
                                 }
                                 d.quick_back = (source != page).then_some((page, source));
                                 switch = Some(page);
@@ -1182,6 +1215,7 @@ impl App {
                         if gear.clicked() {
                             switch = Some(if d.page == Page::Settings {
                                 if d.return_to == Page::Settings
+                                    || d.return_to == Page::Jira && !d.jira.visible()
                                     || d.detached.contains(&d.return_to)
                                 {
                                     d.fallback()
@@ -1281,6 +1315,7 @@ impl App {
         d.apply_visibility(ctx, s, &mut self.desktop);
         match d.page {
             p @ (Page::Mattermost | Page::Native(_)) => self.render_account(ctx, p, false),
+            Page::Jira => self.jira_page(ctx),
             Page::Settings => self.service_settings(ctx),
             _ => self.web_backdrop(ctx),
         }
@@ -1543,6 +1578,8 @@ impl App {
     }
     pub(super) fn services_tick(&mut self, ctx: &Context) {
         self.dock.update(ctx, &mut self.state, &mut self.desktop);
+        ad::tick(ctx,&mut self.dock,&mut self.state,self.desktop.hidden);
+        jira::tick(ctx, &mut self.dock, &mut self.state);
         self.dock
             .pump_native(ctx, &mut self.state, self.desktop.hidden);
         self.state.foreground = if self.dock.detached.contains(&Page::Mattermost) {
@@ -1587,6 +1624,7 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 for (i, label) in [
                     (0, t("Аккаунты", "Accounts")),
+                    (6, "Jira"),(7,"Active Directory"),
                     (2, t("Общие", "General")),
                     (3, t("Уведомления", "Notifications")),
                     (4, t("О приложении", "About")),
@@ -1955,6 +1993,12 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
 }
 });
 });
+            } else if tab == 7 {
+                card().show(ui,|ui|ad::settings(ui,d,s,language));
+            } else if tab == 6 {
+                let opts = jira::accounts(d, s);
+                card().show(ui,|ui|jira::preferences(ui,&mut d.cfg));
+                card().show(ui, |ui| d.jira.settings(ui, s, &mut d.cfg.jira, opts, language));
             } else if tab == 2 {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());

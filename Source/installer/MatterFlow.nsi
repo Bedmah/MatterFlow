@@ -549,10 +549,17 @@ Section
  Delete "$INSTDIR\LICENSE.old"
  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt.old"
  Delete "$INSTDIR\Uninstall-MatterFlow.exe.old"
+ System::Call 'kernel32::GetSystemTimeAsFileTime(*l .r0)'
  ${If} $priorVersion == ""
- ${OrIf} $priorVersion == "${VERSION}"
-   System::Call 'kernel32::GetSystemTimeAsFileTime(*l .r0)'
-   WriteRegStr HKCU "${ARP}" "QuickSetup" "$0"
+   ${If} ${FileExists} "$LOCALAPPDATA\MatterFlow\window.json"
+     WriteRegStr HKCU "${ARP}" "QuickSetup" "again-$0"
+   ${Else}
+     WriteRegStr HKCU "${ARP}" "QuickSetup" "new-$0"
+   ${EndIf}
+ ${ElseIf} $priorVersion == "${VERSION}"
+   WriteRegStr HKCU "${ARP}" "QuickSetup" "again-$0"
+ ${Else}
+   WriteRegStr HKCU "${ARP}" "QuickSetup" "update-$0"
  ${EndIf}
  SetErrorLevel 0
  Goto done
@@ -625,6 +632,7 @@ Section "Uninstall"
  ${IfNot} ${Silent}
   MessageBox MB_YESNO|MB_DEFBUTTON2 "Стереть настройки и сохранённые сеансы MatterFlow этого пользователя, включая профили eXpress? Это затронет и другие копии программы." IDNO preserve
   MessageBox MB_YESNO|MB_DEFBUTTON2 "Удалить локальные данные без возможности отмены?" IDNO preserve
+  System::Call 'advapi32::CredDeleteW(w "MatterFlow/Jira/v1",i 1,i 0)'
   System::Call 'advapi32::CredDeleteW(w "MatterFlow/Session/v1",i 1,i 0)'
   StrCpy $0 1
   loop:
@@ -641,6 +649,13 @@ Section "Uninstall"
    StrCpy $0 0
    ${Do}
     Delete "$1\drafts-$0.dat"
+    Delete "$1\removed-$0.dat"
+    Delete "$1\edits-$0.dat"
+    Delete "$1\words-$0.dat"
+    Delete "$1\directory-$0.dat"
+    Delete "$1\directory-$0.tmp"
+    Delete "$1\directory-manual-$0-*.dat"
+    Delete "$1\directory-manual-$0-*.tmp"
     Delete "$1\downloads-$0.dat"
     Delete "$1\progress-$0.dat"
     IntOp $0 $0 + 1

@@ -36,7 +36,7 @@ pub(crate) struct Native {
     nav: nav::State,
     settings_page: usize,
     focus: bool,
-    media: media::Media,
+    pub(in crate::ui) media: media::Media,
     pub(super) wall: wallpaper::Cache,
     uploads: uploads::Uploads,
     data: egui::util::IdTypeMap,
@@ -293,7 +293,7 @@ impl Services {
                 n.viewer = None
             }
             if !s.chat.dm_scope.is_empty() {
-                s.set_inline_dm(self.cfg.flat_dms.contains(&s.chat.dm_scope));
+                s.set_inline_dm(self.cfg.inline_for(&s.chat.dm_scope));
             }
         }
         primary.set_receipt_sharing(

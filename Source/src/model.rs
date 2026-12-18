@@ -4,6 +4,9 @@ use std::collections::HashMap;
 #[derive(Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct User {
+    #[serde(skip)]
+    pub local: Option<std::sync::Arc<crate::directory::Identity>>,
+    pub delete_at: i64,
     pub roles: String,
     pub email: String,
     pub nickname: String,
@@ -87,6 +90,10 @@ fn russian(first: &str, last: &str) -> Option<String> {
 }
 impl User {
     pub fn title(&self) -> String {
+        if let Some(v)=self.local.as_ref().filter(|v|!v.label.is_empty()){return v.label.clone()}
+        self.standard()
+    }
+    pub fn standard(&self) -> String {
         let (mode, local, full) = NAMES.get();
         if mode == 2 && !self.nickname.trim().is_empty() {
             return self.nickname.trim().to_owned();
@@ -99,15 +106,19 @@ impl User {
         }
         self.full_name()
     }
+    pub fn contactable(&self)->bool{!self.id.is_empty()&&!self.username.is_empty()&&self.delete_at==0&&!self.is_bot}
     pub fn matches_local(&self, lower: &str) -> bool {
+        if self.local.as_ref().is_some_and(|v|v.matches(lower)){return true}
         let (mode, _, full) = NAMES.get();
-        self.username
-            .to_lowercase()
-            .contains(lower.trim_start_matches('@'))
-            || self.title().to_lowercase().contains(lower)
-            || (full && mode != 3 && self.full_name().to_lowercase().contains(lower))
+        let title=self.title().to_lowercase();
+        let login=self.username.to_lowercase();
+        let name=if full && mode!=3 {self.full_name().to_lowercase()}else{String::new()};
+        let test=|q:&str|q.split_whitespace().all(|w|login.contains(w)||title.contains(w)||name.contains(w));
+        let q=lower.trim_start_matches('@');
+        !q.is_empty() && (test(q)||crate::directory::latin(q).is_some_and(|s|test(&s)))
     }
     pub fn original_spelling(&self) -> Option<String> {
+        if let Some(v)=self.local.as_ref().filter(|v|!v.label.is_empty() && v.label!=v.original){return Some(v.original.clone())}
         let (mode, local, full) = NAMES.get();
         (mode != 3
             && full
@@ -228,7 +239,9 @@ pub struct Post {
     pub is_following: Option<bool>,
     pub id: String,
     pub channel_id: String,
+    #[serde(default)]
     pub user_id: String,
+    #[serde(default)]
     pub message: String,
     pub create_at: i64,
     #[serde(default)]
@@ -352,6 +365,8 @@ pub struct Presence {
 }
 #[derive(Deserialize, Clone)]
 pub struct Thread {
+    #[serde(default)]
+    pub last_viewed_at:i64,
     #[serde(default)]
     pub last_reply_at: i64,
     #[serde(default)]

@@ -11,6 +11,9 @@ pub(super) struct Prefs {
     #[serde(default = "legacy_folders")]
     legacy: bool,
     pub(super) hide_filed: bool,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub(super) jira_by_issue:Option<bool>,
+    #[serde(skip)] jira_folded:HashSet<Id>,
     enabled: HashSet<String>,
     active: String,
     hidden: HashSet<String>,
@@ -29,7 +32,12 @@ pub(super) struct Prefs {
 fn legacy_folders() -> bool {
     true
 }
+#[path="jira_groups.rs"] mod jira_groups;
 impl Prefs {
+    pub(super) fn grouped(&self)->bool{self.jira_by_issue.unwrap_or(true)}
+    pub(super) fn has_jira(&self)->bool{self.enabled.contains("jira")&&!self.hidden.contains("jira")}
+    pub(super) fn toggle_jira(&mut self,on:bool){if on{self.add_jira()}else{self.hidden.insert("jira".into());self.enabled.remove("jira");}}
+    pub(super) fn add_jira(&mut self){if !self.enabled.contains("jira")&&!self.hidden.contains("jira"){self.jira_by_issue=None;}self.hidden.remove("jira");self.enabled.insert("jira".into());}
     pub(super) fn local_title(&self, k: &str) -> Option<String> {
         self.smart
             .iter()
@@ -59,7 +67,7 @@ impl Prefs {
             return true;
         }
         if self.legacy {
-            return f.key != "muted" || self.enabled.contains(&f.key);
+            return !matches!(f.key.as_str(),"muted"|"jira") || self.enabled.contains(&f.key);
         }
         self.enabled.contains(&f.key)
             || f.key.starts_with("local-")
@@ -107,6 +115,8 @@ impl Smart {
 #[derive(Default)]
 pub(super) struct State {
     list_position: Option<(Id, Vec<String>, usize)>,
+    jira_layout:jira_groups::Layout,
+    jira_focus:Option<Id>,
     list_drag: Option<String>,
     pub(super) drag: Option<(String, usize)>,
     anchor: String,
@@ -158,6 +168,7 @@ const ICONS: &[&str] = &[
 ];
 fn icon(ui: &Ui, m: &mut media::Media, c: &Chat, i: usize, p: Pos2, tint: Color32) {
     let name = ICONS.get(i).unwrap_or(&"folder-open");
+    if i == usize::MAX { super::jira::badge(ui,p,21.); return; }
     if *name == "bell" {
         let stroke = Stroke::new(1.55_f32, tint);
         let r = Rect::from_center_size(p, vec2(18., 13.));
@@ -300,7 +311,9 @@ impl Folder {
         self.mentioned |= mention
     }
 }
-fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
+#[cfg(test)]
+fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> { with_jira(c,l,p,None) }
+fn with_jira(c:&Chat,l:Lang,p:&Prefs,jira:Option<&matterflow::jira::Board>)->Vec<Folder>{
     let names = labels(l);
     let mut v = vec![
         Folder::new("all", l.t("Все", "All"), 0),
@@ -435,6 +448,18 @@ fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> {
                 && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
         });
         v.insert(1, f)
+    }
+    if let Some(board)=jira {
+        let mut f=Folder::new("jira","Jira",usize::MAX);
+        let mut seen=HashSet::new();
+        for (i,ch) in c.channels.iter().enumerate(){
+            let Some(user)=ch.peer(&c.me.id).and_then(|id|c.users.get(id)) else{continue};
+            if user.contactable() && user.id!=c.me.id && board.index.contains_key(&user.username.to_ascii_lowercase())&&seen.insert(&user.id){
+               let (bits,n)=row_info(c,ch,false);
+               f.push(i,if bits&64==0{n}else{0},bits&32!=0 && bits&64==0);
+            }
+        }
+        v.push(f);
     }
     // Saved order has anonymous server slots, filled with the latest server order.
     v.sort_by_key(|f| match f.key.as_str() {
@@ -641,7 +666,9 @@ impl Prefs {
         self.pin_order.extend(rest);
         self.sort_version = 1;
     }
-    fn mode(&self, key: &str) -> &'static str {
+    pub(super) fn use_recent(&mut self){self.sort.remove("all");}
+    pub(super) fn enable_jira_default(&mut self){if !self.hidden.contains("jira"){self.add_jira()}}
+    pub(super) fn mode(&self, key: &str) -> &'static str {
         if !fixed(key) {
             match self.sort.get(key).map(String::as_str) {
                 Some("alpha") => return "alpha",
@@ -718,7 +745,7 @@ fn nearest_anchor(c: &Chat, ids: &[usize], old: &[String], top: usize) -> Option
         .min_by_key(|(i, j)| i.abs_diff(*j))
 }
 fn fixed(key: &str) -> bool {
-    matches!(key, "all" | "unread")
+    matches!(key, "all" | "unread" | "jira")
 }
 pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, ids: &mut [usize]) {
     match p.mode(key) {
@@ -753,7 +780,7 @@ pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, id
             )
         }),
     }
-    if !p.pins.is_empty() || !p.server_pins.is_empty() {
+    if key!="jira" && (!p.pins.is_empty() || !p.server_pins.is_empty()) {
         let rank: HashMap<_, _> = p
             .pin_order
             .iter()
@@ -786,11 +813,18 @@ pub(super) fn sort_choices(
     p: &mut Prefs,
 ) {
     ui.set_width(222.);
+    if key=="jira"{
+        for (on,label,icon) in [(false,l.t("По сотрудникам","By person"),"users-round"),(true,l.t("По заявкам","By issue"),"list")]{
+            if kit::command(ui,icon,label,false,p.grouped()==on).clicked(){p.jira_by_issue=Some(on);ui.close()}
+        }
+        return
+    }
     for (k, icon) in [
         ("recent", "clock-3"),
         ("alpha", "list"),
         ("manual", "grip-vertical"),
     ] {
+        if key=="jira" && k!="recent"{continue}
         let b = kit::command(ui, icon, mode_name(l, k), false, p.mode(key) == k);
         #[cfg(feature = "lab")]
         ui.ctx()
@@ -1456,6 +1490,9 @@ fn row(
     cards: bool,
     h: f32,
     unread_view: bool,
+    role:&str,
+    primary:bool,
+    jira: &super::jira::Manager,
 ) -> Response {
     let c = &s.chat;
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), h));
@@ -1468,6 +1505,7 @@ fn row(
         .on_hover_cursor(CursorIcon::PointingHand);
     let title = ch.title(&c.me.id, &c.users);
     let peer = ch.peer(&c.me.id);
+    if ui.is_rect_visible(r)&&let Some(id)=peer{c.view.seen(ui.ctx(),id,0)}
     if peer.is_some() {
         qa_rect(ui, s, "qa_dm", r)
     }
@@ -1480,7 +1518,7 @@ fn row(
     {
         qa_rect(ui, s, "qa_channel", r)
     }
-    let active = !c.parked_chat && ch.id == c.current;
+    let active = primary && !c.parked_chat && ch.id == c.current;
     let (flags, mut n) = row_info(c, ch, false);
     let muted = flags & 64 != 0;
     if active || selected || b.hovered() {
@@ -1532,6 +1570,9 @@ fn row(
         );
     }
 
+    if let Some(user)=peer.and_then(|id|c.users.get(id)) {
+        jira.avatar_button(ui,s,user,at,radius,l);
+    }
     if unread_view && n == 0 {
         n = c
             .extra
@@ -1583,6 +1624,7 @@ fn row(
             mark(ui, pos2(right + 7., y), key, 13., dim_color())
         }
     }
+
     super::status::name(
         ui,
         m,
@@ -1595,29 +1637,23 @@ fn row(
         txt_color(),
         right - x,
     );
-    let w = badge(ui, pos2(end, mid + 11.), n, flags & 32 != 0, muted);
+    let w = if primary {badge(ui, pos2(end, mid + 11.), n, flags & 32 != 0, muted)}else{0.};
     let draft = c.drafts.get(&ch.id);
     let last = c.preview_post(ch);
     let preview = if !draft.is_empty() {
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
+    } else if c.deleted_tail(ch).is_some(){l.t("Сообщение удалено","Message deleted").into()
     } else if let Some(post) = last {
         let value = post_snippet(s, post, l, cards);
-        if !post.user_id.is_empty() && post.user_id == c.me.id {
-            format!("{} · {value}", l.t("Вы", "You"))
-        } else if let Some(u) = c.users.get(&post.user_id)
-            && !u.title().is_empty()
-        {
-            format!("{} · {value}", u.title())
-        } else {
-            value
-        }
+        if ch.kind!="D" && post.user_id!=c.me.id && ui.is_rect_visible(r) && !post.user_id.is_empty(){c.view.seen(ui.ctx(),&post.user_id,0)}
+        preview_author(c,ch,post,l,value)
     } else if c.preview_empty(ch) {
         l.t("Нет сообщений", "No messages").into()
     } else {
         String::new()
     };
-    truncated(
-        ui,
+    let preview=if role.is_empty(){preview}else{format!("{role}  ·  {preview}")};
+    preview_line(ui,m,c,
         pos2(x, mid + 11.),
         &preview,
         font(13.),
@@ -1629,6 +1665,26 @@ fn row(
         end - x - w - 4.,
     );
     b
+}
+fn preview_author(c:&Chat,ch:&Channel,p:&Post,l:Lang,value:String)->String{
+    if !p.user_id.is_empty() && p.user_id==c.me.id{return format!("{} · {value}",l.t("Вы","You"))}
+    if ch.kind!="D" && let Some(u)=c.users.get(&p.user_id){
+        let name=u.title();if !name.is_empty(){return format!("{name} · {value}")}
+    }
+    value
+}
+#[test]
+fn preview_author_all_modes(){
+    let mut c=Chat::default();c.me.id="self".into();
+    c.users.insert("peer".into(),User{username:"peer".into(),first_name:"Иван".into(),..Default::default()});
+    for kind in ["D","G","O","P"]{
+        let ch=Channel{kind:kind.into(),..Default::default()};
+        let mut p=Post{user_id:"self".into(),..Default::default()};
+        assert_eq!(preview_author(&c,&ch,&p,Lang(false),"Фото".into()),"Вы · Фото");
+        p.user_id="peer".into();
+        let name=c.users["peer"].title();
+        assert_eq!(preview_author(&c,&ch,&p,Lang(false),"📷".into()),if kind=="D"{"📷".to_owned()}else{format!("{name} · 📷")});
+    }
 }
 pub(super) fn post_snippet(s: &Controller, post: &Post, l: Lang, cards: bool) -> String {
     let c = &s.chat;
@@ -1683,17 +1739,61 @@ pub(super) fn post_snippet(s: &Controller, post: &Post, l: Lang, cards: bool) ->
 pub(super) fn snippet(s: &str) -> String {
     let plain;
     let s = if s.contains(['*', '_', '`', '[', '~']) {
-        plain = rich::render(&s.chars().take(2048).collect::<String>(), 640.)
-            .job
-            .text;
+        let b=rich::render(&s.chars().take(2048).collect::<String>(),640.);
+        // Markdown uses invisible spacers which only make sense with its icon layer.
+        let mut icons=b.icons.into_iter().peekable();
+        let mut out=String::new();
+        for (i,ch) in b.job.text.chars().enumerate(){
+            if icons.peek().is_some_and(|x| x.0==i){
+                out.push_str(&rich::emoji(&icons.next().unwrap().1));
+            }else{out.push(ch)}
+        }
+        plain=out;
         &plain
-    } else {
-        s
-    };
-    s.chars()
-        .take(105)
-        .collect::<String>()
-        .replace(['\n', '\r', '\t'], " ")
+    } else {s};
+    use unicode_segmentation::UnicodeSegmentation;
+    s.graphemes(true).take(105).collect::<String>().replace(['\n','\r','\t']," ")
+}
+fn row_symbols(mut tail:&str)->(String,Vec<(usize,String)>){
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut out=String::new();let mut icons=vec![];let mut index=0;
+    while !tail.is_empty(){
+        let g=tail.graphemes(true).next().unwrap();
+        let code=tail.strip_prefix(':').and_then(|r|r.split_once(':')).map(|v|v.0)
+            .filter(|s|(2..=64).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"+-_".contains(&b)));
+        if let Some(name)=code.or_else(||(!g.is_ascii()&&emojis::get(g).is_some()).then_some(g)){
+            icons.push((index,name.into()));out.push('\u{2003}');index+=1;
+            tail=&tail[if code.is_some(){name.len()+2}else{g.len()}..];
+        }else{out.push_str(g);index+=g.chars().count();tail=&tail[g.len()..];}
+    }
+    (out,icons)
+}
+fn preview_line(ui:&Ui,m:&mut media::Media,c:&Chat,at:Pos2,s:&str,f:FontId,color:Color32,w:f32){
+    if w<8.||!ui.is_rect_visible(Rect::from_center_size(at+vec2(w/2.,0.),vec2(w,18.))){return}
+    if !s.contains(':')&&!s.chars().any(|ch|ch as u32>=0x2000){return truncated(ui,at,s,f,color,w)}
+    let (line,icons)=row_symbols(s);
+    if icons.is_empty(){return truncated(ui,at,s,f,color,w)}
+    let mut job=egui::text::LayoutJob::simple_singleline(line,f,color);
+    job.wrap.max_width=w;job.wrap.max_rows=1;job.wrap.break_anywhere=true;
+    let layout=ui.fonts_mut(|f|f.layout_job(job));
+    for (i,name) in icons{
+        let left=layout.pos_from_cursor(egui::text::CCursor::new(i)).left();
+        let right=layout.pos_from_cursor(egui::text::CCursor::new(i+1)).left();
+        if right-left>6.&&right<=w&&(!layout.elided||right<layout.size().x-1.){
+            popup::glyph(ui,m,c,&name,at+vec2((left+right)*0.5,0.),(right-left).min(16.));
+        }
+    }
+    ui.painter().galley(at-vec2(0.,layout.size().y*0.5),layout,color);
+}
+#[test]
+fn preview_emoji_keeps_text_and_custom_icons(){
+    for s in ["😀","👍🏾",":wave_hand:","**привет** :team_ok:","Вы · :heart:","🙂🙂"] {
+        let text=snippet(s);
+        assert!(!text.trim().is_empty(),"{s}");
+        let (row,icons)=row_symbols(&text);
+        assert!(!icons.is_empty(),"{s} {text}");
+        if s.contains("привет"){assert!(row.contains("привет")&&icons[0].1=="team_ok")}
+    }
 }
 impl App {
     pub(super) fn navigation(&mut self, ctx: &Context, w: f32, panel: bool) {
@@ -1734,6 +1834,7 @@ impl App {
                 ..State::default()
             }
         }
+        let mut carry = s.relay.drag.take();
         let p = folders.entry(scope).or_default();
         p.migrate(&s.chat);
         if let Some((key, id)) = s.chat.folder_ack.take()
@@ -1787,7 +1888,11 @@ impl App {
             p.order = order;
         }
         let before = p.order.clone();
-        let views = views(&s.chat, l, p);
+        let board=self.dock.jira.for_user(s);
+        let views = with_jira(&s.chat,l,p,board.map(|b|b.as_ref()));
+        if board.is_none(){nav.jira_layout=Default::default();nav.jira_focus=None;}
+        let mut jira_direct=None;
+        let mut jira_check=Vec::new();
         if p.hidden.contains(&p.active)
             || (!s.running("categories")
                 && !s.chat.extra.categories.is_empty()
@@ -1818,7 +1923,7 @@ impl App {
             })
             .collect();
         let threads = s.chat.desk.page == Shelf::Discussion;
-        let current = if threads { "threads" } else { &p.active };
+        let current = carry.as_ref().and_then(|d|d.preview.as_deref()).unwrap_or(if threads { "threads" } else { &p.active });
         let index = list
             .iter()
             .position(|f| f.key == current)
@@ -1986,7 +2091,7 @@ impl App {
                     });
                 let rail_id = ui.make_persistent_id(("rail", &c.team));
                 if !over_new
-                    && (nav.drag.is_some() || DragAndDrop::has_payload_of_type::<Chats>(ctx))
+                    && (carry.is_some() || nav.drag.is_some() || DragAndDrop::has_payload_of_type::<Chats>(ctx))
                     && let Some(mouse) = pos
                     && mouse.x >= start.x - 22.
                     && mouse.x < start.x + width + 28.
@@ -2122,6 +2227,7 @@ impl App {
                             if b.clicked() {
                                 choose = Some(f.key.clone())
                             }
+                            if f.key!="threads" && let Some(d)=&mut carry {d.folder(ui,r.intersect(clip),&f.key);}
                             let can_drop = payload.as_ref().is_some_and(|g| {
                                 f.server
                                     .is_some_and(|k| g.allowed(&c.extra.categories[k], c))
@@ -2348,7 +2454,7 @@ impl App {
                     if d.clicked() {
                         drafts = true
                     }
-                    let b = tool(ui, "settings", t("Настройки", "Settings"), 40.);
+                    let b = tool(ui, "settings", t("Настройки MatterFlow", "MatterFlow settings"), 40.);
                     qa_rect(ui, s, "qa_settings", b.rect);
                     if b.clicked() {
                         panel_to = Some(Panel::Settings)
@@ -2386,6 +2492,7 @@ if nav.recommended {
  for f in &views{
  if f.key=="all" || f.key.starts_with("local-") || f.server.is_some_and(|i|s.chat.extra.categories[i].kind=="custom"){continue}
  let tip = match f.key.as_str() {
+                                        "jira"=>t("Авторы и сотрудники активных заявок","People linked to active issues"),
                                         "threads" => t("Отслеживаемые треды", "Followed threads"),
                                         "mention" => {
                                             t("Чаты, где вас упомянули", "Chats mentioning you")
@@ -2423,6 +2530,7 @@ if nav.recommended {
  if b.on_hover_text(format!("{tip} · {}",if active{t("Убрать с панели","Remove from sidebar")}else{caption})).clicked(){
  if active{p.hidden.insert(f.key.clone());p.enabled.remove(&f.key);}else{p.hidden.remove(&f.key);p.enabled.insert(f.key.clone());}
  }
+
  }
  });
  return
@@ -2637,6 +2745,7 @@ if !focused{nav.list_drag=None;}
         if s.chat.desk.page == Shelf::Chat
             && (!panel
                 || w > 1060.
+                || carry.is_some()
                 || s.chat.lookup.active
                 || payload.is_some()
                     && nav
@@ -2654,7 +2763,7 @@ if !focused{nav.list_drag=None;}
                 .map(|(key, _)| key.clone());
             let f = list
                 .iter()
-                .find(|f| &f.key == preview.as_ref().unwrap_or(&p.active))
+                .find(|f| &f.key == carry.as_ref().and_then(|d|d.preview.as_ref()).or(preview.as_ref()).unwrap_or(&p.active))
                 .copied()
                 .unwrap_or_else(|| list.iter().find(|f| f.key == "all").copied().unwrap());
             let avatar = cfg.avatars && !s.chat.lookup.active;
@@ -2764,7 +2873,7 @@ if !focused{nav.list_drag=None;}
                                             &format!(
                                                 "{} · {}",
                                                 t("Сортировка", "Sort"),
-                                                mode_name(l, p.mode(&f.key))
+                                                if f.key=="jira"{if p.grouped(){"По заявкам"}else{"По сотрудникам"}}else{mode_name(l,p.mode(&f.key))}
                                             ),
                                             34.,
                                         );
@@ -2830,7 +2939,7 @@ if !focused{nav.list_drag=None;}
                     }
                     if q.is_empty()
                         && f.key != "all"
-                        && f.key != "unread"
+                        && f.key != "unread" && f.key!="jira"
                         && !nav.held.is_empty()
                         && let Some(i) = c.channels.iter().position(|ch| ch.id == nav.held)
                         && !ids.contains(&i)
@@ -2838,7 +2947,26 @@ if !focused{nav.list_drag=None;}
                         ids.push(i)
                     }
                     sort(f, c, p, &mut ids);
-                    if ids.is_empty() && !avatar {
+                    let grouped=f.key=="jira" && q.is_empty() && p.grouped() && !avatar && board.is_some();
+                    let mut contacts=Vec::new();
+                    let mut roster=Vec::new();
+                    if f.key=="jira" && q.is_empty() && let Some(board)=board{
+                        let shown:HashSet<_>=ids.iter().filter_map(|&i|c.channels[i].peer(&c.me.id).and_then(|u|c.users.get(u)).map(|u|u.username.to_ascii_lowercase())).collect();
+                        let people:HashMap<_,_>=c.users.values().filter(|u|u.contactable()&&u.id!=c.me.id&&board.index.contains_key(&u.username.to_ascii_lowercase())).map(|u|(u.username.to_ascii_lowercase(),u)).collect();
+                        for name in board.index.keys(){
+                            if let Some(&u)=people.get(name){
+                                if !shown.contains(name){contacts.push(u)}
+                            }else if name!=&c.me.username && c.jira_people.state(name)==crate::controller::jira_people::State::Unknown && jira_check.len()<30 && matterflow::directory::valid_login(name){
+                                jira_check.push(name.clone());
+                            }
+                        }
+                        contacts.sort_by_cached_key(|u|u.title().to_lowercase());
+                        if grouped{
+                            roster.extend(ids.iter().filter_map(|&i|c.channels[i].peer(&c.me.id).and_then(|key|c.users.get(key))));
+                            roster.extend(contacts.iter().copied());
+                        }
+                    }
+                    if ids.is_empty() && contacts.is_empty() && !avatar {
                         ui.vertical_centered(|ui| {
                             ui.add_space(28.);
                             ui.label(small(if q.is_empty() && f.key == "unread" {
@@ -2857,12 +2985,12 @@ if !focused{nav.list_drag=None;}
                         &nav.scope,
                         &f.key,
                         q.is_empty(),
-                        p.mode(&f.key),
+                        p.mode(&f.key),grouped,
                         h as i32,
                     ));
                     let mut area = ScrollArea::vertical().id_salt(anchor_id);
                     if let Some((id, old, j)) = &nav.list_position
-                        && *id == anchor_id
+                        && !grouped && *id == anchor_id
                         && q.is_empty()
                         && payload.is_none()
                         && let Some(mut state) = egui::scroll_area::State::load(
@@ -2876,18 +3004,49 @@ if !focused{nav.list_drag=None;}
                         state.offset.y = (state.offset.y + (i as f32 - j as f32) * h).max(0.);
                         area = area.vertical_scroll_offset(state.offset.y);
                     }
-                    let laid_out = area.auto_shrink([false, false]).show_rows(
-                        ui,
-                        h,
-                        ids.len(),
-                        |ui, range| {
-                            for j in range {
+                    let mut folding=false;
+                    let mut focus=nav.jira_focus;
+                    let groups=if let Some(board)=board.filter(|_|grouped){
+                        if let Some(y)=nav.jira_layout.refresh(board,&cfg.jira,&roster,&mut p.jira_folded,h){
+                            area=area.vertical_scroll_offset(y);
+                        }
+                        Some(&nav.jira_layout)
+                    }else{None};
+                    if let Some(d)=&mut carry{area=d.scroll_area(ui,area,ui.make_persistent_id(Id::new(anchor_id)));}
+                    let laid_out = jira_groups::show(groups,area.auto_shrink([false,false]),ui,h,ids.len()+contacts.len(),
+                        |ui,range|{
+                            for pos in range {
+                                let (j,role,gid)=if let Some(layout)=groups{
+                                    let Some(row)=layout.member(pos,l)else{
+                                        folding|=layout.header(ui,pos,board.unwrap(),&cfg.jira,&roster,&mut p.jira_folded,&self.dock.jira,l);
+                                        continue
+                                    };
+                                    row
+                                }else{(pos,"",Id::NULL)};
+                                if j>=ids.len(){
+                                    let user=contacts[j-ids.len()];
+                                    let (r,b)=kit::line(ui,h);
+                                    if b.hovered(){ui.painter().rect_filled(r.shrink2(vec2(4.,1.)),8,field_color());}
+                                    let at=pos2(if avatar{r.center().x}else{r.left()+31.},r.center().y);
+                                    c.view.seen(ctx,&user.id,0);
+                                    m.face(ui,at,(h*0.34).min(20.),user,c.extra.presence.get(&user.id));
+                                    ui.push_id(("jira-only",gid,&user.id),|ui|self.dock.jira.avatar_button(ui,s,user,at,17.,l));
+                                    if !avatar{
+                                        let offset=vec2(62.,-10.);
+                                        truncated(ui,r.left_center()+offset,&user.title(),semibold(14.),txt_color(),r.width()-72.);
+                                        let caption=if role.is_empty(){format!("@{}",user.username)}else{format!("{role}  ·  @{}",user.username)};
+                                        truncated(ui,r.left_center()+vec2(62.,11.),&caption,font(13.),dim_color(),r.width()-72.);
+                                    }
+                                    if b.on_hover_text(format!("Написать · @{}",user.username)).clicked(){focus=Some(gid);jira_direct=Some(user.username.clone())}
+                                    continue
+                                }
                                 let ch = &c.channels[ids[j]];
                                 if !avatar {
                                     visible_chats.push(ch.id.clone());
                                 }
                                 let selected = nav.selected.contains(&ch.id);
-                                let b = row(
+                                let primary=groups.is_none_or(|g|g.active_group(j,focus)==Some(gid));
+                                let b = ui.push_id(("thread-row",gid,&ch.id),|ui|row(
                                     ui,
                                     m,
                                     s,
@@ -2898,9 +3057,11 @@ if !focused{nav.list_drag=None;}
                                     avatar,
                                     cfg.link_cards,
                                     h,
-                                    f.key == "unread",
-                                );
-                                if b.clicked() && payload.is_none() && nav.drag.is_none() {
+                                    f.key == "unread",role,primary,
+                                    &self.dock.jira,
+                                )).inner;
+                                if let Some(d)=&mut carry{d.chat(ui,&b,s,&ch.id);}
+                                if b.clicked() && carry.is_none() && payload.is_none() && nav.drag.is_none() {
                                     if ui.input(|i| i.modifiers.shift) {
                                         let at = ids
                                             .iter()
@@ -2927,6 +3088,7 @@ if !focused{nav.list_drag=None;}
                                         cfg.avatars = false;
                                     } else {
                                         nav.anchor = ch.id.clone();
+                                        if grouped{focus=Some(gid);}
                                         open = Some(ch.id.clone());
                                         if f.key == "unread"
                                             && q.is_empty()
@@ -3035,8 +3197,13 @@ if !focused{nav.list_drag=None;}
                             }
                         },
                     );
+                    if grouped{
+                        nav.jira_focus=focus;
+                        nav.jira_layout.anchor(laid_out.state.offset.y);
+                        nav.jira_layout.dirty|=folding;
+                    }
                     let top = (laid_out.state.offset.y / h) as usize;
-                    nav.list_position = (laid_out.state.offset.y > 0.
+                    nav.list_position = (!grouped && laid_out.state.offset.y > 0.
                         && top < ids.len()
                         && q.is_empty())
                     .then(|| {
@@ -3052,6 +3219,7 @@ if !focused{nav.list_drag=None;}
                     });
                 });
             s.fetch_previews(&visible_chats);
+            if let Some(name)=jira_direct {s.jira_direct(name)}else if !jira_check.is_empty(){s.jira_batch(jira_check)}
             if let Some(id) = open {
                 s.dismiss();
                 if id != s.chat.current || s.chat.parked_chat || s.chat.extra.context {
@@ -3089,6 +3257,8 @@ if !focused{nav.list_drag=None;}
             s.chat.extra.category = Some(cat);
             s.error = None;
         }
+        if ctx.input(|i|i.pointer.primary_released()) && let Some(d)=&carry && d.target.is_some() && let Some(key)=&d.preview{p.active=key.clone();}
+        s.relay.drag=carry;
         if let Some(Command::Order(ids)) = &cmd {
             let order = std::mem::replace(&mut p.order, before);
             if !s.running("command") {
@@ -3157,6 +3327,23 @@ mod tests {
                 format!("{label} · file")
             );
         }
+    }
+    #[test]
+    fn jira_is_a_local_opt_in_view(){
+        let mut c=Chat::default();
+        c.me.id="self".into();
+        c.users.insert("u".into(),User{id:"u".into(),username:"member".into(),..Default::default()});
+        for (i,k) in ["G","D","D","O"].into_iter().enumerate(){
+            c.channels.push(Channel{id:format!("ch{i}"),kind:k.into(),name:"self__u".into(),..Default::default()});
+        }
+        let mut b=matterflow::jira::Board::default();b.index.insert("member".into(),vec![0,1]);
+        let mut p=Prefs::default();
+        assert!(views(&c,Lang(false),&p).iter().all(|f|f.key!="jira"));
+        let view=with_jira(&c,Lang(false),&p,Some(&b));
+        let f=view.iter().find(|f|f.key=="jira").unwrap();
+        assert_eq!(f.items,[1]);assert!(f.server.is_none()&&!p.visible(f,&c));
+        p.enabled.insert("jira".into());assert!(p.visible(f,&c));
+        b.index.clear();assert!(with_jira(&c,Lang(false),&p,Some(&b)).iter().find(|f|f.key=="jira").unwrap().items.is_empty());
     }
     fn chat() -> Chat {
         let mut c = Chat::default();
@@ -3323,7 +3510,7 @@ mod tests {
                 id: id.into(),
                 post: Some(root.clone()),
                 participants: None,
-                last_reply_at: 123,
+                last_viewed_at:0, last_reply_at: 123,
                 unread_replies: 5,
                 unread_mentions: 1,
                 reply_count: 5,

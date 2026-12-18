@@ -23,10 +23,13 @@ function New-Installer([string]$binary,[string]$setup,[string]$version){
 
 Push-Location (Split-Path $PSScriptRoot)
 try{
- $version=(Get-Content ../version.txt -Raw).TrimEnd()
+ # version.txt selects update offers independently of the manually distributed build.
+ $meta=cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+ if($LASTEXITCODE){throw 'Cannot determine package version'}
+ $package=@($meta.packages | Where-Object { $_.name -eq 'matterflow' })
+ if($package.Count -ne 1){throw 'Expected one matterflow package'}
+ $version=$package[0].version
  if($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$'){throw 'Invalid version'}
- $manifest=Get-Content Cargo.toml -Raw
- if($manifest -notmatch ('(?m)^version\s*=\s*"'+[regex]::Escape($version)+'"')){throw 'Wrong package version'}
  $bin=Join-Path $OutDir 'client'
  $assets=Join-Path $OutDir 'release'
  $null=New-Item $bin,$assets -ItemType Directory

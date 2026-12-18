@@ -586,6 +586,7 @@ impl App {
         if matches!(&s.chat.panel,Panel::Thread(key) if key==&id) {
             if s.chat.results.len() == 1
                 && s.chat.results[0].id == id
+                && s.chat.feed.markers(Some(&id),false).next().is_none()
                 && !s.running("panel")
                 && !s.chat.thread_ui.failed
             {
@@ -955,7 +956,7 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                             && p.message.to_lowercase().contains(&q)
                             && (who.is_empty()
                                 || c.users.get(&p.user_id).is_some_and(|a| {
-                                    format!(
+                                    a.matches_local(&who)||format!(
                                         "{} {} {} {} {}",
                                         a.title(),
                                         a.username,

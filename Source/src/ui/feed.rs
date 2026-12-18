@@ -27,9 +27,12 @@ struct LayoutKey {
 pub(super) struct LayoutCache {
     key: LayoutKey,
     rows: Vec<Row>,
-    deletions: Vec<f32>,
+    selection:Option<Span>,
+    deletions: Vec<RemovedRow>,
     height: f32,
     bottom: bool,
+    viewport:f32,
+    pad:f32,
     anchor: Option<(String, f32)>,
 }
 struct Row {
@@ -64,6 +67,30 @@ const UNREAD: f32 = 25.;
 const FOOT: f32 = 32.;
 const AVATAR: f32 = 16.;
 const GUTTER: f32 = 40.;
+
+fn lane_x(left: f32, right: f32, w: f32, own: bool, pulse: f32) -> f32 {
+    if own { right - w - pulse * 8. } else { left + GUTTER + pulse * 8. }
+}
+struct RemovedRow {
+    y: f32, h: f32, w: f32, split: bool, header: bool, own: bool, id: String, at: i64,
+}
+impl LayoutCache {
+    fn push_removed(&mut self, ui: &Ui, c: &Chat, key: &LayoutKey, usable: f32, id: &str, at: i64) {
+        let author = c.removals.find(id).map_or("", |r| r.author.as_str());
+        let own = !key.classic && !author.is_empty() && author == c.me.id;
+        let header = !author.is_empty() && (key.classic || !own && !key.direct);
+        let caption = Lang(key.english).t("Сообщение удалено", "Message deleted");
+        let text_width = ui.painter().layout_no_wrap(caption.into(), font(13.), dim_color()).size().x;
+        let time_width = ui.painter().layout_no_wrap(stamp(at,false), font(12.), dim_color()).size().x;
+        let natural = (PAD * 2. + 21. + text_width + 12. + time_width).ceil();
+        let limit = (usable - if own { 0. } else { GUTTER }).max(1.);
+        let split = natural > limit;
+        let w = natural.min(limit);
+        let h = 32. + if header { 18. } else { 0. } + if split { 16. } else { 0. };
+        self.deletions.push(RemovedRow{ y:self.height+2., h, w, split, header, own, id:id.into(), at });
+        self.height += h + 5.;
+    }
+}
 const EDGE: f32 = 14.;
 const MENU: f32 = 30.;
 const RADIUS: u8 = 14;
@@ -514,7 +541,7 @@ impl LayoutCache {
             inline_dm: root.is_none() && c.inline(&c.current),
             scope: Id::new((&c.dm_scope, &c.team, c.teams.len())).value(),
             hide: hide_membership(c, cfg.hide_joins),
-            unread: if root.is_some() { 0 } else { c.extra.unread },
+            unread: if root.is_some() { c.thread_ui.edge } else { c.extra.unread },
             dense: cfg.compact_rows,
         };
         if key == self.key {
@@ -537,7 +564,9 @@ impl LayoutCache {
         };
         self.rows.clear();
         self.deletions.clear();
-        let mut removed = c.feed.markers(root, key.inline_dm).collect::<Vec<_>>();
+        let lower=if root.is_none() && c.feed.before.is_some(){posts.first().map_or(0,|p|p.create_at)}else if root.is_some() && posts.len()>=LIMIT { posts.get(1).map_or(0,|p|p.create_at) }else{0};
+        let upper=if root.is_none() && c.extra.context{posts.last().map_or(i64::MAX,|p|p.create_at)}else{i64::MAX};
+        let mut removed = c.feed.positions(root, key.inline_dm).filter(|(at,_)|*at>=lower&&*at<=upper).collect::<Vec<_>>();
         removed.sort_unstable();
         let mut markers = removed.into_iter().peekable();
         self.height = if key.history_retry || (root.is_some() && posts.len() >= LIMIT) {
@@ -555,9 +584,8 @@ impl LayoutCache {
                 prev = None;
                 continue;
             }
-            while markers.next_if(|at| *at <= p.create_at).is_some() {
-                self.deletions.push(self.height + 15.);
-                self.height += 30.;
+            while let Some((at,pid))=markers.next_if(|pos| *pos <= (p.create_at,p.id.as_str())) {
+                self.push_removed(ui, c, &key, usable, pid, at);
                 prev = None;
             }
             let date = stamp(p.create_at, true);
@@ -569,7 +597,7 @@ impl LayoutCache {
                 && actions(p).next().is_none()
                 && p.reply_count == 0;
             let own = p.user_id == c.me.id;
-            let unread = waiting && p.create_at > key.unread && !own && !system;
+            let unread = waiting && p.delete_at==0 && p.create_at > key.unread && !own && !system;
             if unread {
                 waiting = false;
             }
@@ -713,9 +741,8 @@ impl LayoutCache {
             self.height += h;
             prev = Some(p);
         }
-        for _ in markers {
-            self.deletions.push(self.height + 15.);
-            self.height += 30.;
+        for (at,pid) in markers {
+            self.push_removed(ui, c, &key, usable, pid, at);
         }
         // The typing gutter travels with the final message, not the viewport.
         self.height += 30.;
@@ -739,7 +766,7 @@ pub(super) fn quote_card(
     let id = ui
         .id()
         .with(("quote", base, &c.me.id, &c.current, target, close));
-    let (author, summary, active) = match c.quotes.lookup(target) {
+    let (author, summary, active) = if c.removals.contains(target){(t("Сообщение удалено","Message deleted").into(),String::new(),false)}else{match c.quotes.lookup(target) {
         Some(quote::State::Found(p)) => {
             let body =
                 quote::display(c, base, p, true).map_or(p.message.as_str(), |(_, body)| body);
@@ -779,7 +806,7 @@ pub(super) fn quote_card(
                 false,
             )
         }
-    };
+    }};
     let area = Rect::from_min_max(r.min, r.max - vec2(if close { 32. } else { 0. }, 0.));
     let b = ui.interact(area, id, Sense::click());
     #[cfg(test)]
@@ -854,6 +881,7 @@ pub(super) enum Action {
     Pins,
     Open(String),
     Download(FileInfo),
+    DragFiles(Vec<FileInfo>,Context),
     Reveal(String),
     Thread(String),
     Edit(String, String),
@@ -911,6 +939,7 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
         Action::Pins => s.collection(Panel::Pinned),
         Action::Open(id) => s.open(id),
         Action::Download(f) => s.download(f),
+        Action::DragFiles(files,ctx)=>super::relay::begin(s,files,&ctx),
         Action::Reveal(id) => s.reveal(&id),
         Action::Thread(id) => {
             if let Some(ch) = s
@@ -995,6 +1024,66 @@ fn paint_selectable(ui: &mut Ui, label: Label) -> (Response, std::sync::Arc<Gall
         );
     }
     (r, g)
+}
+
+// Endpoints refer to rendered text, not the current set of visible widgets.
+// They survive virtualization and prepending older history.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct PointInPost { row:usize, version:Id, ch:usize }
+impl PointInPost {
+    fn new(index:usize,row:&Row,ch:usize)->Self{
+        Self{row:index,version:Id::new(&row.signature),ch}
+    }
+    fn reconcile(&mut self,rows:&[Row])->bool{
+        if let Some(i)=rows.iter().position(|row|Id::new(&row.signature)==self.version){
+            self.row=i;true
+        }else{false}
+    }
+}
+#[derive(Clone,Copy)]
+struct Span { start:PointInPost, end:PointInPost, dragging:bool, scope:Id }
+impl Span {
+    fn limits(self)->(PointInPost,PointInPost){
+        if (self.start.row,self.start.ch)<(self.end.row,self.end.ch){(self.start,self.end)}else{(self.end,self.start)}
+    }
+    fn range(self,i:usize)->Option<std::ops::Range<usize>>{
+        let (a,b)=self.limits();
+        if a.row==b.row || i<a.row || i>b.row{return None}
+        Some((if i==a.row{a.ch}else{0})..(if i==b.row{b.ch}else{usize::MAX}))
+    }
+    fn text(self,rows:&[Row])->String{
+        let (a,b)=self.limits();
+        let mut out=String::new();
+        for i in a.row..=b.row {
+            let Some(range)=self.range(i) else{continue};
+            let row=&rows[i];
+            if row.system || row.text_size.y<=0. {continue}
+            let mut chars=row.body.job.text.chars().skip(range.start).take(range.len()).peekable();
+            if chars.peek().is_none(){continue}
+            if !out.is_empty(){out.push('\n')}
+            out.extend(chars);
+        }
+        out
+    }
+}
+fn edge_scroll(bounds:Rect,point:Pos2,dt:f32)->f32{
+    if point.x<bounds.left()-32.||point.x>bounds.right()+32.{return 0.}
+    let band=(bounds.height()*0.22).clamp(1.,48.);
+    let speed=|d:f32| ((band-d)/band).clamp(0.,1.).powi(2);
+    (speed(point.y-bounds.top())-speed(bounds.bottom()-point.y))*840.*dt.clamp(0.,0.04)
+}
+fn paint_span(ui:&Ui,r:Rect,g:&Galley,s:std::ops::Range<usize>){
+    let mut at=0;
+    for line in &g.rows{
+        let end=at+line.char_count_excluding_newline();
+        if end>s.start && at<s.end{
+            let mut rect=line.rect().translate(r.min.to_vec2());
+            rect.min.x+=line.x_offset(s.start.saturating_sub(at));
+            rect.max.x=r.min.x+line.pos.x+line.x_offset(s.end.min(end)-at);
+            if rect.is_positive(){ui.painter().rect_filled(rect,1,acc_color().gamma_multiply(0.35));}
+        }
+        at+=line.char_count_including_newline();
+    }
 }
 
 // A single, viewport-local selection. Never leave a copy string per post.
@@ -1121,6 +1210,10 @@ pub(super) fn menu(
     action: &mut Option<Action>,
     m: &mut media::Media,
 ) {
+    span_menu(ui,c,base,p,l,action,m,None)
+}
+#[allow(clippy::too_many_arguments)]
+fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Action>,m:&mut media::Media,span:Option<(Span,&[Row])>){
     let t = |a, b| l.t(a, b);
     let picks = c.quick.top(jiff::Timestamp::now().as_second());
     let size = ((ui.ctx().content_rect().width() - 36.) / 8.).clamp(23., 34.);
@@ -1128,7 +1221,9 @@ pub(super) fn menu(
     ui.set_width(size * cols as f32);
     ui.spacing_mut().item_spacing.y = 2.;
     let mut emit = None;
-    ui.scope(|ui| {
+    if c.hide_quick {
+        if kit::command(ui,"plus",t("Добавить реакцию","Add reaction"),false,false).clicked(){emit=Some(Action::Pick(p.id.clone()))}
+    }else{ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(0., 3.);
         let width = size * cols as f32;
         ui.set_min_width(width);
@@ -1267,7 +1362,7 @@ pub(super) fn menu(
                 }
             }
         }
-    });
+    });}
     if let Some(choice) = emit {
         if !matches!(choice, Action::Pin(_)) {
             ui.close();
@@ -1456,7 +1551,12 @@ pub(super) fn menu(
                 });
             }
             ui.separator();
-            let selected = copy_fragment(ui, post_key(base, c, p), l).is_some();
+            let selected=if let Some((pick,rows))=span{
+                if kit::command(ui,"clipboard",t("Копировать выделенное","Copy selection"),false,false).clicked(){
+                    ui.ctx().copy_text(pick.text(rows));ui.close()
+                }
+                true
+            }else{copy_fragment(ui,post_key(base,c,p),l).is_some()};
             let caption = if selected {
                 t("Копировать весь текст", "Copy entire message")
             } else {
@@ -1574,9 +1674,12 @@ pub(super) fn files(
                 StrokeKind::Inside,
             );
             let hit = ui
-                .interact(r, id, Sense::click())
+                .interact(r, id, Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(format!("{} · {size}", f.name));
+                .on_hover_text(format!("{} · {size}\nПеретащите в чат или Проводник · Shift — все вложения", f.name));
+            if super::transfer::begins(&hit,hit.rect){
+                *action=Some(Action::DragFiles(if ui.input(|i|i.modifiers.shift){data.to_vec()}else{vec![f.clone()]},ui.ctx().clone()));
+            }
             if ui
                 .ctx()
                 .data(|d| d.get_temp::<bool>(Id::new("qa")) == Some(true))
@@ -1646,9 +1749,12 @@ pub(super) fn files(
                 r
             };
             let hit = ui
-                .interact(footer, id.with("save"), Sense::click())
+                .interact(footer, id.with("save"), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(info);
+                .on_hover_text(format!("{info}\nПеретащите в чат или Проводник · Shift — все вложения"));
+            if super::transfer::begins(&hit,hit.rect){
+                *action=Some(Action::DragFiles(if ui.input(|i|i.modifiers.shift){data.to_vec()}else{vec![f.clone()]},ui.ctx().clone()));
+            }
             let fill = if hit.hovered() {
                 selected_color()
             } else {
@@ -1861,6 +1967,7 @@ pub(super) fn footer(
                                             users.len(),
                                             |ui, range| {
                                                 for user in &users[range] {
+                            c.view.seen(ui.ctx(),user,3);
                                                     if ui
                                                         .selectable_label(false, c.name(user))
                                                         .clicked()
@@ -1969,6 +2076,7 @@ pub(super) fn footer(
                     users.len(),
                     |ui, range| {
                         for user in &users[range] {
+                            c.view.seen(ui.ctx(),user,3);
                             if ui.selectable_label(false, c.name(user)).clicked() {
                                 *action = Some(Action::Profile((*user).into()));
                                 ui.close()
@@ -2255,56 +2363,38 @@ impl App {
             .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .stick_to_bottom(true);
-        let anchor = if thread {
-            if changed && same && !layout.bottom {
-                layout.anchor.clone()
-            } else {
-                None
+        let changed=changed || (layout.viewport-height).abs()>0.5;
+        layout.viewport=height;
+        let opening=if thread{s.chat.thread_ui.opening}else{s.chat.just_opened || s.chat.anchor.is_some()};
+        let wait=(loading || failed && layout.rows.is_empty()) && opening;
+        let end=!thread && s.chat.go_end;
+        let jump=if thread{s.chat.thread_ui.jump.clone()}else{s.chat.extra.jump.clone()};
+        let saved=if thread{s.chat.thread_ui.resume.clone()}else{s.chat.anchor.clone()};
+        let resume=saved.as_ref().and_then(|(id,d)|layout.offset(id,*d));
+        if !same || changed || end || jump.is_some(){layout.pad=0.;}
+        let target=jump.as_ref().and_then(|id|layout.rows.iter().find(|r|&r.signature.0==id))
+            .or_else(||(opening && !wait && !end && resume.is_none() && jump.is_none()).then(||layout.rows.iter().find(|r|r.unread)).flatten());
+        if let Some(row)=target {
+            let top=row.y+row.h-row.inner_h-row.footer_h;
+            let y=(top-(height-row.inner_h).max(0.)*0.5).max(0.);
+            layout.pad=(y+height-layout.height).max(0.);
+            area=area.stick_to_bottom(false).vertical_scroll_offset(y);
+            if jump.is_some(){
+                if thread{s.chat.thread_ui.jump=None}else{s.chat.extra.jump=None}
+                s.chat.quotes.highlight=Some((row.signature.0.clone(),std::time::Instant::now()));
             }
-        } else {
-            s.chat.anchor.take().or_else(|| {
-                (changed && same && (!layout.bottom || s.chat.guard_read))
-                    .then(|| s.chat.last_visible.clone())
-                    .flatten()
-            })
-        };
-        let jump = if thread {
-            s.chat.thread_ui.jump.clone()
-        } else {
-            s.chat.extra.jump.clone()
-        };
-        if let Some(row) = jump
-            .as_ref()
-            .and_then(|id| layout.rows.iter().find(|r| &r.signature.0 == id))
-        {
-            let top = row.y + row.h - row.inner_h - row.footer_h;
-            let target = top - (height - row.inner_h).max(0.) * 0.5;
-            if height > 1. && width > 1. {
-                if thread {
-                    s.chat.thread_ui.jump = None;
-                } else {
-                    s.chat.extra.jump = None;
-                }
-            }
-            area = area
-                .stick_to_bottom(false)
-                .vertical_scroll_offset(target.clamp(0., (layout.height - height).max(0.)));
-            s.chat.quotes.highlight = Some((row.signature.0.clone(), std::time::Instant::now()));
-        } else if (!thread && (s.chat.just_opened || s.chat.go_end))
-            || thread && !same
-            || (changed && same && layout.bottom && anchor.is_none())
-        {
-            area = area.vertical_scroll_offset((layout.height - height).max(0.))
-        } else if let Some((id, d)) = anchor
-            && let Some(y) = layout.offset(&id, d)
-        {
-            area = area
-                .stick_to_bottom(false)
-                .vertical_scroll_offset(y.min((layout.height - height).max(0.)))
+        }else if end || !wait && opening && resume.is_none() || !same && resume.is_none() ||
+            changed && same && layout.bottom && resume.is_none() && (thread||!s.chat.guard_read) {
+            area=area.vertical_scroll_offset((layout.height-height).max(0.));
+        }else if let Some(y)=resume.or_else(||{
+            let point=if thread{&layout.anchor}else{&s.chat.last_visible};
+            point.as_ref().filter(|_|changed&&same).and_then(|(id,d)|layout.offset(id,*d))
+        }){
+            area=area.stick_to_bottom(false).vertical_scroll_offset(y.min((layout.height-height).max(0.)));
         }
-        if !thread {
-            s.chat.just_opened = false;
-            s.chat.go_end = false;
+        if !wait && !ui.ctx().will_discard(){
+            if thread{s.chat.thread_ui.opening=false;s.chat.thread_ui.resume=None;}
+            else{s.chat.just_opened=false;s.chat.anchor=None;s.chat.go_end=false;}
         }
         let mut latest = false;
         let mut navigate = None;
@@ -2312,8 +2402,32 @@ impl App {
         let mut in_view = Vec::new();
         let mut action = None;
         let mut retry = false;
+        let scope=Id::new((ui.ctx().viewport_id(),&s.chat.dm_scope,&s.chat.me.id,s.serial_session,key,thread));
+        let (pressed,down,released,point,esc,focus)=ui.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_down(),i.pointer.primary_released(),i.pointer.interact_pos(),i.key_pressed(Key::Escape),i.focused));
+        let popup=Popup::is_any_open(ui.ctx());
+        let mut span=layout.selection.take().filter(|v|v.scope==scope && !esc && (!pressed||popup));
+        if let Some(v)=span.as_mut(){
+            if changed && (!v.start.reconcile(&layout.rows)||!v.end.reconcile(&layout.rows)){
+                span=None;
+            }
+        }
+        if let Some(v)=span && v.start.row!=v.end.row && focus && !popup && !ui.ctx().wants_keyboard_input()
+            && ui.ctx().memory(|m|m.top_modal_layer().is_none()) && self.viewer.is_none(){
+            let copy=ui.input_mut(|i|{
+                let mut copy=false;
+                i.events.retain(|e|if matches!(e,Event::Copy){copy=true;false}else{true});
+                copy
+            });
+            if copy{ui.ctx().copy_text(v.text(&layout.rows));}
+        }
+        // egui otherwise re-applies bottom anchoring after the requested delta.
+        if span.is_some_and(|v|v.dragging) && down && !popup {
+            area=area.stick_to_bottom(false).animated(false);
+        }
+        let mut nearest=None;
+        let mut distance=f32::INFINITY;
         let out = area.show_viewport(ui, |ui, v| {
-            ui.set_height(layout.height);
+            ui.set_height(layout.height+layout.pad);
             let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
             let origin = ui.max_rect().min;
             let left = origin.x + margin(width);
@@ -2337,23 +2451,48 @@ impl App {
                     );
                 }
             }
-            for &y in &layout.deletions {
-                if y + 15. >= v.min.y && y - 15. <= v.max.y {
-                    ui.painter().text(
-                        pos2(mid, origin.y + y),
-                        Align2::CENTER_CENTER,
-                        t("(сообщение удалено)", "(message deleted)"),
-                        font(13.),
-                        dim_color(),
-                    );
+            let start = layout.deletions.partition_point(|d| d.y + d.h <= v.min.y);
+            for d in layout.deletions.iter().skip(start).take_while(|d| d.y < v.max.y) {
+                let info = s.chat.removals.find(&d.id);
+                let author = info.map_or("", |r| r.author.as_str());
+                let name = if author.is_empty() { String::new() } else if author == s.chat.me.id {
+                    t("Вы","You").into()
+                } else { s.chat.name(author) };
+                let x = lane_x(left, right, d.w, d.own, 0.);
+                let r = place(x, origin.y + d.y, d.w, d.h);
+                if !d.own && !author.is_empty() {
+                    let center = pos2(left + AVATAR, r.top() + AVATAR);
+                    if let Some(u) = s.chat.users.get(author) {
+                        self.media.face(ui, center, AVATAR, u, None)
+                    } else { avatar(ui, center, AVATAR, &name, author) }
                 }
+                if !classic {
+                    let fill = if d.own { outgoing() } else if IS_LIGHT.get() { surface_color() } else { Color32::from_rgb(34,46,63) };
+                    ui.painter().rect_filled(r, 12, fill);
+                }
+                let mut y = r.top() + 16.;
+                if d.header {
+                    truncated(ui, pos2(x + PAD,y), &name, semibold(13.), acc_color(), d.w - PAD*2.);
+                    y += 18.;
+                }
+                let time = ui.painter().text(pos2(r.right()-PAD,y + if d.split {16.} else {0.}),
+                    Align2::RIGHT_CENTER, stamp(d.at,false), font(12.),dim_color());
+                mark(ui, pos2(x+PAD+7.,y), "trash-2", 14., dim_color());
+                let end = if d.split { r.right()-PAD } else { time.left()-8. };
+                let caption = t("Сообщение удалено","Message deleted");
+                truncated(ui, pos2(x+PAD+21.,y), caption, font(13.),dim_color(),end-x-PAD-21.);
+                let mut hint = if name.is_empty() { caption.to_owned() } else { format!("{name} · {caption}") };
+                if let Some(p) = info.filter(|p| !p.actor.is_empty()) {
+                    hint.push_str(&format!("\n{} · {}",t("Удалил","Deleted by"),s.chat.name(&p.actor)));
+                }
+                ui.interact(r, Id::new(("removed",key,&d.id)), Sense::hover()).on_hover_text(hint);
             }
             let first = layout.rows.partition_point(|r| r.y + r.h <= v.min.y);
             visible = layout
                 .rows
                 .get(first)
                 .map(|r| (r.signature.0.clone(), v.min.y - r.y));
-            for row in layout.rows.iter().skip(first).take_while(|r| r.y < v.max.y) {
+            for (index,row) in layout.rows.iter().enumerate().skip(first).take_while(|(_,r)| r.y < v.max.y) {
                 let p = &posts[row.index];
                 let mut on_name = false;
                 let top = origin.y + row.y;
@@ -2382,14 +2521,14 @@ impl App {
                 }
                 if row.unread {
                     let at = pos2(mid, y + 12.);
-                    for line in [left..=mid - 74., mid + 74. ..=right] {
+                    for line in [left..=(mid - 103.).max(left), (mid + 103.).min(right)..=right] {
                         ui.painter()
                             .hline(line, at.y, Stroke::new(1_f32, line_color()));
                     }
                     ui.painter().text(
                         at,
                         Align2::CENTER_CENTER,
-                        t("Новые сообщения", "New messages"),
+                        t("Непрочитанные сообщения", "Unread messages"),
                         semibold(13.),
                         acc_color(),
                     );
@@ -2453,12 +2592,9 @@ impl App {
                 let w = body_w + 2. * PAD;
                 let highlight = highlight_strength(ui.ctx(), &s.chat, &p.id);
                 let pulse = highlight.map_or(0., |(_, v)| v);
-                let x = if own {
-                    right - w - pulse * 8.
-                } else {
-                    left + GUTTER + pulse * 8.
-                };
+                let x = lane_x(left, right, w, own, pulse);
                 let bubble = place(x, y, w, row.inner_h);
+                if ui.is_rect_visible(bubble)&&p.delete_at==0{s.chat.view.seen(ui.ctx(),&p.user_id,if thread{3}else{1})}
                 if ui.clip_rect().intersect(bubble).height() >= (row.inner_h * 0.5).min(42.) {
                     in_view.push(row.index);
                 }
@@ -2682,6 +2818,26 @@ impl App {
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                     let r =
                         message_label(&mut text_ui, Label::new(galley.clone()), base, &s.chat, p);
+                    if let Some(point)=point && !popup && ui.is_rect_visible(r.rect){
+                        let ch=galley.cursor_from_pos(point-r.rect.min).index;
+                        if pressed && r.is_pointer_button_down_on() && r.rect.contains(point){
+                            let start=PointInPost::new(index,row,ch);
+                            span=Some(Span{start,end:start,dragging:true,scope});
+                        }
+                        if let Some(v)=span {
+                            if v.dragging && (down||released){
+                                let gap=(point.y-point.y.clamp(r.rect.top(),r.rect.bottom())).abs();
+                                if gap<distance{
+                                    distance=gap;
+                                    nearest=Some(PointInPost::new(index,row,ch));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(range)=span.and_then(|v|v.range(index)){
+                        paint_span(&text_ui,r.rect,&galley,range);
+                    }
+
                     if s.isolated && ui.is_rect_visible(r.rect) {
                         qa_rect(
                             ui,
@@ -2872,8 +3028,20 @@ impl App {
                         t("Действия с сообщением", "Message actions"),
                     )
                 });
-                context.show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
-                open.show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
+                let selection=span.filter(|v|v.range(index).is_some()).map(|v|(v,layout.rows.as_slice()));
+                context.show(|ui| span_menu(ui, &s.chat, base, p, l, &mut action, &mut self.media,selection));
+                open.show(|ui| span_menu(ui, &s.chat, base, p, l, &mut action, &mut self.media,selection));
+            }
+            if let Some(pick)=&mut span && pick.dragging {
+                if let Some(end)=nearest && (down||released){pick.end=end}
+                if down && focus && !popup && let Some(point)=point{
+                    let delta=edge_scroll(bounds,point,ui.input(|i|i.stable_dt));
+                    if delta>0. && v.top()>0. || delta<0. && v.bottom()<layout.height {
+                        ui.scroll_with_delta_animation(vec2(0.,delta),egui::style::ScrollAnimation::none());
+                        ui.ctx().request_repaint();
+                    }
+                }else{pick.dragging=false;}
+                if released{ui.ctx().request_repaint();}
             }
             if v.height() >= 42. {
                 let (mentions, missed) = s.chat.navigator.counts();
@@ -2886,7 +3054,7 @@ impl App {
                         } else {
                             s.chat.extra.arrivals.len()
                         },
-                        v.max.y + 84. < layout.height || !thread && s.chat.extra.context,
+                        v.max.y + 12. < layout.height || if thread{s.chat.thread_ui.after}else{s.chat.extra.context},
                         t("К последнему сообщению", "Latest message"),
                     ),
                     (
@@ -2943,9 +3111,7 @@ impl App {
                         && show
                     {
                         if kind == 0 {
-                            if !thread && s.chat.extra.context {
-                                latest = true;
-                            }
+                            latest=true;
                             ui.scroll_to_rect(
                                 place(mid, origin.y + layout.height - 1., 1., 1.),
                                 Some(Align::Max),
@@ -2989,10 +3155,14 @@ impl App {
                 (bounds.right() - x - 72.).max(1.),
             );
         }
+        layout.selection=span.filter(|v|v.dragging||v.start.row!=v.end.row);
+        if latest && thread{
+            if let Some(id)=root.clone(){s.chat.thread_history.remove(&id);s.thread(id);s.chat.thread_ui.edge=0;s.chat.thread_ui.unread=0;}
+            return
+        }
         if latest {
-            let ch = s.chat.current.clone();
-            s.chat.desk.anchors.remove(&ch);
-            s.open(ch);
+            if !s.chat.extra.context{s.chat.go_end=true;ui.ctx().request_repaint();return}
+            s.latest_chat();
             return;
         }
         let ahead = !thread
@@ -3014,9 +3184,11 @@ impl App {
             && out.inner_rect.is_positive()
             && ui.is_visible()
             && !ui.ctx().will_discard();
-        if ahead {
+        if thread && !loading && !failed && s.chat.thread_ui.after && out.state.offset.y+out.inner_rect.height()+120.>=out.content_size.y{
+            s.next_replies();
+        }else if ahead {
             s.newer()
-        } else if !loading && (retry || prefetch) {
+        } else if !loading && !wait && (retry || prefetch) {
             if thread {
                 s.thread_page(true)
             } else {
@@ -3025,8 +3197,17 @@ impl App {
         }
         layout.bottom = out.state.offset.y + out.inner_rect.height() + 3. >= out.content_size.y;
         if thread {
+            if !wait && let Some(id)=&root {
+                if layout.bottom && !s.chat.thread_ui.after{s.chat.thread_history.remove(id);}
+                else if let Some((pid,d))=&visible && let Some(p)=s.chat.results.iter().find(|p|p.id==*pid){
+                    if s.chat.thread_history.len()>64{s.chat.thread_history.clear();}
+                    s.chat.thread_history.insert(id.clone(),(pid.clone(),*d,p.create_at));
+                }
+            }
             layout.anchor = visible
         } else {
+            s.chat.browsing=!wait && (!layout.bottom || s.chat.extra.context);
+            if layout.bottom && !s.chat.extra.context && !wait{s.chat.extra.arrivals.clear();}
             s.chat.last_visible = visible;
             if ui.input(|i| {
                 i.pointer
@@ -3051,7 +3232,7 @@ impl App {
             if let Some(root) = root {
                 thread_action(s, a, &root)
             } else {
-                self.focus = !matches!(a, Action::Thread(_));
+                self.focus = !matches!(a, Action::Thread(_) | Action::DragFiles(..));
                 handle(s, a)
             }
         }
@@ -3066,9 +3247,8 @@ impl App {
         let thread = !root.is_empty();
         // Measure the viewport *before* opening the bottom panel. Measuring inside
         // it uses the previous frame and can make the editor oscillate in height.
-        let available = inside
-            .as_ref()
-            .map_or_else(|| ctx.available_rect().height(), |ui| ui.available_height());
+        let zone=inside.as_ref().map_or_else(||ctx.available_rect(),|ui|ui.available_rect_before_wrap());
+        let available=zone.height();
         let history = if thread {
             194. + if s.chat.thread_ui.search { 62. } else { 0. }
         } else {
@@ -3099,20 +3279,9 @@ impl App {
             } else {
                 s.chat.desk.preview
             };
-            if !self.uploads.editing()
-                && ctx
-                    .pointer_latest_pos()
-                    .is_some_and(|p| p.x >= ui.max_rect().left() && p.x <= ui.max_rect().right())
-            {
-                for path in ctx.input(|i| {
-                    i.raw
-                        .dropped_files
-                        .iter()
-                        .filter_map(|f| f.path.clone())
-                        .collect::<Vec<_>>()
-                }) {
-                    s.attach_to(ch.clone(), path)
-                }
+            if valid && !self.uploads.editing() && self.viewer.is_none() && self.media.movie.is_none()
+                && ctx.memory(|m|m.top_modal_layer().is_none()) && !Popup::is_any_open(ctx){
+                super::transfer::incoming(ctx,s,&ch,zone);
             }
             // Transfers must not change the height of the bottom panel.
             let downloading = !thread && s.running("download");
@@ -4031,6 +4200,55 @@ mod tests {
         IS_LIGHT.set(false)
     }
     #[test]
+    fn post_selection_edge_scroll_across_virtualized_posts() {
+        for thread in [false,true] {
+            let ctx=Context::default();
+            let mut app=App::new(&ctx,false);
+            let c=&mut app.state.chat;
+            c.me.id="self".into();
+            c.current="a".into();
+            let rows=(1..81).map(|i|{
+                let mut p=post(i);
+                p.message=format!("Строка {i:03}. Пример сообщения");
+                if thread && i>1 {p.root_id="p1".into();}
+                p
+            }).collect::<Vec<_>>();
+            if thread{c.panel=Panel::Thread("p1".into());c.results=rows;}
+            else{c.feed.page(rows);c.go_end=true;}
+            let mut start=Pos2::ZERO;
+            let mut before=String::new();
+            for frame in 0..55{
+                let pos=if frame<6{start}else{pos2(start.x,9.)};
+                let mut events=vec![Event::PointerMoved(pos)];
+                if matches!(frame,5|52){events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed:frame==5,modifiers:Default::default()})}
+                if frame==54{events.push(Event::Copy)}
+                let out=ctx.run(RawInput{time:Some(frame as f64/60.),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(650.,310.))),events,..Default::default()},|ctx|{
+                    CentralPanel::default().show(ctx,|ui|app.feed_view(ui,thread));
+                });
+                let layout=if thread{&app.thread_layout}else{&app.layout};
+                if frame==3{
+                    for item in &out.shapes{
+                        if let Shape::Text(t)=&item.shape && t.galley.text().starts_with("Строка") && t.pos.y>start.y && t.pos.y<278.{
+                            start=t.pos+vec2(136.,8.);
+                        }
+                    }
+                    assert!(start.y>175.,"start {start:?}");
+                    before=if thread{layout.anchor.as_ref()}else{app.state.chat.last_visible.as_ref()}.unwrap().0.clone();
+                }
+                if frame==54{
+                    let span=layout.selection.unwrap();
+                    let text=span.text(&layout.rows);
+                    let after=if thread{layout.anchor.as_ref()}else{app.state.chat.last_visible.as_ref()}.unwrap();
+                    println!("thread={thread} before={before} after={} lines={}",after.0,text.lines().count());
+                    assert_ne!(before,after.0);
+                    assert!(text.lines().count()>=10);
+                    let copies=out.platform_output.commands.iter().filter_map(|cmd|if let egui::OutputCommand::CopyText(t)=cmd{Some(t)}else{None}).collect::<Vec<_>>();
+                    assert_eq!(copies,[&text]);
+                }
+            }
+        }
+    }
+    #[test]
     fn post_selection_survives_right_click() {
         let ctx = Context::default();
         let app = App::new(&ctx, false);
@@ -4205,6 +4423,74 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn position_open_unread_rendered(){
+        let ctx=Context::default();
+        let mut app=App::new(&ctx,false);
+        let draw=|a:&mut App,w:f32,h:f32,thread:bool|{
+            let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,w,h)),..Default::default()},|ctx|{
+                CentralPanel::default().show(ctx,|ui|a.feed_view(ui,thread));
+            });
+        };
+        for (i,n) in [1,10,100,1000,1500].into_iter().enumerate(){
+            let c=&mut app.state.chat;*c=Chat::default();c.current="a".into();c.me.id="me".into();c.epoch=10+i as u64;
+            c.channels.push(Channel{id:"a".into(),kind:["D","G","P","O","G"][i].into(),..Default::default()});
+            c.just_opened=true;c.extra.unread=post(40).create_at;c.loading=true;
+            c.feed.page((1..=35).map(post).collect());
+            draw(&mut app,710.,450.,false);
+            assert!(app.state.chat.just_opened);
+            let c=&mut app.state.chat;c.loading=false;c.feed.page((36..=40+n.min(1100)).map(post).collect());
+            draw(&mut app,710.,450.,false);draw(&mut app,710.,450.,false);
+            let (id,delta)=app.state.chat.last_visible.clone().unwrap();
+            let y=app.layout.offset(&id,delta).unwrap();
+            let row=app.layout.rows.iter().find(|r|r.unread).unwrap();
+            assert_eq!(row.signature.0,"p41");
+            let center=row.y+row.h-row.inner_h*0.5-row.footer_h-y;
+            assert!((center-app.layout.viewport*0.5).abs()<4.,"n={n} center={center} h={}",app.layout.viewport);
+            if n>1{
+                let c=&mut app.state.chat;
+                c.feed.posts[6].message="Переносы и изменения ".repeat(120);c.feed.posts[6].update_at+=1;c.feed.version+=1;
+                draw(&mut app,500.,400.,false);
+                assert_eq!(app.state.chat.last_visible.as_ref().unwrap().0,id);
+            }
+            app.state.chat.go_end=true;draw(&mut app,500.,400.,false);assert!(app.layout.bottom);
+        }
+        let c=&mut app.state.chat;c.panel=Panel::Thread("p1".into());c.thread_ui.opening=true;c.thread_ui.edge=post(38).create_at;
+        c.results=(2..90).map(|i|Post{root_id:"p1".into(),..post(i)}).collect();
+        draw(&mut app,360.,402.,true);
+        assert_eq!(app.thread_layout.rows.iter().find(|r|r.unread).unwrap().signature.0,"p39");
+        assert!(!app.thread_layout.bottom);
+    }
+    #[test]
+    fn deleted_marker_uses_message_lane_and_responsive_time() {
+        let ctx = Context::default();
+        let mut c = Chat::default();
+        c.me.id = "self".into();
+        for (i,author) in ["other","self",""].into_iter().enumerate() {
+            c.removals.record(matterflow::removals::Position {
+                id: i.to_string(), channel_id:"test".into(), author:author.into(), create_at:12,
+                ..Default::default()
+            });
+        }
+        let _ = ctx.run(Default::default(),|ctx|{
+            CentralPanel::default().show(ctx,|ui|{
+                for (width,classic,direct) in [(380.,false,false),(380.,true,true),(170.,false,true)] {
+                    let key=LayoutKey{classic,direct,..Default::default()};
+                    let mut layout=LayoutCache::default();
+                    for i in 0..3 {
+                        layout.push_removed(ui,&c,&key,width,&i.to_string(),100);
+                        let d=&layout.deletions[i];
+                        let x=lane_x(0.,width,d.w,d.own,0.);
+                        assert_eq!(d.own,i==1&&!classic);
+                        assert_eq!(d.header,i!=2&&(classic||!direct&&i==0));
+                        if d.own{assert_eq!(x+d.w,width)}else{assert_eq!(x,GUTTER)}
+                        assert_eq!(d.split,width<200.);
+                        if i>0{let prev=&layout.deletions[i-1];assert!(d.y>=prev.y+prev.h);}
+                    }
+                }
+            });
+        });
     }
     #[test]
     fn history_prefetch_uses_viewport_without_wheel_or_retry_loop() {

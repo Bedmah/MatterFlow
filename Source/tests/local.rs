@@ -170,7 +170,7 @@ async fn local_roundtrip() {
     );
     a.delete(&reply.id).await.unwrap();
     b.delete(&p.id).await.unwrap();
-    until(&mut rx, |e| matches!(e,Event::Deleted(_,id) if id==&p.id)).await;
+    until(&mut rx, |e| matches!(e,Event::Deleted(_,id) if id==&p.id)||matches!(e,Event::DeletedAt(pos) if pos.id==p.id)).await;
     assert!(
         !a.history(ch, None)
             .await

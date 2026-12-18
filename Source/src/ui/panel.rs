@@ -202,7 +202,7 @@ fn profile_copy_buttons() {
         }
     }
 }
-fn contact(ui: &mut Ui, label: &str, value: &str, l: Lang) {
+pub(super) fn contact(ui: &mut Ui, label: &str, value: &str, l: Lang) {
     contact_row(ui, label, value, l, None)
 }
 fn contact_row(
@@ -474,6 +474,10 @@ impl App {
                     || s.running("directory-files")
                     || s.chat.desk.search_at.is_some();
                 let loading_fields = s.running("profile-fields");
+                if matches!(panel,Panel::People|Panel::Search){ad::results(ui,s,&s.chat.query,&s.chat.found,pending||busy);}
+                let jira_rows = if let Panel::Profile(id) = &panel {
+                    s.chat.users.get(id).map(|u|self.dock.jira.linked(s,&u.username)).unwrap_or_default()
+                } else { &[] };
                 let c = &mut s.chat;
                 if matches!(panel, Panel::Search) {
                     let term = c.query.trim().to_lowercase();
@@ -504,17 +508,6 @@ impl App {
                                         .is_some_and(|u| u.matches_local(&term))
                             })
                             .peekable();
-                        if !pending
-                            && !busy
-                            && chats.peek().is_none()
-                            && c.found.is_empty()
-                            && c.extra.files.is_empty()
-                            && c.extra.directory.is_empty()
-                            && c.results.is_empty()
-                            && s.error.is_none()
-                        {
-                            kit::empty(ui, "search", t("Ничего не найдено", "No matches"));
-                        }
                         if chats.peek().is_some() {
                             kit::section(ui, t("Мои чаты", "My chats"));
                             for ch in chats.take(5) {
@@ -538,6 +531,7 @@ impl App {
                             kit::section(ui, t("Сотрудники", "People"));
                             for (i, u) in c.found.iter().take(5).enumerate() {
                                 let (r, b) = kit::line(ui, 54.);
+                                if ui.is_rect_visible(r){c.view.seen(ui.ctx(),&u.id,0)}
                                 self.media.face(
                                     ui,
                                     r.left_center() + vec2(24., 0.),
@@ -811,6 +805,7 @@ impl App {
                                     dm = Some(u.clone())
                                 }
                             });
+                            self.dock.jira.related(ui,jira_rows,&u.username,l,0.);
                             if loading_fields {
                                 ui.label(small(t("Загружаем сведения…", "Loading details…")));
                             }
@@ -866,6 +861,7 @@ impl App {
                                     Some((&mut self.media, &c.extra.emoji, &status.emoji)),
                                 );
                             }
+                            ad::organization(ui,&mut s.ad,c,u,l,&mut dm);
                             let contact_button = kit::command(
                                 ui,
                                 "copy",
@@ -1129,6 +1125,7 @@ impl App {
                             }
                             ui.push_id(&u.id, |ui| {
                                 let (r, row) = kit::line(ui, 48.);
+                                if !info && ui.is_rect_visible(r){c.view.seen(ui.ctx(),&u.id,0)}
                                 let row = row.interact(Sense::click_and_drag());
                                 if u.id != c.me.id {
                                     nav::Chats::person(&row, &owner, u);

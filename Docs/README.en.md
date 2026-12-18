@@ -6,9 +6,13 @@
 <p><strong>Mattermost and eXpress desktop client for Windows</strong></p>
 <p>Switch work accounts in tabs or move a conversation to a second monitor.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en.svg" alt="Download MatterFlow for Windows x64"></a></p>
+<p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="324" height="66" alt="Download 0.2.0 Beta — Current version for Windows x64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download 0.1.5 for YADRO — Approved for use at YADRO"></a>
+</p>
+<p><small>MatterFlow is independent. Approval at YADRO applies only to 0.1.5.</small></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Version 0.1.5 Beta" src="https://img.shields.io/badge/Version-0.1.5%20Beta-2264bd"></a>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Version 0.2.0 Beta" src="https://img.shields.io/badge/Version-0.2.0%20Beta-2264bd"></a>
 <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
@@ -37,19 +41,31 @@ The table describes Mattermost. [eXpress features](EXPRESS.md) depend on the web
 
 ## Installation
 
-1. [Download the Windows x64 installer](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) and run it under your Windows account. No administrator privileges are required.
+1. [Download the Windows x64 installer](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe) and run it under your Windows account. No administrator privileges are required.
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Services.
 
-**Updating.** Quit MatterFlow from the system tray and run the installer over the previous version. Local themes are stored separately. You can disable GitHub update checks in settings.
+**Manual update.** Version 0.1.5 will not prompt you to install 0.2.0. If the new version is permitted in your organization, quit MatterFlow from the tray and run the 0.2.0 installer over your existing installation. Local themes and settings are kept.
 
-**Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
+**Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SBOM.json)
 
-## Try in 0.1.5
+## Try in 0.2.0
 
-- Select part of a message and right-click to copy the selection or the whole message.
-- Enable mouse wheel zoom for photos under Convenience. By default, hold Ctrl while scrolling to zoom.
-- Turn off interface animations in Settings → General. MatterFlow also respects the Windows animation setting.
+- **Jira Data Center.** Connect a server under Services to see your issues, filter by several statuses and read comments. Select a Jira badge on an avatar or group conversations by issue in the Jira folder.
+- **Active Directory.** Find colleagues by name or login. Directory results appear alongside local and Mattermost matches. Jira and AD are optional and have no preset server.
+- **Files.** Drag a file onto a conversation. Hover over a folder to switch to it. Hold Shift to select the attachments of one post. The originals stay in the draft until you send it.
+- **Spelling.** Right-click an underlined word to choose a correction or add it to your personal dictionary. Russian and English spelling checks run locally.
+- **Chats.** Jump to the first unread post, return to where you were reading and see emoji in sidebar previews. A deleted post keeps its place when the original metadata is available.
+- **Setup.** Preview the theme, chat layout and notifications. Reopen the five-step wizard from Settings → Convenience.
+
+<details>
+<summary>Explore the new screens with sample data</summary>
+
+![Jira issues and status filters](screenshots/jira.png)
+
+[Quick setup](screenshots/setup.png) · [Employee search](screenshots/people.png) · [Spelling](screenshots/spelling.png) · [Drag to a chat](screenshots/drag.png)
+
+</details>
 
 <details>
 <summary>Chat settings and read indicators</summary>
@@ -63,6 +79,8 @@ In Mattermost, one check means the server accepted the message. Two checks in a 
 </details>
 
 ## Documentation in Russian
+
+[Jira](JIRA.md) · [Active Directory](AD.md) · [Network access and data storage](SECURITY-AD-JIRA.md)
 
 [Capabilities and limits](COMPATIBILITY_MATRIX.md) · [Deployment](DEPLOYMENT.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Build](BUILD.md) · [Performance testing](PERFORMANCE.md) · [Notices](THIRD_PARTY_NOTICES.md)
 

@@ -95,7 +95,7 @@ impl Style {
         }
     }
 }
-fn scope(s: &Controller, light: bool) -> String {
+pub(super) fn scope(s: &Controller, light: bool) -> String {
     format!("{}-{}-{}", s.slot, s.chat.dm_scope, light as u8)
 }
 macro_rules! masks {

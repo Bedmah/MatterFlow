@@ -89,12 +89,20 @@ impl FrameSet {
         }
     }
 }
+use matterflow::jira::{Attachment as JiraFile, Config as JiraConfig,ClientV2,Secret};
+struct Gallery{
+    cfg:JiraConfig,files:Vec<JiraFile>,thumbs:std::collections::HashMap<String,TextureHandle>,
+    raw:Option<Arc<Vec<u8>>>,notice:Option<(Instant,String)>,saving:bool,
+}
 enum Packet {
+    Original(String,Arc<Vec<u8>>),
+    Saved(Option<bool>),
     Image(String, Option<Vec<FrameData>>),
     Page(Option<(Vec<Photo>, Option<Cursor>, bool)>),
     Warm(String, Vec<u8>),
 }
 pub(super) struct Viewer {
+    jira:Option<Gallery>,
     epoch: (u64, u64),
     channel: String,
     root: Option<String>,
@@ -117,7 +125,7 @@ pub(super) struct Viewer {
     turn: u8,
     paused: bool,
     detached: bool,
-    full: bool,
+    pub(super) full: bool,
     focus: Option<Id>,
     idle: Instant,
     wheel: Option<Instant>,
@@ -183,6 +191,16 @@ impl Viewer {
             entries.retain(|p| known.insert(p.file.id.clone()));
         }
         let at = entries.iter().position(|v| v.file.id == *id)?;
+        Self::create(s,ctx,entries,at,root,cursor,None)
+    }
+    pub(super) fn jira(s:&Controller,ctx:&Context,cfg:JiraConfig,files:&[JiraFile],id:&str,thumbs:std::collections::HashMap<String,TextureHandle>)->Option<Self>{
+        let files=files.iter().filter(|f|f.image&&!f.url.is_empty()).cloned().collect::<Vec<_>>();
+        let at=files.iter().position(|f|f.id==id)?;
+        let entries=files.iter().enumerate().map(|(order,f)|Photo{file:FileInfo{id:f.id.clone(),name:f.name.clone(),size:f.size as i64,..Default::default()},post:String::new(),author:String::new(),at:0,order}).collect();
+        Self::create(s,ctx,entries,at,None,None,Some(Gallery{cfg,files,thumbs,raw:None,notice:None,saving:false}))
+    }
+    fn create(s:&Controller,ctx:&Context,entries:Vec<Photo>,at:usize,root:Option<String>,cursor:Option<Cursor>,jira:Option<Gallery>)->Option<Self>{
+        let c=&s.chat;
         let (tx, rx) = mpsc::channel(5);
         let now = Instant::now();
         let focus = ctx.memory(|m| m.focused());
@@ -195,7 +213,7 @@ impl Viewer {
             root,
             cursor,
             auto: true,
-            more: true,
+            more: jira.is_none(),jira,
             page_error: false,
             entries,
             at,
@@ -234,7 +252,8 @@ impl Viewer {
         for j in self.preload.drain(..).chain(self.job.take()) {
             j.abort()
         }
-        let Some(api) = s.api.clone() else { return };
+        let api=s.api.clone();
+        let jira=self.jira.as_mut().map(|j|{j.raw=None;(j.cfg.clone(),j.files[self.at].clone())});
         let tx = self.tx.clone();
         let ui = ctx.clone();
         let id = self.entries[self.at].file.id.clone();
@@ -248,7 +267,14 @@ impl Viewer {
             let key = MediaKey::Full(id.clone());
             let data = match data {
                 Some(bytes) => Some(bytes),
-                None => api.media(&key).await.ok(),
+                None=>if let Some((cfg,f))=jira {
+                    match Secret::load(&cfg).and_then(|sec|ClientV2::new(&cfg,&sec)){
+                        Ok(client)=>client.original(&f).await.ok().map(|data|{
+                            let _=tx.try_send(Packet::Original(id.clone(),Arc::new(data.clone())));data
+                        }),
+                        Err(_)=>None,
+                    }
+                }else if let Some(api)=api{api.media(&key).await.ok()}else{None},
             };
             static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = ONE.acquire().await.ok();
@@ -301,6 +327,11 @@ impl Viewer {
     fn poll(&mut self, s: &Controller, ctx: &Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message {
+                Packet::Original(id,data) if self.entries[self.at].file.id==id=>{if let Some(j)=&mut self.jira{j.raw=Some(data)}}
+                Packet::Saved(ok)=>if let Some(j)=&mut self.jira{
+                    j.saving=false;
+                    j.notice=ok.map(|ok|(Instant::now(),if ok{"Оригинал сохранён"}else{"Не удалось сохранить. Выберите новое имя файла"}.into()))
+                },
                 Packet::Image(id, frames) if id == self.entries[self.at].file.id => {
                     self.job = None;
                     self.failed = frames.is_none();
@@ -310,7 +341,7 @@ impl Viewer {
                         frames,
                         textures: vec![],
                     });
-                    if !self.failed {
+                    if !self.failed && self.jira.is_none() {
                         for index in [self.at.wrapping_sub(1), self.at + 1] {
                             let Some(f) = self.entries.get(index).map(|e| &e.file) else {
                                 continue;
@@ -377,6 +408,17 @@ impl Viewer {
             })
     }
 
+    pub(super) fn jira_frame(&mut self,ctx:&Context,s:&mut Controller,m:&mut media::Media,l:Lang,wheel:bool)->bool{
+        self.poll(s,ctx);
+        Modal::new(Id::new("jira-photo")).backdrop_color(Color32::from_black_alpha(240)).frame(Frame::NONE).show(ctx,|ui|{
+            let size=ctx.content_rect().size();ui.set_max_size(size);ui.set_min_size(size);self.show(ui,s,m,l,wheel)
+        });
+        if self.closing.is_some_and(|t|ctx.style().animation_time<=0.||t.elapsed()>=Duration::from_millis(120)){
+            if let Some(id)=self.focus{ctx.memory_mut(|m|m.request_focus(id))}
+            return false
+        }
+        true
+    }
     fn show(
         &mut self,
         ui: &mut Ui,
@@ -529,6 +571,10 @@ impl Viewer {
             );
             let center = canvas.center() + self.pan;
             let image = Rect::from_center_size(center, rotate(size, self.turn).abs() * scale);
+            if self.jira.is_none() && !popup && self.zoom<=1. && super::transfer::begins(&r,image)
+                && ctx.input(|i|i.pointer.press_origin().is_some_and(|p|image.contains(p)&&canvas.contains(p))){
+                super::relay::begin(s,vec![f.clone()],&ctx);
+            }
             if !popup && r.clicked_by(PointerButton::Primary) && !image.contains(pointer) {
                 close = true;
                 if self.full {
@@ -566,7 +612,8 @@ impl Viewer {
                 Spinner::new(),
             );
         }
-        let saved = s.chat.downloads.get(&f.id).is_some();
+        let jira=self.jira.is_some();
+        let saved = !jira && s.chat.downloads.get(&f.id).is_some();
         let menu = |ui: &mut Ui| {
             if saved && ui.button(t("Открыть папку", "Show in folder")).clicked() {
                 reveal = true;
@@ -590,6 +637,7 @@ impl Viewer {
                     &mut detach,
                 ),
             ] {
+                if jira && (item==t("К сообщению","Go to message")||item==t("Отдельное окно","Separate window")){continue}
                 if ui.button(item).clicked() {
                     *action = true;
                     ui.close()
@@ -605,7 +653,12 @@ impl Viewer {
                 105.
             };
             let room = (top.width() - controls - 12.).max(40.);
-            let meta = format!(
+            let meta = if jira {
+                let mut meta=format!("Jira  ·  {}×{}",size.x as u32,size.y as u32);
+                let bytes=self.jira.as_ref().and_then(|j|j.raw.as_ref()).map_or(f.size.max(0) as usize,|bytes|bytes.len());
+                if bytes>0{meta.push_str(&format!("  ·  {} KiB",bytes.div_ceil(1024)))}
+                meta
+            }else{format!(
                 "{}  ·  {}  ·  {} {}  ·  {}×{}  ·  {} KiB",
                 if saved {
                     t("Скачано", "Downloaded")
@@ -618,7 +671,7 @@ impl Viewer {
                 size.x as u32,
                 size.y as u32,
                 f.size.max(0) / 1024
-            );
+            )};
             truncated(
                 ui,
                 top.left_top() + vec2(0., 11.),
@@ -657,7 +710,7 @@ impl Viewer {
                     close |= tool(ui, "x", t("Закрыть · Esc", "Close · Esc"), 31.).clicked();
                     let more = tool(ui, "ellipsis", t("Действия", "Actions"), 29.);
                     Popup::menu(&more).show(|ui| {
-                        if ui.button(t("К сообщению", "Go to message")).clicked() {
+                        if !jira && ui.button(t("К сообщению", "Go to message")).clicked() {
                             self.jump = true;
                             ui.close()
                         }
@@ -665,7 +718,7 @@ impl Viewer {
                             rotate_it = true;
                             ui.close()
                         }
-                        if ui
+                        if !jira && ui
                             .button(t("Отделить / вернуть", "Detach / merge"))
                             .clicked()
                         {
@@ -793,7 +846,7 @@ impl Viewer {
                 let b = ui.interact(box_, ui.id().with(("thumb", k)), Sense::click());
                 ui.painter().rect_filled(box_, 6, Color32::from_gray(44));
                 if let Some((id, d)) =
-                    m.texture(&ctx, MediaKey::Thumbnail(self.entries[k].file.id.clone()))
+                    if let Some(j)=&self.jira{j.thumbs.get(&self.entries[k].file.id).map(|tex|(tex.id(),tex.size_vec2()))}else{m.texture(&ctx, MediaKey::Thumbnail(self.entries[k].file.id.clone()))}
                 {
                     let part = d.min_elem();
                     let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(part / d.x, part / d.y));
@@ -860,9 +913,20 @@ impl Viewer {
         if reveal {
             s.reveal(&f.id)
         }
-        if save {
-            s.download(f.clone())
-        }
+        if let Some(j)=&mut self.jira{
+            if save && !j.saving && self.picture.is_some() && let Some(data)=j.raw.clone(){
+                j.saving=true;
+                let tx=self.tx.clone();let ui=ctx.clone();let name=matterflow::files::safe_name(&f.name);
+                s.rt.spawn_blocking(move||{
+                    let ok=rfd::FileDialog::new().set_file_name(name).save_file().map(|p|matterflow::files::save(&p,&data).is_ok());
+                    let _=tx.blocking_send(Packet::Saved(ok));ui.request_repaint()
+                });
+            }
+            if let Some((time,text))=&j.notice && time.elapsed()<Duration::from_secs(3){
+                ui.painter().text(canvas.center_top()+vec2(0.,24.),Align2::CENTER_CENTER,text,font(16.),Color32::WHITE);
+                ctx.request_repaint_after(Duration::from_secs(3).saturating_sub(time.elapsed()));
+            }
+        }else if save{s.download(f.clone())}
         if copy && let Some(pic) = &self.picture {
             ctx.copy_image((**pic.current()).clone());
         }

@@ -128,6 +128,21 @@ pub(super) fn mark(ui: &Ui, at: Pos2, name: &str, size: f32, color: Color32) {
     if !ui.clip_rect().expand(size).contains(at) {
         return;
     }
+    if name == "service-plug" {
+        let scale = size / 24.;
+        let pos = |x: f32, y: f32| at + vec2(x - 12., y - 12.) * scale;
+        let pen = Stroke::new(1.95 * scale, color);
+        let painter = ui.painter();
+        for x in [8., 16.] {
+            painter.line_segment([pos(x, 2.), pos(x, 8.)], pen);
+        }
+        painter.line_segment([pos(4., 8.), pos(20., 8.)], pen);
+        painter.add(Shape::line(vec![pos(6., 8.), pos(6., 13.), pos(6.6, 15.),
+            pos(8., 16.4), pos(10., 17.), pos(14., 17.), pos(16., 16.4),
+            pos(17.4, 15.), pos(18., 13.), pos(18., 8.)], pen));
+        painter.line_segment([pos(12., 17.), pos(12., 22.)], pen);
+        return;
+    }
     if name == "support" {
         let unit = size / 24.;
         let stroke = Stroke::new(unit * 1.95, color);

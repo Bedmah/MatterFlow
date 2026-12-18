@@ -618,7 +618,7 @@ impl Controller {
                 if c.desk.previews.len() >= 256 {
                     c.desk.previews.clear()
                 }
-                c.desk.previews.insert(id, p.map(|v| *v));
+                if !c.removals.contains(&id){c.desk.previews.insert(id, p.filter(|p|p.delete_at==0&&!c.removals.contains(&p.id)).map(|v| *v));}
             }
             WorkReply::History(ch, posts, id, delta) if ch == c.current => {
                 c.anchor = Some((id, delta));

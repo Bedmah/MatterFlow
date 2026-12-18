@@ -221,9 +221,9 @@ impl App {
                         if ui.add(button(t("EN", "RU"))).clicked() {
                             self.lang.0 = !lang.0
                         }
-                        let settings = tool(ui, "settings", t("Настройки", "Settings"), 36.);
+                        let settings = tool(ui, "settings", t("Настройки MatterFlow", "MatterFlow settings"), 36.);
                         qa_rect(ui, &self.state, "qa_settings", settings.rect);
-                        if settings.on_hover_text(t("Настройки", "Settings")).clicked() {
+                        if settings.clicked() {
                             self.state.collection(Panel::Settings)
                         }
                         let (rect, r) = ui.allocate_exact_size(Vec2::splat(36.), Sense::click());
@@ -251,7 +251,7 @@ impl App {
                     });
                 });
             if self.state.chat.desk.page != Shelf::Discussion
-                && (!panel || w > 1060. || self.state.chat.lookup.active)
+                && (!panel || w > 1060. || self.state.chat.lookup.active || self.state.relay.drag.is_some())
             {
                 self.sidebar(ctx, w);
             }
@@ -352,6 +352,10 @@ impl App {
                         .active()
                         .and_then(|ch| ch.peer(&chat.me.id))
                         .and_then(|id| chat.users.get(id));
+                    let jira_w = if contact.is_some_and(|u| !self.dock.jira.linked(&self.state,&u.username).is_empty()) {
+                        if width>235. { 124. } else { 30. }
+                    } else { 0. };
+                    let width = (width-if jira_w>0. {jira_w+gap} else {0.}).max(1.);
                     let note = contact
                         .filter(|_| matterflow::status::enabled(&chat.extra.cfg))
                         .and_then(|u| matterflow::status::Status::read(u, jiff::Timestamp::now()))
@@ -464,6 +468,9 @@ impl App {
                         dim_color(),
                         width - 15.,
                     );
+                    if jira_w > 0. && let Some(u) = contact {
+                        self.dock.jira.related(ui,self.dock.jira.linked(&self.state,&u.username),&u.username,lang,jira_w);
+                    }
                     if head.on_hover_cursor(CursorIcon::PointingHand).clicked()
                         && let Some(c) = chat.active()
                     {
@@ -605,6 +612,7 @@ impl App {
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
+        let mut carry=s.relay.drag.take();
         list_panel("sidebar", self.dock.cfg.list_width, w, true)
             .show_separator_line(false)
             .resizable(false)
@@ -802,8 +810,9 @@ impl App {
                 push(None, remaining, false);
                 let row = if self.dock.cfg.compact_rows { 32. } else { 38. };
                 ui.spacing_mut().item_spacing.y = 1.;
-                ScrollArea::vertical()
-                    .id_salt(("side", &c.team))
+                let mut area=ScrollArea::vertical().id_salt(("side", &c.team));
+                if let Some(d)=&mut carry{area=d.scroll_area(ui,area,ui.make_persistent_id(Id::new(("side",&c.team))));}
+                area
                     .auto_shrink([false, false])
                     .show_rows(ui, row, rows.len(), |ui, range| {
                         for i in range {
@@ -907,6 +916,9 @@ impl App {
                                 } else {
                                     txt_color()
                                 };
+                                if let Some(user) = peer.and_then(|id|c.users.get(id)) {
+                                    self.dock.jira.avatar_button(ui,s,user,center,14.,l);
+                                }
                                 super::status::name(
                                     ui,
                                     &mut self.media,
@@ -967,7 +979,8 @@ impl App {
                                         if muted { dim_color() } else { acc_color() },
                                     );
                                 }
-                                if r.clicked() {
+                                if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
+                                if r.clicked() && carry.is_none() {
                                     if let Some(uid) = peer
                                         && r.interact_pointer_pos().is_some_and(|p| p.x < x + 36.)
                                     {
@@ -1196,6 +1209,7 @@ impl App {
                     s.command(cmd)
                 }
             });
+        s.relay.drag=carry;
     }
 }
 pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &Channel) -> bool {
