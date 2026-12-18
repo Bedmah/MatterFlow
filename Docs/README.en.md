@@ -6,13 +6,12 @@
 <p><strong>Mattermost and eXpress desktop client for Windows</strong></p>
 <p>Switch work accounts in tabs or move a conversation to a second monitor.</p>
 
-<p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="324" height="66" alt="Download current version · 0.2.0 Beta"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download corporate version · 0.1.5 Beta"></a>
-</p>
-<p><small>For use on corporate devices, choose the version approved by your organization.</small></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Version 0.2.0 Beta" src="https://img.shields.io/badge/Version-0.2.0%20Beta-2264bd"></a>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="216" height="40" alt="Download 0.2.0 Alpha"></a><br>
+<small>Experimental build for testing. Manual installation only.</small></p>
+
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Version 0.1.5 Beta" src="https://img.shields.io/badge/Version-0.1.5%20Beta-2264bd"></a>
 <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
@@ -41,15 +40,15 @@ The table describes Mattermost. [eXpress features](EXPRESS.md) depend on the web
 
 ## Installation
 
-1. [Download the Windows x64 installer](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe) and run it under your Windows account. No administrator privileges are required.
+1. [Download the Windows x64 installer](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) and run it under your Windows account. No administrator privileges are required.
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Services.
 
-**Manual update.** Version 0.1.5 will not prompt you to install 0.2.0. If the new version is permitted in your organization, quit MatterFlow from the tray and run the 0.2.0 installer over your existing installation. Local themes and settings are kept.
+**Update channel.** The built-in updater tracks Beta releases. To try [0.2.0 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0), exit MatterFlow from the tray and run the Alpha installer manually.
 
-**Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SBOM.json)
+**Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
 
-## Try in 0.2.0
+## Try in 0.2.0 Alpha
 
 - **Jira Data Center.** Connect a server under Services to see your issues, filter by several statuses and read comments. Select a Jira badge on an avatar or group conversations by issue in the Jira folder.
 - **Active Directory.** Find colleagues by name or login. Directory results appear alongside local and Mattermost matches. Jira and AD are optional and have no preset server.

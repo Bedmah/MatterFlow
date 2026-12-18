@@ -6,13 +6,12 @@
 <p><strong>Клиент Mattermost и eXpress для Windows</strong></p>
 <p>Переключайтесь между рабочими аккаунтами во вкладках<br>или откройте два чата рядом на разных мониторах.</p>
 
-<p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="324" height="66" alt="Скачать актуальную версию · 0.2.0 Beta"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать корпоративную версию · 0.1.5 Beta"></a>
-</p>
-<p><small>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</small></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать MatterFlow 0.1.5 Beta · Windows x64"></a></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0"><img alt="Версия 0.2.0 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.2.0%20Beta-2264bd"></a>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="216" height="40" alt="Скачать 0.2.0 Alpha"></a><br>
+<small>Экспериментальная сборка для тестирования. Устанавливается вручную.</small></p>
+
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Версия 0.1.5 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.1.5%20Beta-2264bd"></a>
 <img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
@@ -41,15 +40,15 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ## Установка
 
-1. [Скачайте установщик для Windows x64](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe) и запустите его под своей учётной записью. Права администратора не нужны.
+1. [Скачайте установщик для Windows x64](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) и запустите его под своей учётной записью. Права администратора не нужны.
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Сервисы».
 
-**Ручное обновление.** Клиент 0.1.5 не предложит установить 0.2.0. Если в вашей организации разрешена новая версия, закройте MatterFlow через трей и запустите установщик 0.2.0 поверх предыдущей версии. Настройки и локальные пакеты оформления сохраняются.
+**Канал обновлений.** Встроенная проверка предлагает только выпуски Beta. Чтобы попробовать [0.2.0 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0), закройте MatterFlow через трей и запустите установщик Alpha вручную.
 
-**Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/SBOM.json)
+**Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
 
-## Что попробовать в 0.2.0
+## Что попробовать в 0.2.0 Alpha
 
 - **Jira Data Center.** Добавьте сервер в «Сервисах». Выберите сразу несколько статусов, откройте заявку и прочитайте комментарии. В чатах нажмите на значок Jira на аватарке или сгруппируйте переписки по заявкам в папке Jira.
 - **Active Directory.** Ищите сотрудников по имени и логину. Совпадения из каталога добавляются к локальным результатам и ответам Mattermost. Jira и AD подключаются по желанию. Адреса серверов заранее не заданы.

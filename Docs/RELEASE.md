@@ -1,8 +1,10 @@
+## MatterFlow 0.2.0 Alpha
+
 **[Скачать MatterFlow-0.2.0-Setup-x64.exe](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe)**
 
 Для Windows x64. Права администратора не нужны. Установщик и приложение без цифровой подписи.
 
-**Обновление вручную.** Версия 0.1.5 не предложит установить этот выпуск. Если вам нужна версия, согласованная для использования в YADRO, оставайтесь на [0.1.5](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe). Согласование на 0.2.0 не распространяется. MatterFlow — независимый проект.
+**Экспериментальная сборка для тестирования.** Устанавливается вручную. Встроенная проверка обновлений остаётся на [0.1.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5).
 
 ### Заявки Jira и поиск сотрудников
 
