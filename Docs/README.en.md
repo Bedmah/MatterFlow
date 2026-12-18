@@ -8,7 +8,7 @@
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="216" height="40" alt="Download 0.2.0 Alpha"></a><br>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="174" height="30" alt="Download 0.2.0 Alpha"></a><br>
 <small>Experimental build for testing. Manual installation only.</small></p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Version 0.1.5 Beta" src="https://img.shields.io/badge/Version-0.1.5%20Beta-2264bd"></a>

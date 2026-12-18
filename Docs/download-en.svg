@@ -1,5 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="216" height="40" viewBox="0 0 216 40" role="img" aria-label="Download 0.2.0 Alpha">
-  <rect x=".5" y=".5" width="215" height="39" rx="9" fill="#25364D" stroke="#647A98"/>
-  <path d="M22 12v11m-5-5 5 5 5-5m-12 6v3h14v-3" fill="none" stroke="#C9DDF7" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-  <text x="121" y="25" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#F4F8FF">Download 0.2.0 Alpha</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="174" height="30" viewBox="0 0 174 30" role="img" aria-label="Download 0.2.0 Alpha">
+  <style>
+    rect { fill: #f6f8fa; stroke: #d1d9e0 }
+    text { fill: #59636e }
+    path { stroke: #59636e }
+    @media (prefers-color-scheme: dark) {
+      rect { fill: #161b22; stroke: #30363d }
+      text { fill: #a4adb8 }
+      path { stroke: #a4adb8 }
+    }
+  </style>
+  <rect x=".5" y=".5" width="173" height="29" rx="6"/>
+  <path d="M17 9v8m-3-3 3 3 3-3m-8 4v2h10v-2" fill="none" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="96" y="19.3" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-size="12">Download 0.2.0 Alpha</text>
 </svg>
