@@ -15,6 +15,16 @@ use zeroize::Zeroizing;
 mod oauth;
 #[path = "service.rs"]
 mod service;
+
+#[derive(Default)]
+pub struct ChannelRoster {
+    pub users: Vec<User>,
+    pub admins: std::collections::HashSet<String>,
+    pub page: usize,
+    pub more: bool,
+    pub incomplete: bool,
+}
+
 #[derive(Default)]
 pub struct WindowPage {
     pub posts: Vec<Post>,

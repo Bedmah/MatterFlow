@@ -435,6 +435,119 @@ pub(super) fn render(text: &str, width: f32) -> Body {
         icons,
     }
 }
+pub(super) fn channel_text(
+    ui: &mut Ui,
+    text: &str,
+    m: &mut media::Media,
+    list: &[Emoji],
+) -> Option<String> {
+    let b = render(text.trim(), ui.available_width()).scaled(14);
+    let r = ui.add(
+        Label::new(b.job.clone())
+            .wrap()
+            .selectable(false)
+            .sense(Sense::click()),
+    );
+    paint(ui, &r, &b, m, list);
+    channel_link(ui, &r, &b)
+}
+
+// The title and subtitle share one click target. Only actual, visible link glyphs
+// should override the normal action of opening channel information.
+fn channel_link(ui: &Ui, r: &Response, body: &Body) -> Option<String> {
+    if body.links.is_empty() {
+        return None;
+    }
+    let pos = r.hover_pos()?;
+    if !r.rect.contains(pos) {
+        return None;
+    }
+    let layout = ui.fonts_mut(|f| f.layout_job(body.job.clone()));
+    let mut offset = 0;
+    for row in &layout.rows {
+        let local = pos - r.rect.min - row.pos.to_vec2();
+        if local.y >= 0. && local.y < row.size.y {
+            let i = row
+                .glyphs
+                .iter()
+                .position(|g| g.logical_rect().x_range().contains(local.x))?;
+            if layout.elided && i + 1 == row.glyphs.len() {
+                return None;
+            }
+            let (_, url) = body
+                .links
+                .iter()
+                .find(|(range, _)| range.contains(&(offset + i)))?;
+            r.clone()
+                .on_hover_text(url)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            return r.clicked().then(|| url.clone());
+        }
+        offset += row.char_count_including_newline();
+    }
+    None
+}
+
+pub(super) fn channel_header(
+    ui: &Ui,
+    head: &Response,
+    text: &str,
+    width: f32,
+    m: &mut media::Media,
+    list: &[Emoji],
+) -> Option<String> {
+    if width < 8. {
+        return None;
+    }
+    // Keep only the current heading in RAM. The same layout is reused while the feed scrolls.
+    let slot = head.id.with("channel-heading");
+    let key = Id::new((
+        text,
+        width.to_bits(),
+        txt_color(),
+        dim_color(),
+        acc_color(),
+        ui.ctx().pixels_per_point().to_bits(),
+    ));
+    type Cached = (Id, std::sync::Arc<Body>);
+    let cached = ui.data(|d| d.get_temp::<Cached>(slot));
+    let b = if let Some((old, b)) = cached
+        && key == old
+    {
+        b
+    } else {
+        let mut b = render(text.trim(), width).scaled(13);
+        b.job.wrap.max_rows = 1;
+        b.job.wrap.break_anywhere = true;
+        b.job.break_on_newline = false;
+        for section in &mut b.job.sections {
+            if section.format.color == txt_color() {
+                section.format.color = dim_color()
+            }
+        }
+        let galley = ui.fonts_mut(|f| f.layout_job(b.job.clone()));
+        b.icons.retain(|(i, _)| {
+            galley
+                .rows
+                .first()
+                .is_some_and(|row| *i + usize::from(galley.elided) < row.glyphs.len())
+        });
+        let b = std::sync::Arc::new(b);
+        ui.data_mut(|d| d.insert_temp(slot, (key, b.clone())));
+        b
+    };
+    let galley = ui.fonts_mut(|f| f.layout_job(b.job.clone()));
+    let mut r = head.clone();
+    r.rect = Rect::from_min_size(
+        head.rect.left_top() + vec2(15., 34. - galley.size().y * 0.5),
+        galley.size(),
+    );
+    ui.painter()
+        .with_clip_rect(head.rect)
+        .galley(r.rect.min, galley, dim_color());
+    paint(ui, &r, &b, m, list);
+    channel_link(ui, &r, &b)
+}
 pub(super) fn preview(ui: &mut Ui, body: &str, m: &mut media::Media, list: &[Emoji]) {
     let b = render(body, ui.available_width());
     let r = ui.add(Label::new(b.job.clone()).wrap().selectable(false));
@@ -599,5 +712,99 @@ mod tests {
         assert_eq!(r.icons[0].1, "🚀");
         assert!(!safe("file:///C:/test"));
         assert!(!safe("https://x@evil.com"))
+    }
+}
+
+#[test]
+fn channel21_markdown_clicks_and_safe_targets() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, false);
+    let text =
+        "Инструкция [по настройке](https://example.test/a) и [подробнее](https://example.test/b)";
+    let mut target = None;
+    let mut click = None;
+    for pressed in [None, None, Some(true), Some(false)] {
+        let mut raw = RawInput {
+            screen_rect: Some(place(0., 0., 240., 340.)),
+            ..Default::default()
+        };
+        if let Some(pressed) = pressed {
+            let pos = target.unwrap();
+            raw.events = vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+        }
+        let out = ctx.run(raw, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.set_width(158.);
+                click = channel_text(ui, text, &mut app.media, &[]);
+            });
+        });
+        if target.is_none() {
+            for shape in out.shapes {
+                if let Shape::Text(t) = shape.shape {
+                    assert!(!t.galley.text().contains("https://"));
+                    assert!(t.galley.rows.len() > 1);
+                    let row = t.galley.rows.last().unwrap();
+                    target = Some(t.pos + row.rect().center().to_vec2());
+                }
+            }
+        }
+    }
+    assert_eq!(click.as_deref(), Some("https://example.test/b"));
+    assert!(
+        render(
+            "[путь](file:///a) [скрипт](javascript:alert) [логин](https://user@example.test)",
+            180.
+        )
+        .links
+        .is_empty()
+    );
+}
+
+#[test]
+fn channel21_compact_heading_link_only_on_label() {
+    let ctx = Context::default();
+    let mut media = media::Media::default();
+    let mut hit = None;
+    for (x, expected) in [(25., Some("https://example.test/a")), (212., None)] {
+        for pressed in [None, Some(true), Some(false)] {
+            let mut raw = RawInput {
+                screen_rect: Some(place(0., 0., 420., 130.)),
+                ..Default::default()
+            };
+            if let Some(pressed) = pressed {
+                let pos = pos2(x + 8., 42.);
+                raw.events = vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+            }
+            let _ = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let (_, head) = ui.allocate_exact_size(vec2(300., 47.), Sense::click());
+                    hit = channel_header(
+                        ui,
+                        &head,
+                        "[Справка](https://example.test/a) и текст",
+                        285.,
+                        &mut media,
+                        &[],
+                    );
+                });
+            });
+        }
+        assert_eq!(hit.as_deref(), expected);
     }
 }

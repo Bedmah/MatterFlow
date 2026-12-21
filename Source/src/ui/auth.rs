@@ -352,7 +352,7 @@ impl App {
             ui.painter().text(
                 bounds.center_bottom() - vec2(0., 23.),
                 Align2::CENTER_CENTER,
-                concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Beta"),
+                concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Alpha"),
                 font(12.),
                 dim_color(),
             );

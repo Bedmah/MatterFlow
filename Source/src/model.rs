@@ -213,6 +213,10 @@ pub fn short(id: &str) -> String {
 }
 #[derive(Deserialize, Default)]
 pub struct Membership {
+    #[serde(default)]
+    pub scheme_admin:bool,
+    #[serde(default)]
+    pub roles:String,
     pub channel_id: String,
     pub msg_count: i64,
     pub mention_count: i64,

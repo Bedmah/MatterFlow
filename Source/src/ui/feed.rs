@@ -32,7 +32,6 @@ pub(super) struct LayoutCache {
     height: f32,
     bottom: bool,
     viewport:f32,
-    pad:f32,
     anchor: Option<(String, f32)>,
 }
 struct Row {
@@ -875,9 +874,12 @@ pub(super) enum Action {
     GroupInfo(String),
     HoverName(String),
     Photo,
+    Portrait(String),
     Remind(String, Option<i64>),
     Tracked(String, String),
     Members,
+    AddPeople,
+    ReloadMembers,
     Pins,
     Open(String),
     Download(FileInfo),
@@ -886,6 +888,7 @@ pub(super) enum Action {
     Thread(String),
     Edit(String, String),
     Delete(String),
+    Forward(String),
     React(String, String, bool),
     Pick(String),
     QuickSettings,
@@ -901,6 +904,12 @@ pub(super) enum Action {
 pub(super) fn handle(s: &mut Controller, a: Action) {
     match a {
         Action::Photo => s.photo(),
+        Action::Portrait(user) => {
+            if matches!(&s.chat.panel,Panel::Profile(id) if *id==user){
+                s.chat.extra.viewer_thread=false;
+                s.chat.extra.viewer=Some((Vec::new(),0,1.));
+            }
+        }
         Action::Mention(name, direct) => s.follow_name(name, direct),
         Action::GroupInfo(name) => s.show_group(name, false),
         Action::HoverName(name) => s.hover_name(name),
@@ -936,6 +945,8 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
             s.thread(id)
         }
         Action::Members => s.members(true),
+        Action::ReloadMembers => s.members(false),
+        Action::AddPeople => s.chat.extra.invite = Some(Default::default()),
         Action::Pins => s.collection(Panel::Pinned),
         Action::Open(id) => s.open(id),
         Action::Download(f) => s.download(f),
@@ -962,6 +973,7 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
             }
         }
         Action::Delete(id) => s.chat.delete = Some(id),
+        Action::Forward(id) => s.chat.forward=Some((id,String::new())),
         Action::React(id, key, remove) => s.react(id, key, remove),
         Action::Profile(u) => s.profile(&u),
         Action::Pick(p) => {
@@ -1386,6 +1398,7 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                     Action::Call(Command::Pin(_, false)) => "pin-off",
                     Action::Edit(..) => "pencil",
                     Action::Delete(_) => "trash-2",
+                    Action::Forward(_) => "send",
                     _ => "bookmark",
                 };
                 let b = kit::command(ui, icon, title, matches!(&choice, Action::Delete(_)), false);
@@ -1430,6 +1443,9 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
             if !inline && !p.root_id.is_empty() {
                 item(t("К исходному", "Go to original"), Action::Jump(root(p)))
             }
+            if p.delete_at==0 && !p.id.is_empty() && c.channels.iter().any(|ch|ch.id==p.channel_id && matches!(ch.kind.as_str(),"G"|"O"|"P")){
+                item(t("Переслать","Forward"),Action::Forward(p.id.clone()))
+            }
             let saved = c.extra.pref("flagged_post", &p.id).is_some();
             item(
                 if saved {
@@ -1464,6 +1480,8 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                         Action::Edit(p.id.clone(), p.message.clone()),
                     );
                 }
+                }
+            if (p.user_id==c.me.id || c.moderate(&p.channel_id)) && !p.kind.starts_with("system_") && p.delete_at==0{
                 item(t("Удалить…", "Delete…"), Action::Delete(p.id.clone()))
             }
             if !p.id.is_empty()
@@ -2371,13 +2389,14 @@ impl App {
         let jump=if thread{s.chat.thread_ui.jump.clone()}else{s.chat.extra.jump.clone()};
         let saved=if thread{s.chat.thread_ui.resume.clone()}else{s.chat.anchor.clone()};
         let resume=saved.as_ref().and_then(|(id,d)|layout.offset(id,*d));
-        if !same || changed || end || jump.is_some(){layout.pad=0.;}
+        let inset=(height-layout.height).max(0.);
         let target=jump.as_ref().and_then(|id|layout.rows.iter().find(|r|&r.signature.0==id))
             .or_else(||(opening && !wait && !end && resume.is_none() && jump.is_none()).then(||layout.rows.iter().find(|r|r.unread)).flatten());
         if let Some(row)=target {
             let top=row.y+row.h-row.inner_h-row.footer_h;
             let y=(top-(height-row.inner_h).max(0.)*0.5).max(0.);
-            layout.pad=(y+height-layout.height).max(0.);
+            // Never extend the scroll range to center a post near the tail.
+            let y=y.min((layout.height-height).max(0.));
             area=area.stick_to_bottom(false).vertical_scroll_offset(y);
             if jump.is_some(){
                 if thread{s.chat.thread_ui.jump=None}else{s.chat.extra.jump=None}
@@ -2427,7 +2446,7 @@ impl App {
         let mut nearest=None;
         let mut distance=f32::INFINITY;
         let out = area.show_viewport(ui, |ui, v| {
-            ui.set_height(layout.height+layout.pad);
+            ui.set_height(layout.height.max(height));
             let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
             let origin = ui.max_rect().min;
             let left = origin.x + margin(width);
@@ -2451,6 +2470,7 @@ impl App {
                     );
                 }
             }
+            let origin = origin + vec2(0., inset);
             let start = layout.deletions.partition_point(|d| d.y + d.h <= v.min.y);
             for d in layout.deletions.iter().skip(start).take_while(|d| d.y < v.max.y) {
                 let info = s.chat.removals.find(&d.id);
@@ -3045,6 +3065,7 @@ impl App {
             }
             if v.height() >= 42. {
                 let (mentions, missed) = s.chat.navigator.counts();
+                let origin = origin - vec2(0., inset);
                 let mut y = origin.y + v.max.y - 31.;
                 for (kind, count, show, hint) in [
                     (
@@ -3568,7 +3589,7 @@ impl App {
                         |ui| {
                             editor::toggle(ui, id, lang);
                             if !expanded {
-                                let w = (ui.available_width() - 156.).max(60.);
+                                let w = (ui.available_width() - if downloading || saved.is_some(){156.}else{118.}).max(60.);
                                 result = Some(
                                     ui.allocate_ui_with_layout(
                                         vec2(w, 36.),
@@ -3730,55 +3751,20 @@ impl App {
                                         ui.close()
                                     }
                                 };
-                                let options = if downloading {
+                                if downloading {
                                     let pct = (s.saving.fraction() * 100.).round();
-                                    let button = tool(
-                                        ui,
-                                        "x",
-                                        &format!(
-                                            "{} · {pct}% · {}",
-                                            t("Скачивание", "Downloading"),
-                                            t("Отменить", "Cancel")
-                                        ),
-                                        36.,
-                                    );
+                                    let button = tool(ui,"x",&format!("{} · {pct}% · {}",t("Скачивание","Downloading"),t("Отменить","Cancel")),36.);
                                     ui.painter().circle_stroke(
                                         button.rect.center(),
                                         14.,
                                         Stroke::new(1.5_f32, acc_color()),
                                     );
-                                    button
+                                    transfer_clicked = button.clicked();
                                 } else if saved.is_some() {
-                                    tool(
-                                        ui,
-                                        "folder-open",
-                                        t("Скачано · Открыть папку", "Downloaded · Show in folder"),
-                                        36.,
-                                    )
-                                } else {
-                                    tool(
-                                        ui,
-                                        if scheduled && width > 295. {
-                                            "calendar-clock"
-                                        } else {
-                                            "ellipsis"
-                                        },
-                                        t("Время отправки и редактор", "Send options and editor"),
-                                        36.,
-                                    )
-                                };
-                                transfer_clicked =
-                                    (downloading || saved.is_some()) && options.clicked();
-                                let open = options.clicked() && !transfer_clicked
-                                    || r.secondary_clicked()
-                                    || options.secondary_clicked();
-                                Popup::menu(&options)
-                                    .open_memory(
-                                        (open || transfer_clicked)
-                                            .then_some(SetOpenCommand::Bool(open)),
-                                    )
-                                    .show(menu);
-                                r.on_hover_text(tip);
+                                    transfer_clicked = tool(ui,"folder-open",t("Скачано · Открыть папку", "Downloaded · Show in folder"),36.).clicked();
+                                }
+                                Popup::context_menu(&r).show(menu);
+                                r.on_hover_text(format!("{tip}\n{}",t("ПКМ · Запланировать и другие действия","Right-click · Schedule and more")));
                                 if width >= 285. {
                                     let face = tool(ui, "smile", t("Эмодзи", "Emoji"), 36.);
                                     if s.isolated {
@@ -4425,6 +4411,48 @@ mod tests {
         }
     }
     #[test]
+    fn beta21_send_context_only(){
+        let ctx=Context::default();
+        let mut app=App::new(&ctx,false);
+        app.state.chat.current="room".into();
+        *app.state.chat.drafts.text("room")="не отправлять".into();
+        let draw=|app:&mut App,events|{
+            let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,700.,550.)),events,..Default::default()},|ctx|app.composer(ctx));
+        };
+        for _ in 0..3{draw(&mut app,vec![])}
+        let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_send_room"))).unwrap().center();
+        for pressed in [true,false]{
+            draw(&mut app,vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Secondary,pressed,modifiers:Modifiers::NONE}]);
+        }
+        draw(&mut app,vec![]);
+        assert!(Popup::is_any_open(&ctx));
+        assert_eq!(app.state.chat.drafts.get("room"),"не отправлять");
+        assert!(app.state.chat.outbox.is_empty());
+    }
+    #[test]
+    fn beta21_short_chat_aligns_bottom(){
+        fn label_y(s:&Shape)->Option<f32>{
+            match s{
+                Shape::Text(t) if t.galley.text().contains("Добрый день!")=>Some(t.pos.y),
+                Shape::Vec(v)=>v.iter().find_map(label_y),
+                _=>None,
+            }
+        }
+        let ctx=Context::default();
+        let mut app=App::new(&ctx,false);
+        let c=&mut app.state.chat;c.current="a".into();c.me.id="self".into();
+        c.channels.push(Channel{id:"a".into(),kind:"D".into(),..Default::default()});
+        c.just_opened=true;
+        c.feed.page(vec![post(1)]);
+        for h in [450.,690.,350.] {
+            let frame=ctx.run(RawInput{screen_rect:Some(place(0.,0.,600.,h)),..Default::default()},|ctx|{
+                CentralPanel::default().show(ctx,|ui|app.feed_view(ui,false));
+            });
+            let y=frame.shapes.iter().find_map(|s|label_y(&s.shape)).unwrap();
+            assert!(y>h-125. && y<h-26.,"{h} {y}");
+        }
+    }
+    #[test]
     fn position_open_unread_rendered(){
         let ctx=Context::default();
         let mut app=App::new(&ctx,false);
@@ -4447,7 +4475,7 @@ mod tests {
             let row=app.layout.rows.iter().find(|r|r.unread).unwrap();
             assert_eq!(row.signature.0,"p41");
             let center=row.y+row.h-row.inner_h*0.5-row.footer_h-y;
-            assert!((center-app.layout.viewport*0.5).abs()<4.,"n={n} center={center} h={}",app.layout.viewport);
+            if n==1 { assert!(app.layout.bottom && center>app.layout.viewport*0.7); } else {assert!((center-app.layout.viewport*0.5).abs()<4.,"n={n} center={center} h={}",app.layout.viewport);}
             if n>1{
                 let c=&mut app.state.chat;
                 c.feed.posts[6].message="Переносы и изменения ".repeat(120);c.feed.posts[6].update_at+=1;c.feed.version+=1;

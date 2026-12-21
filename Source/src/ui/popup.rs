@@ -435,7 +435,10 @@ impl App {
                         }
                     });
                 });
+                ui.label(small(t("Категории","Categories")));
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x=2.;
+                    let cell=(ui.available_width()/9.-2.).clamp(16.,40.);
                     for (i, (symbol, label)) in [
                         ("grinning", t("Эмоции", "Smileys")),
                         ("wave", t("Люди", "People")),
@@ -450,16 +453,18 @@ impl App {
                     .iter()
                     .enumerate()
                     {
-                        let (r, out) = ui.allocate_exact_size(vec2(38., 32.), Sense::click());
+                        let (r, out) = ui.allocate_exact_size(vec2(cell, 28.), Sense::click());
                         if out.hovered() || ex.picker_group == i + 3 {
                             ui.painter().rect_filled(r, 8, selected_color());
                         }
-                        draw_glyph(ui, &mut self.media, &[], symbol, r.center(), 18.);
+                        draw_glyph(ui, &mut self.media, &[], symbol, r.center(), 15.);
+                        if ex.picker_group==i+3 {ui.painter().rect_filled(Rect::from_center_size(r.center_bottom()-vec2(0.,1.),vec2(cell*0.6,2.)),1,acc_color());}
                         if out.on_hover_text(*label).clicked() {
                             ex.picker_group = i + 3;
                         }
                     }
                 });
+                ui.separator();
                 let query = ex.picker_query.trim_matches(':').to_lowercase();
                 let desk = &mut s.chat.desk;
                 if query != desk.emoji_term {

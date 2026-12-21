@@ -170,6 +170,14 @@ impl Viewer {
     fn open(s: &Controller, ctx: &Context) -> Option<Self> {
         let c = &s.chat;
         let (files, i, _) = c.extra.viewer.as_ref()?;
+        // An empty gallery is reserved for the currently open profile.
+        if files.is_empty() {
+            let Panel::Profile(uid)=&c.panel else{return None};
+            let u=c.users.get(uid)?;
+            let photo=Photo{file:FileInfo{name:u.title(),..Default::default()},post:String::new(),
+                author:u.id.clone(),at:u.last_picture_update,order:0};
+            return Self::create(s,ctx,vec![photo],0,None,None,None)
+        }
         let id = &files.get(*i)?.id;
         let root = match &c.panel {
             Panel::Thread(r) if c.extra.viewer_thread => Some(r.clone()),
@@ -213,7 +221,7 @@ impl Viewer {
             root,
             cursor,
             auto: true,
-            more: jira.is_none(),jira,
+            more: jira.is_none() && !entries[at].file.id.is_empty(),jira,
             page_error: false,
             entries,
             at,
@@ -257,6 +265,7 @@ impl Viewer {
         let tx = self.tx.clone();
         let ui = ctx.clone();
         let id = self.entries[self.at].file.id.clone();
+        let portrait=(id.is_empty() && jira.is_none()).then(||MediaKey::Avatar(self.entries[self.at].author.clone(),self.entries[self.at].at));
         let data = self
             .warm
             .iter()
@@ -274,7 +283,7 @@ impl Viewer {
                         }),
                         Err(_)=>None,
                     }
-                }else if let Some(api)=api{api.media(&key).await.ok()}else{None},
+                }else if let Some(api)=api{api.media(portrait.as_ref().unwrap_or(&key)).await.ok()}else{None},
             };
             static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = ONE.acquire().await.ok();
@@ -522,6 +531,7 @@ impl Viewer {
         }
         let current = self.entries[self.at].clone();
         let f = &current.file;
+        let portrait=f.id.is_empty() && self.jira.is_none();
         let count = self.entries.len();
         let px = ctx.pixels_per_point();
         let mut fit = 1.;
@@ -571,7 +581,7 @@ impl Viewer {
             );
             let center = canvas.center() + self.pan;
             let image = Rect::from_center_size(center, rotate(size, self.turn).abs() * scale);
-            if self.jira.is_none() && !popup && self.zoom<=1. && super::transfer::begins(&r,image)
+            if !portrait && self.jira.is_none() && !popup && self.zoom<=1. && super::transfer::begins(&r,image)
                 && ctx.input(|i|i.pointer.press_origin().is_some_and(|p|image.contains(p)&&canvas.contains(p))){
                 super::relay::begin(s,vec![f.clone()],&ctx);
             }
@@ -613,7 +623,7 @@ impl Viewer {
             );
         }
         let jira=self.jira.is_some();
-        let saved = !jira && s.chat.downloads.get(&f.id).is_some();
+        let saved = !portrait && !jira && s.chat.downloads.get(&f.id).is_some();
         let menu = |ui: &mut Ui| {
             if saved && ui.button(t("Открыть папку", "Show in folder")).clicked() {
                 reveal = true;
@@ -637,6 +647,7 @@ impl Viewer {
                     &mut detach,
                 ),
             ] {
+                if portrait && (item==t("К сообщению","Go to message") || item==t("Сохранить оригинал…","Save original…")){continue}
                 if jira && (item==t("К сообщению","Go to message")||item==t("Отдельное окно","Separate window")){continue}
                 if ui.button(item).clicked() {
                     *action = true;
@@ -653,7 +664,7 @@ impl Viewer {
                 105.
             };
             let room = (top.width() - controls - 12.).max(40.);
-            let meta = if jira {
+            let meta = if portrait {format!("{}×{}",size.x as u32,size.y as u32)} else if jira {
                 let mut meta=format!("Jira  ·  {}×{}",size.x as u32,size.y as u32);
                 let bytes=self.jira.as_ref().and_then(|j|j.raw.as_ref()).map_or(f.size.max(0) as usize,|bytes|bytes.len());
                 if bytes>0{meta.push_str(&format!("  ·  {} KiB",bytes.div_ceil(1024)))}
@@ -710,7 +721,7 @@ impl Viewer {
                     close |= tool(ui, "x", t("Закрыть · Esc", "Close · Esc"), 31.).clicked();
                     let more = tool(ui, "ellipsis", t("Действия", "Actions"), 29.);
                     Popup::menu(&more).show(|ui| {
-                        if !jira && ui.button(t("К сообщению", "Go to message")).clicked() {
+                        if !portrait && !jira && ui.button(t("К сообщению", "Go to message")).clicked() {
                             self.jump = true;
                             ui.close()
                         }
@@ -734,7 +745,7 @@ impl Viewer {
                             reveal = true;
                             ui.close()
                         }
-                        if ui.button(t("Сохранить…", "Save…")).clicked() {
+                        if !portrait && ui.button(t("Сохранить…", "Save…")).clicked() {
                             save = true;
                             ui.close()
                         }
@@ -746,7 +757,7 @@ impl Viewer {
                                 tool(ui, "folder-open", t("Открыть папку", "Show in folder"), 29.)
                                     .clicked()
                         }
-                        save |= tool(ui, "arrow-down", "Ctrl+S", 29.).clicked();
+                        if !portrait {save |= tool(ui, "arrow-down", "Ctrl+S", 29.).clicked();}
                         copy |= tool(ui, "copy", "Ctrl+C", 29.).clicked();
                         if ui.button("+").clicked() {
                             factor = 1.25
@@ -834,7 +845,7 @@ impl Viewer {
             }
             let shown = count.min((((rect.width() - 235.) / 47.) as usize).clamp(1, 13));
             let start = self.at.saturating_sub(shown / 2).min(count - shown);
-            for j in 0..shown {
+            for j in 0..if portrait {0}else{shown} {
                 let k = start + j;
                 let box_ = Rect::from_center_size(
                     pos2(
@@ -926,7 +937,7 @@ impl Viewer {
                 ui.painter().text(canvas.center_top()+vec2(0.,24.),Align2::CENTER_CENTER,text,font(16.),Color32::WHITE);
                 ctx.request_repaint_after(Duration::from_secs(3).saturating_sub(time.elapsed()));
             }
-        }else if save{s.download(f.clone())}
+        }else if save && !portrait{s.download(f.clone())}
         if copy && let Some(pic) = &self.picture {
             ctx.copy_image((**pic.current()).clone());
         }
@@ -960,6 +971,7 @@ impl Viewer {
                 self.earlier(s, &ctx)
             }
         }
+        if portrait{self.jump=false;}
         if close || self.jump || detach {
             if self.full {
                 fullscreen = true
@@ -1055,6 +1067,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn beta21_portrait_uses_own_gallery(){
+        let ctx=Context::default();
+        let mut s=Controller::new(ctx.clone(),false);
+        s.isolated=true;
+        let id="u".repeat(26);
+        s.chat.panel=Panel::Profile(id.clone());
+        s.chat.users.insert(id.clone(),User{id:id.clone(),username:"demo".into(),last_picture_update:345,..Default::default()});
+        feed::handle(&mut s,feed::Action::Portrait(id.clone()));
+        let view=Viewer::open(&s,&ctx).unwrap();
+        assert_eq!(view.entries.len(),1);
+        assert_eq!(view.entries[0].author,id);
+        assert_eq!(view.entries[0].at,345);
+        assert!(view.entries[0].file.id.is_empty() && !view.more);
+        s.chat.panel=Panel::Closed;
+        assert!(Viewer::open(&s,&ctx).is_none());
+    }
     #[test]
     fn wheel_zoom_opt_in_and_ctrl_do_not_change_ui_scale() {
         for (on, ctrl) in [(false, false), (true, false), (false, true), (true, true)] {

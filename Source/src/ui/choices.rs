@@ -155,7 +155,14 @@ impl App {
                     return;
                 };
                 kit::scroll(ctx, "chat-alerts", 143.).show(ui, |ui| {
-                    let mut mute=m.notify_props["mark_unread"]=="mention";
+                    let pref=self.desktop.folders().entry(key.clone()).or_default();
+                        let mut show=!pref.skip_new.contains(ch);
+                        if kit::setting(ui,"inbox",t("Показывать в «Новых»","Show in Unread"),
+                            t("Только для этой папки. Уведомления не изменятся.","Only affects this folder, not notifications."),&mut show).clicked(){
+                            if show {pref.skip_new.remove(ch);} else {pref.skip_new.insert(ch.clone());}
+                        }
+                        ui.separator();
+                        let mut mute=m.notify_props["mark_unread"]=="mention";
                     ui.add_enabled_ui(!busy,|ui|{
                         if kit::setting(ui,"bell-off",t("Заглушить в Mattermost","Mute in Mattermost"),
                             t("В непрочитанных — только упоминания","Only mentions count as unread"), &mut mute).clicked(){

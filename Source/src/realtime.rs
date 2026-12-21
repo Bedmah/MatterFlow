@@ -183,7 +183,7 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         | "sidebar_category_created"
         | "sidebar_category_deleted"
         | "sidebar_category_order_updated" => Event::Categories,
-        "channel_viewed" | "channel_member_updated" => Event::Viewed(ch()),
+        "post_unread" | "channel_viewed" | "channel_member_updated" => Event::Viewed(ch()),
         "draft_created" | "draft_updated" | "draft_deleted" => Event::Work(false),
         "scheduled_post_created" | "scheduled_post_updated" | "scheduled_post_deleted" => {
             Event::Work(true)

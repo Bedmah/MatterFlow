@@ -104,9 +104,126 @@ impl Api {
         )
         .await
     }
+    pub async fn room_stats(&self,ch:&str)->Result<(u64,Option<u64>)>{
+        let v:Value=self.get(&format!("channels/{}/stats",id(ch)?)).await?;
+        if v["channel_id"].as_str().is_some_and(|s|s!=ch){return Err(Error::Protocol)}
+        Ok((v["member_count"].as_u64().ok_or(Error::Protocol)?,
+            v["pinnedpost_count"].as_u64().or_else(||v["pinned_post_count"].as_u64())))
+    }
+    async fn member_roles(&self, ch: &str, users: &[User]) -> Result<(Vec<String>, bool)> {
+        let mut missing: std::collections::HashSet<_> =
+            users.iter().map(|u| u.id.as_str()).collect();
+        if missing.is_empty() {
+            return Ok((vec![], false));
+        }
+        let keys: Vec<_> = users.iter().map(|u| &u.id).collect();
+        let roles: Vec<Value> = self
+            .post(&format!("channels/{}/members/ids", id(ch)?), json!(keys))
+            .await?;
+        let mut admins = vec![];
+        for v in roles {
+            let Some(uid) = v["user_id"].as_str() else {
+                continue;
+            };
+            if v["channel_id"] != ch || !missing.remove(uid) {
+                continue;
+            }
+            if v["scheme_admin"] == true
+                || v["roles"]
+                    .as_str()
+                    .is_some_and(|s| s.split_whitespace().any(|r| r == "channel_admin"))
+            {
+                admins.push(uid.to_owned());
+            }
+        }
+        Ok((admins, !missing.is_empty()))
+    }
+    pub async fn page_admins(&self, ch: &str, users: &[User]) -> Result<Vec<String>> {
+        self.member_roles(ch, users).await.map(|p| p.0)
+    }
+    pub async fn channel_roster(&self, ch: &str, start: usize) -> Result<ChannelRoster> {
+        let mut list = ChannelRoster {
+            page: start,
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut users = match self.participants(ch, list.page).await {
+                Ok(page) => page,
+                Err(Error::Rejected(400)) => {
+                    // Older servers can reject the admin sort. Keep their visible users
+                    // available, but don't claim to have the complete admin section.
+                    let path = format!(
+                        "users?in_channel={}&page={}&per_page=100",
+                        id(ch)?,
+                        list.page
+                    );
+                    let page: Vec<User> = self.get(&path).await?;
+                    list.incomplete |= page.len() == 100;
+                    page
+                }
+                Err(e @ (Error::Expired | Error::Terms | Error::Unauthorized)) => return Err(e),
+                Err(_) if list.page > start => {
+                    list.incomplete = true;
+                    list.page -= 1;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            list.more = users.len() == 100;
+            users.retain(|u| seen.insert(u.id.clone()));
+            if users.is_empty() {
+                list.incomplete |= list.more;
+                list.more = false;
+                break;
+            }
+            let (admins, partial) = match self.member_roles(ch, &users).await {
+                Ok(data) => data,
+                Err(e @ (Error::Expired | Error::Terms | Error::Unauthorized)) => return Err(e),
+                Err(_) => (vec![], true),
+            };
+            list.incomplete |= partial;
+            // Mattermost orders scheme admins first. Fetch only the admin prefix eagerly.
+            let more_admins = list.more && !list.incomplete && admins.len() == users.len();
+            list.admins.extend(admins);
+            list.users.extend(users);
+            if !more_admins {
+                break;
+            }
+            list.page += 1;
+        }
+        Ok(list)
+    }
+    pub async fn invite_candidates(&self, team: &str, ch: &str, term: &str) -> Result<Vec<User>> {
+        let term = term.trim().trim_start_matches('@').trim();
+        if term.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut users: Vec<User> = self
+            .post(
+                "users/search",
+                json!({
+                    "term":term, "team_id":id(team)?, "not_in_channel_id":id(ch)?,
+                    "allow_inactive":false, "limit":30
+                }),
+            )
+            .await?;
+        let mut seen = std::collections::HashSet::new();
+        users.retain(|u| u.contactable() && id(&u.id).is_ok() && seen.insert(u.id.clone()));
+        Ok(users)
+    }
+    pub async fn unread_tail(&self,ch:&str,user:&str,flat:bool,crt:bool)->Result<Membership>{
+        let page=self.channel_page(ch,None,!flat).await?;
+        let tail=page.iter().filter(|p|p.channel_id==ch && p.delete_at==0 && (flat||p.root_id.is_empty()) && !p.kind.starts_with("system_"))
+            .max_by_key(|p|p.create_at).ok_or(Error::Missing)?;
+        let m:Membership=self.post(&format!("users/{}/posts/{}/set_unread",id(user)?,id(&tail.id)?),
+            json!({"collapsed_threads_supported":crt})).await?;
+        if m.channel_id!=ch{return Err(Error::Protocol)}
+        Ok(m)
+    }
     pub async fn participants(&self, ch: &str, page: usize) -> Result<Vec<User>> {
         self.get(&format!(
-            "users?in_channel={}&page={page}&per_page=100",
+            "users?in_channel={}&page={page}&per_page=100&sort=admin&active=true",
             id(ch)?
         ))
         .await

@@ -7,7 +7,7 @@ Unicode true
 !include "WordFunc.nsh"
 !define ARP "Software\Microsoft\Windows\CurrentVersion\Uninstall\MatterFlow"
 !define RUN "Software\Microsoft\Windows\CurrentVersion\Run"
-Name "MatterFlow ${VERSION} Beta"
+Name "MatterFlow ${VERSION} Alpha"
 OutFile "${OUTPUT}"
 RequestExecutionLevel user
 SetCompressor /SOLID zlib

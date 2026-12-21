@@ -55,6 +55,40 @@ async fn reply(mut s: TcpStream, status: u16, extra: &str, body: &str) {
     s.write_all(response.as_bytes()).await.unwrap();
 }
 #[test]
+fn beta21_roles_decode(){
+    let m:matterflow::model::Membership=serde_json::from_value(json!({"channel_id":CH,"msg_count":1,"mention_count":0,"scheme_admin":true})).unwrap();
+    assert!(m.scheme_admin)
+}
+#[tokio::test]
+async fn beta21_channel_actions(){
+    let (listen,api)=local().await;
+    let pid="cccccccccccccccccccccccccc";
+    let server=tokio::spawn(async move{
+        let (s,_)=request(&listen,"GET",&format!("channels/{CH}/stats")).await;
+        reply(s,200,"",&json!({"channel_id":CH,"member_count":57,"pinnedpost_count":3}).to_string()).await;
+        let (s,raw)=request(&listen,"POST",&format!("channels/{CH}/members/ids")).await;
+        assert!(raw.ends_with(&json!([USER]).to_string()));
+        reply(s,200,"",&json!([{"channel_id":CH,"user_id":USER,"scheme_admin":true}]).to_string()).await;
+        let (s,_)=request(&listen,"GET",&format!("channels/{CH}/posts?per_page=60&collapsedThreads=true&collapsedThreadsExtended=true")).await;
+        reply(s,200,"",&json!({"order":[pid],"posts":{(pid):{"id":pid,"channel_id":CH,"create_at":50}}}).to_string()).await;
+        let (s,raw)=request(&listen,"POST",&format!("users/{USER}/posts/{pid}/set_unread")).await;
+        assert!(raw.ends_with(&json!({"collapsed_threads_supported":true}).to_string()));
+        reply(s,200,"",&json!({"channel_id":CH,"msg_count":30,"msg_count_root":12,"last_viewed_at":49,"mention_count":0}).to_string()).await;
+        for code in [403,200]{
+            let (s,_)=request(&listen,"DELETE",&format!("posts/{pid}")).await;
+            reply(s,code,"","{}").await;
+        }
+    });
+    let person=matterflow::model::User{id:USER.into(),..Default::default()};
+    assert_eq!(api.room_stats(CH).await.unwrap(),(57,Some(3)));
+    assert_eq!(api.page_admins(CH,&[person]).await.unwrap(),[USER]);
+    let m=api.unread_tail(CH,USER,false,true).await.unwrap();
+    assert_eq!((m.last_viewed_at,m.msg_count_root),(49,12));
+    assert_eq!(api.delete(pid).await,Err(Error::Forbidden));
+    api.delete(pid).await.unwrap();
+    server.await.unwrap();
+}
+#[test]
 fn base_restrictions() {
     assert_eq!(
         normalize("CHAT.example.net/one/two/").unwrap(),
@@ -481,4 +515,124 @@ async fn history_wire_boundary_and_exclusive_cursor() {
     let (page, ()) = tokio::join!(api.window_page(CH, Some(&oldest), false, true), serve);
     let page = page.unwrap();
     assert!(page.before.is_none() && page.posts.is_empty());
+}
+
+#[tokio::test]
+async fn channel21_sorted_admin_prefix_and_partial_roles() {
+    let (listen, api) = local().await;
+    let server = tokio::spawn(async move {
+        for page in 0..3 {
+            let (s, _) = request(
+                &listen,
+                "GET",
+                &format!("users?in_channel={CH}&page={page}&per_page=100&sort=admin&active=true"),
+            )
+            .await;
+            let ids: Vec<_> = (0..if page == 0 { 100 } else { 3 })
+                .map(|n| format!("u{:025}", 100 * page + n))
+                .collect();
+            let users: Vec<_> = ids.iter().map(|u| json!({"id":u,"username":u})).collect();
+            reply(s, 200, "", &json!(users).to_string()).await;
+            let (s, raw) = request(&listen, "POST", &format!("channels/{CH}/members/ids")).await;
+            assert!(raw.ends_with(&json!(ids).to_string()));
+            let mut roles: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    json!({
+                        "user_id":u,"channel_id":CH,"scheme_admin":page==0||i==0,
+                        "roles":if i==1{"channel_user channel_admin"}else{"channel_user"}
+                    })
+                })
+                .collect();
+            if page == 2 {
+                roles[1]["channel_id"] = json!(USER)
+            }
+            roles.push(json!({"user_id":USER,"channel_id":CH,"scheme_admin":true}));
+            reply(s, 200, "", &json!(roles).to_string()).await;
+        }
+    });
+    let list = api.channel_roster(CH, 0).await.unwrap();
+    assert_eq!(
+        (list.page, list.users.len(), list.admins.len()),
+        (1, 103, 102)
+    );
+    assert!(!list.more && !list.incomplete && !list.admins.contains(USER));
+    let partial = api.channel_roster(CH, 2).await.unwrap();
+    assert!(partial.incomplete);
+    assert_eq!(partial.admins.len(), 1);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn channel21_search_excludes_members_and_invite_checks_permissions() {
+    use matterflow::model::Command;
+    let (listen, api) = local().await;
+    let team = "tttttttttttttttttttttttttt";
+    let uid = "cccccccccccccccccccccccccc";
+    let server = tokio::spawn(async move {
+        let (s, raw) = request(&listen, "POST", "users/search").await;
+        let body: Value = serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            json!({"team_id":team,"not_in_channel_id":CH,"term":"alex","allow_inactive":false,"limit":30})
+        );
+        reply(
+            s,
+            200,
+            "",
+            &json!([
+                {"id":uid,"username":"alex"},{"id":uid,"username":"alex"},
+                {"id":USER,"username":"archived","delete_at":2},
+                {"id":CH,"username":"bot","is_bot":true}
+            ])
+            .to_string(),
+        )
+        .await;
+        for code in [403, 201] {
+            let (s, raw) = request(&listen, "POST", &format!("channels/{CH}/members")).await;
+            assert!(raw.ends_with(&json!({"user_id":uid}).to_string()));
+            reply(s, code, "", "{}").await;
+        }
+    });
+    assert!(
+        api.invite_candidates(team, CH, " @ ")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let users = api.invite_candidates(team, CH, " @alex ").await.unwrap();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].id, uid);
+    let add = Command::Join(CH.into(), uid.into(), true);
+    assert!(matches!(
+        api.command(team, USER, &add).await,
+        Err(Error::Forbidden)
+    ));
+    api.command(team, USER, &add).await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn channel21_legacy_server_keeps_visible_page() {
+    let (listen, api) = local().await;
+    let server = tokio::spawn(async move {
+        let path = format!("users?in_channel={CH}&page=0&per_page=100");
+        let (s, _) = request(&listen, "GET", &format!("{path}&sort=admin&active=true")).await;
+        reply(s, 400, "", "{}").await;
+        let (s, _) = request(&listen, "GET", &path).await;
+        reply(
+            s,
+            200,
+            "",
+            &json!([{"id":USER,"username":"test"}]).to_string(),
+        )
+        .await;
+        let (s, _) = request(&listen, "POST", &format!("channels/{CH}/members/ids")).await;
+        reply(s, 403, "", "{}").await;
+    });
+    let list = api.channel_roster(CH, 0).await.unwrap();
+    assert!(list.incomplete && list.admins.is_empty());
+    assert_eq!(list.users[0].id, USER);
+    server.await.unwrap();
 }

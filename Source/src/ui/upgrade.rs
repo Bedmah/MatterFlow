@@ -178,7 +178,7 @@ impl Manager {
     #[allow(dead_code)]
     pub fn fixture(&mut self) {
         assert!(!self.enabled);
-        self.offer = Some(("0.2.1".into(), String::new()));
+        self.offer = Some(("0.2.2".into(), String::new()));
     }
     pub fn available(&self) -> Option<&str> {
         let (v, _) = self.offer.as_ref()?;
@@ -453,19 +453,19 @@ mod tests {
             m.offer = Some((version.into(), String::new()));
             assert!(m.available().is_none());
         }
-        m.offer = Some(("0.2.1".into(), String::new()));
-        assert_eq!(m.available(), Some("0.2.1"));
+        m.offer = Some(("0.2.2".into(), String::new()));
+        assert_eq!(m.available(), Some("0.2.2"));
         m.opts.later = now() + 1800;
         assert!(m.available().is_none());
         m.opts.later = 0;
-        m.opts.skip = "0.2.1".into();
+        m.opts.skip = "0.2.2".into();
         assert!(m.available().is_none());
         m.opts.skip.clear();
         m.policy.updates = false;
         assert!(m.available().is_none());
-        assert!(!m.visit("0.2.1"));
+        assert!(!m.visit("0.2.2"));
         assert_eq!(
-            updates::release("0.2.1").unwrap(),
+            updates::release("0.2.2").unwrap(),
             "https://github.com/Bedmah/MatterFlow"
         );
     }

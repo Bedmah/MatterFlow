@@ -49,7 +49,7 @@ fn run() -> eframe::Result {
         ..Default::default()
     };
     tray_loop::run(
-        concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Beta"),
+        concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Alpha"),
         options,
         Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, true)))),
     )

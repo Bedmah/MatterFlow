@@ -124,6 +124,8 @@ impl App {
         let t = |a, b| lang.t(a, b);
         let blocked = choices::showing(ctx, &self.state.chat)
             || self.state.chat.navigator.group.is_some()
+            || self.state.chat.forward.is_some()
+            || self.state.chat.extra.invite.is_some()
             || self.uploads.editing()
             || self.initial_choices()
             || self.state.chat.extra.viewer.is_some()
@@ -356,6 +358,12 @@ impl App {
                         if width>235. { 124. } else { 30. }
                     } else { 0. };
                     let width = (width-if jira_w>0. {jira_w+gap} else {0.}).max(1.);
+                    let room=chat.active().is_some_and(|ch|matches!(ch.kind.as_str(),"G"|"P"|"O"));
+                    let stats=chat.room_stats.get(&chat.current);
+                    let pins=stats.and_then(|v|v.1);
+                    let count=stats.map(|v|v.0.to_string()).unwrap_or_default();
+                    let people_w=if room && width>95. {if width>=160. {36.+count.len() as f32*8.}else{30.}}else{0.};
+                    let title_width=(width-people_w).max(1.);
                     let note = contact
                         .filter(|_| matterflow::status::enabled(&chat.extra.cfg))
                         .and_then(|u| matterflow::status::Status::read(u, jiff::Timestamp::now()))
@@ -388,7 +396,7 @@ impl App {
                         &name,
                         semibold(17.),
                         txt_color(),
-                        (width - indent).max(0.),
+                        (title_width - indent).max(0.),
                     );
                     let online = chat.online;
                     let head = if let Some(stamp) =
@@ -460,18 +468,29 @@ impl App {
                     };
                     ui.painter()
                         .circle_filled(r.left_top() + vec2(4., 35.), 3.5, color);
-                    truncated(
-                        ui,
-                        r.left_top() + vec2(15., 34.),
-                        &status,
-                        font(13.),
-                        dim_color(),
-                        width - 15.,
-                    );
+                    let header_link = if room && online && chat.active().is_some_and(|ch| !ch.header.trim().is_empty()) {
+                        rich::channel_header(ui, &head, &status, width-15., &mut self.media, &chat.extra.emoji)
+                    } else {
+                        truncated(ui,r.left_top()+vec2(15.,34.),&status,font(13.),dim_color(),width-15.);
+                        None
+                    };
                     if jira_w > 0. && let Some(u) = contact {
                         self.dock.jira.related(ui,self.dock.jira.linked(&self.state,&u.username),&u.username,lang,jira_w);
                     }
-                    if head.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    let mut show_members=false;
+                    if people_w>0. {
+                        let natural=ui.painter().layout_no_wrap(name.clone(),semibold(17.),txt_color()).size().x;
+                        let start=(indent+natural).min(title_width);
+                        let rect=place(r.left()+start+4.,r.top(),people_w-4.,24.);
+                        let b=ui.interact(rect,head.id.with("member-count"),Sense::click());
+                        let color=if b.hovered(){acc_color()}else{dim_color()};
+                        if b.hovered(){ui.painter().rect_filled(rect,7,field_color());}
+                        mark(ui,rect.left_center()+vec2(11.,0.),"users-round",17.,color);
+                        if people_w>30. {ui.painter().text(rect.left_center()+vec2(23.,0.),Align2::LEFT_CENTER,&count,font(13.),color);}
+                        qa_rect(ui,&self.state,"qa_header_people",rect);
+                        show_members=b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{} {}",t("Участники","Members"),count)).clicked();
+                    }
+                    if let Some(url) = header_link { self.state.open_link(url) } else if (show_members || head.on_hover_cursor(CursorIcon::PointingHand).clicked())
                         && let Some(c) = chat.active()
                     {
                         if let Some(peer) = c.peer(&chat.me.id) {
@@ -502,6 +521,12 @@ impl App {
                             34.,
                         );
                         qa_rect(ui, &self.state, "qa_chat_pins", pin.rect);
+                        if let Some(n)=pins.filter(|n|*n>0){
+                            let label=if n>99{"99+".to_string()}else{n.to_string()};
+                            let at=pin.rect.right_top()+vec2(-5.,3.);
+                            ui.painter().rect_filled(Rect::from_center_size(at,vec2(9.+label.len() as f32*6.,15.)),7,acc_color());
+                            ui.painter().text(at,Align2::CENTER_CENTER,label,semibold(10.),bg_color());
+                        }
                         if pinned {
                             ui.painter().circle_filled(
                                 pin.rect.center_bottom() - vec2(0., 3.),
@@ -545,7 +570,8 @@ impl App {
                                 },
                             );
                             let mut choice = None;
-                            Popup::menu(&r).show(|ui| {
+                            Popup::menu(&r).width(248.).show(|ui| {
+                                ui.set_width(248_f32.min((ui.ctx().content_rect().width()-30.).max(156.)));
                                 if compact
                                     && kit::command(
                                         ui,
@@ -880,36 +906,11 @@ impl App {
                                         u,
                                         c.extra.presence.get(&u.id),
                                     );
-                                } else if ch.kind == "G" {
-                                    let people: Vec<_> = ch
-                                        .display_name
-                                        .split(", ")
-                                        .filter_map(|name| {
-                                            c.users.values().find(|u| u.username == name)
-                                        })
-                                        .take(2)
-                                        .collect();
-                                    if people.len() == 2 {
-                                        for (i, u) in people.iter().enumerate() {
-                                            self.media.face(
-                                                ui,
-                                                center + Vec2::splat(i as f32 * 9. - 4.5),
-                                                10.,
-                                                u,
-                                                None,
-                                            )
-                                        }
-                                    } else {
-                                        avatar(ui, center, 14., &name, &ch.id)
-                                    }
+                                } else if ch.kind=="D" {
+                                    avatar(ui,center,14.,&name,&ch.id)
                                 } else {
-                                    mark(
-                                        ui,
-                                        center,
-                                        if ch.kind == "P" { "lock" } else { "hash" },
-                                        18.,
-                                        if active { acc_color() } else { dim_color() },
-                                    );
+                                    ui.painter().rect_filled(Rect::from_center_size(center,Vec2::splat(28.)),7,if active{surface_color()}else{field_color()});
+                                    mark(ui,center,match ch.kind.as_str(){"G"=>"users-round","P"=>"lock",_=>"hash"},17.,if active{acc_color()}else{dim_color()});
                                 }
                                 let fg = if muted && !active {
                                     dim_color()
@@ -1007,8 +1008,8 @@ impl App {
                                             .min((ui.ctx().content_rect().width() - 28.).max(156.)),
                                     );
                                     ui.spacing_mut().item_spacing.y = 2.;
-                                    if read_menu(ui, l, c, ch) {
-                                        mark_read = Some(ch.id.clone());
+                                    if let Some(read)=read_menu(ui, l, c, ch) {
+                                        mark_read = Some((ch.id.clone(),read));
                                         ui.close();
                                     }
                                     if let Some(fav) = cats.iter().find(|v| v.kind == "favorites") {
@@ -1202,8 +1203,7 @@ impl App {
                     s.chat.extra.folder_partial = false;
                     s.chat.extra.category = Some(cat)
                 }
-                if let Some(id) = mark_read {
-                    s.read_chat(&id);
+                if let Some((id,read)) = mark_read {s.set_read(&id,read);
                 }
                 if let Some(cmd) = action {
                     s.command(cmd)
@@ -1212,14 +1212,15 @@ impl App {
         s.relay.drag=carry;
     }
 }
-pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &Channel) -> bool {
+pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &Channel) -> Option<bool> {
     let pending = c.unread_count(ch) > 0
         || c.extra
             .unread_topics()
             .any(|t| t.post.as_ref().is_some_and(|p| p.channel_id == ch.id))
         || (ch.id == c.current && c.navigator.counts() != (0, 0));
     if !pending {
-        return false;
+        return kit::command(ui,"inbox",l.t("Пометить непрочитанным","Mark as unread"),false,false)
+            .on_hover_text(l.t("Начиная с последнего сообщения","From the last message")).clicked().then_some(false);
     }
     let button = kit::command(
         ui,
@@ -1235,7 +1236,7 @@ pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &
     #[cfg(any(test, feature = "lab"))]
     ui.ctx()
         .data_mut(|d| d.insert_temp(Id::new("qa_sidebar_read"), button.rect));
-    button.clicked()
+    button.clicked().then_some(true)
 }
 // Reserve the right edge for the divider: list items, DnD and the scroll
 // thumb must never compete for the same pointer press.
@@ -1259,6 +1260,27 @@ fn list_limits(window: f32, classic: bool) -> (f32, f32, f32) {
         (190., 272., (window * 0.36).clamp(204., 440.))
     } else {
         (210., 292., (window * 0.36).clamp(218., 450.))
+    }
+}
+pub(super) fn list_handle(ui:&mut Ui, width:&mut f32, folded:&mut bool, window:f32){
+    let (min,default,max)=list_limits(window,false);
+    let id=ui.make_persistent_id("chat_divider");
+    let hold=id.with("fold_transition");
+    let mut next=if *folded {66.}else{*width};
+    grip(ui,&mut next,66.,max+48.,0.,false);
+    if next==0. && *folded {return}
+    if ui.ctx().is_being_dragged(id){
+        let began_folded=ui.data_mut(|d|*d.get_temp_mut_or_insert_with(hold,||*folded));
+        if began_folded {
+            if next>82. {*folded=false;*width=if next<min{if *width>0.{*width}else{default}}else{next.min(max)};}
+            else {*folded=true;}
+        } else {
+            *folded=next<min-30. || next>=max+18.;
+            if !*folded {*width=next.clamp(min,max);}
+        }
+    }else{
+        ui.data_mut(|d|d.remove::<bool>(hold));
+        if !*folded {*width=next;}
     }
 }
 pub(super) fn divider(ui: &mut Ui, width: &mut f32, window: f32, classic: bool) {
@@ -1373,6 +1395,26 @@ pub(super) fn unread(c: &crate::controller::Chat, ch: &Channel) -> bool {
     c.unread_count(ch) > 0
 }
 
+#[test]
+fn beta21_divider_gesture(){
+    let ctx=Context::default();
+    let mut width=292.;
+    let mut folded=false;
+    let mut frame=|x:f32,pressed:Option<bool>|{
+        let pos=pos2(x,200.);
+        let mut events=vec![Event::PointerMoved(pos)];
+        if let Some(pressed)=pressed{events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});}
+        let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,1100.,640.)),events,..Default::default()},|ctx|{
+            let side=if folded{SidePanel::left("test").exact_width(66.).frame(Frame::NONE)}else{list_panel("test",width,1100.,false)};
+            side.resizable(false).show(ctx,|ui|list_handle(ui,&mut width,&mut folded,1100.));
+        });
+        folded
+    };
+    frame(290.,None);frame(290.,Some(true));frame(315.,None);
+    assert!(frame(450.,None));assert!(frame(450.,Some(false)));
+    frame(64.,None);frame(64.,Some(true));frame(100.,None);
+    assert!(!frame(242.,None));assert!(!frame(242.,Some(false)));
+}
 #[test]
 fn stable_divider() {
     for zoom in [1., 1.25, 1.5, 2.] {

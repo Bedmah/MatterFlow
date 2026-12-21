@@ -30,6 +30,8 @@ mod discussions;
 mod editor;
 pub mod express;
 mod feed;
+mod forward;
+mod invite;
 mod lookup;
 mod media;
 mod motion;
@@ -590,7 +592,13 @@ impl App {
             self.preferences(ctx);
             self.dock.cfg.sync_quick(&mut self.state);
             self.choice_sheet(ctx);
-            self.channel_invite(ctx);
+            if self.state.chat.extra.invite.is_some() {
+                self.invite_sheet(ctx);
+            } else if self.state.chat.forward.is_some() {
+                self.forward_sheet(ctx);
+            } else {
+                self.channel_invite(ctx);
+            }
             if relay::finish(ctx,&mut self.state,self.lang){
                 if self.viewer.as_ref().is_some_and(|v|v.full){ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false))}
                 self.state.chat.extra.viewer=None;
@@ -654,6 +662,29 @@ fn display_priority() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn beta21_channel_header_and_actions(){
+        for width in [720.,1120.,1640.]{
+            let ctx=Context::default();
+            let mut app=App::new(&ctx,false);
+            app.state.api=Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+            let c=&mut app.state.chat;c.me.id="self".into();c.current="a".repeat(26);
+            c.channels.push(Channel{id:c.current.clone(),kind:"O".into(),display_name:"Проект с длинным названием".repeat(4),..Default::default()});
+            c.members.insert(c.current.clone(),Membership::default());
+            c.room_stats.insert(c.current.clone(),(2712,Some(12),std::time::Instant::now()));
+            let mut draw=|events|{let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,width,710.)),events,..Default::default()},|ctx|app.workspace(ctx));};
+            for _ in 0..3{draw(vec![])}
+            let get=|key|ctx.data(|d|d.get_temp::<Rect>(Id::new(key))).unwrap();
+            let people=get("qa_header_people");
+            let menu=get("qa_chat_actions");
+            assert!(people.right()<=menu.left()+1. && menu.right()<width);
+            for pressed in [true,false]{
+                let pos=people.center();
+                draw(vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}]);
+            }
+            assert!(matches!(app.state.chat.panel,Panel::Info));
+        }
+    }
     #[test]
     fn header_pin_opens_list_and_locates_post() {
         fn find(s: &Shape, caption: &str) -> Option<Pos2> {

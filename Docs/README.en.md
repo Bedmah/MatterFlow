@@ -8,7 +8,7 @@
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="download-en.svg" width="174" height="30" alt="Download 0.2.0 Alpha"></a><br>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="download-en.svg" width="174" height="30" alt="Download 0.2.1 Alpha"></a><br>
 <small>Experimental build for testing. Manual installation only.</small></p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Version 0.1.5 Beta" src="https://img.shields.io/badge/Version-0.1.5%20Beta-2264bd"></a>
@@ -44,11 +44,15 @@ The table describes Mattermost. [eXpress features](EXPRESS.md) depend on the web
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Services.
 
-**Update channel.** The built-in updater tracks Beta releases. To try [0.2.0 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0), exit MatterFlow from the tray and run the Alpha installer manually.
+**Update channel.** The built-in updater tracks Beta releases. To try [0.2.1 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1), exit MatterFlow from the tray and run the Alpha installer manually.
 
 **Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
 
-## Try in 0.2.0 Alpha
+## Try in 0.2.1 Alpha
+
+- **Channels.** Select the member count to see channel admins and add teammates. Links in the channel description now open when you click their labels.
+- **Forwarding.** Right-click a channel or group message and choose Forward. A link goes into the destination chat draft so you can add a comment before sending.
+- **Chat list.** Choose the sort order in All, mark a chat as unread or hide it from Unread without changing notifications.
 
 - **Jira Data Center.** Connect a server under Services to see your issues, filter by several statuses and read comments. Select a Jira badge on an avatar or group conversations by issue in the Jira folder.
 - **Active Directory.** Find colleagues by name or login. Directory results appear alongside local and Mattermost matches. Jira and AD are optional and have no preset server.

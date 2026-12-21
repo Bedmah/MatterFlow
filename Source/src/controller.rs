@@ -173,6 +173,10 @@ pub struct ThreadUi {
 }
 #[derive(Default)]
 pub struct Chat {
+    pub room_stats:HashMap<String,(u64,Option<u64>,Instant)>,
+    pub channel_admins:HashSet<String>,
+    pub forward:Option<(String,String)>,
+    pub keep_unread:bool,
     pub view:contacts::queue::View,
     pub dictionary:std::sync::Arc<std::collections::BTreeSet<String>>,
     pub dict_dirty:bool,
@@ -291,6 +295,12 @@ impl Chat {
             mentions,
             m.notify_props["mark_unread"] == "mention" || m.notify_props["desktop"] == "none",
         )
+    }
+    pub fn moderate(&self,ch:&str)->bool{
+        self.channels.iter().any(|v|v.id==ch && matches!(v.kind.as_str(),"O"|"P"))
+            && self.members.get(ch).is_some_and(|m|m.scheme_admin ||
+                m.roles.split_whitespace().any(|role|role=="channel_admin") ||
+                self.me.roles.split_whitespace().any(|role|role=="system_admin"))
     }
     pub fn active(&self) -> Option<&Channel> {
         self.channels.iter().find(|c| c.id == self.current)
@@ -528,6 +538,8 @@ const LOOKUPS: [&str; 4] = [
     "lookup-files",
 ];
 enum Reply {
+    RoomStats(String,u64,Option<u64>),
+    UnreadTail(String,Membership),
     RemovedSince(String,i64,Option<Vec<matterflow::removals::Position>>),
     JiraBatch(u64,Vec<String>,Result<Vec<User>>),
     JiraPerson(String, u64, bool, Box<Result<User>>),
@@ -692,6 +704,7 @@ impl Controller {
         if key == "panel" {
             for other in [
                 "profile-fields",
+                "invite-search",
                 "directory-people",
                 "directory-channels",
                 "directory-files",
@@ -1030,6 +1043,9 @@ impl Controller {
         self.cancel("presence");
         self.chat.reset_feed();
         self.chat.extra.team_reset();
+        self.chat.forward=None;
+        self.chat.keep_unread=false;
+        self.chat.channel_admins.clear();
         self.chat.navigator = Default::default();
         self.cancel("missed");
         self.cancel("reference-members");
@@ -1115,6 +1131,17 @@ impl Controller {
             ))
         })
     }
+    fn room_stats(&mut self,force:bool){
+        let Some(ch)=self.chat.active().filter(|ch|matches!(ch.kind.as_str(),"O"|"P"|"G"))else{return};
+        if !force && self.chat.room_stats.get(&ch.id).is_some_and(|v|v.2.elapsed()<Duration::from_secs(90)){return}
+        let Some(api)=self.api.clone()else{return};
+        let id=ch.id.clone();
+        self.run("room-stats",async move{
+            tokio::time::sleep(Duration::from_millis(260)).await;
+            let (n,p)=api.room_stats(&id).await?;
+            Ok(Reply::RoomStats(id,n,p))
+        })
+    }
     pub fn open(&mut self, id: String) {
         if self.ad.active() && let Some(uid)=self.chat.channels.iter().find(|c|c.id==id&&c.kind=="D").and_then(|c|c.peer(&self.chat.me.id)){ self.ad.want(uid); }
         self.activate_channel(id, false);
@@ -1194,6 +1221,8 @@ impl Controller {
         }
         self.chat.anchor = self.chat.desk.anchors.get(&id).cloned();
         self.chat.current = id;
+        self.chat.keep_unread=false;
+        self.room_stats(false);
         self.chat.restore_markers();
         if let Some(peer) = self.chat.active().and_then(|c| c.peer(&self.chat.me.id)) {
             self.presence(vec![peer.to_owned()]);
@@ -1824,7 +1853,7 @@ impl Controller {
                 if key==LOOKUPS[0]{self.chat.lookup.people_partial=true;}
                 return;
             }
-            "findemoji" | "restorepoint" => return,
+            "room-stats" | "findemoji" | "restorepoint" => return,
             "reminder" => {
                 self.chat.reminder_error = Some(e);
                 return;
@@ -1917,6 +1946,8 @@ impl Controller {
             }
             Reply::LookupFiles(mut v) => {v.retain(|f|!self.chat.removals.contains(&f.post_id));self.chat.lookup.files = v},
             Reply::Work(w) => self.completed_work(w),
+            Reply::RoomStats(ch,n,p)=>{if self.chat.channels.iter().any(|c|c.id==ch){self.chat.room_stats.insert(ch,(n,p,Instant::now()));}}
+            Reply::UnreadTail(team,m)=>self.finish_unread(team,m),
             Reply::Extra(v) => self.update_extra(v),
             Reply::Logout(remote) => {
                 self.form.busy = false;
@@ -2074,6 +2105,7 @@ impl Controller {
                     }
                     self.chat.remove(&id)
                 }
+                self.chat.room_stats.retain(|id,_|valid.contains(id));
                 self.chat.members.retain(|id, _| valid.contains(id));
                 if let Some(list) = members {
                     let mut incoming: HashMap<_, _> = list
@@ -2383,6 +2415,7 @@ impl Controller {
                 }
                 self.chat.clean_page(&mut posts);
                 posts.retain(|p| p.channel_id == channel && p.delete_at == 0 && p.is_pinned);
+                if let Some(stats)=self.chat.room_stats.get_mut(&channel){stats.1=Some(posts.len() as u64);}
                 posts.sort_by_key(|p| std::cmp::Reverse(p.create_at));
                 self.chat.reconcile(&posts);
                 self.chat.results = posts;
@@ -2602,6 +2635,7 @@ impl Controller {
                             .get_or_insert(Instant::now() + Duration::from_millis(800));
                     }
                 }
+                if p.channel_id==self.chat.current && !new && (p.is_pinned || self.chat.room_stats.get(&p.channel_id).is_some_and(|v|v.1.unwrap_or(0)>0)){self.room_stats(true);}
                 if matches!(self.chat.panel, Panel::Pinned) && p.channel_id == self.chat.current {
                     let old = self.chat.results.iter().find(|r| r.id == p.id);
                     let stale = old.is_some_and(|v| v.update_at > p.update_at);
@@ -2652,6 +2686,7 @@ impl Controller {
                 self.list_at
                     .get_or_insert(Instant::now() + Duration::from_millis(250));
                 if ch == self.chat.current {
+                    self.room_stats(true);
                     self.refresh_at
                         .get_or_insert(Instant::now() + Duration::from_millis(350));
                     if matches!(self.chat.panel, Panel::Pinned) && self.running("panel") {

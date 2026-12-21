@@ -46,7 +46,7 @@ impl App {
             let news = g.intro == Intro::News;
             kit::scroll(ctx,"intro",170.).show(ui,|ui|{
    if news{
-    ui.label(small("MatterFlow 0.2.0 Beta"));
+    ui.label(small(concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Alpha")));
     if !web{
      for (icon,name,hint) in [
       ("folder-open",t("Заявки Jira рядом с чатами","Jira issues alongside chats"),t("Открывайте заявки с аватарки и группируйте переписки по их номерам.","Open issues from avatars or group conversations by issue.")),

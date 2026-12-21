@@ -2035,7 +2035,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(title(
-                        concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Beta"),
+                        concat!("MatterFlow ", env!("CARGO_PKG_VERSION"), " Alpha"),
                         19.,
                     ));
                     self.upgrade.controls(ui, self.lang, s);

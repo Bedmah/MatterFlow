@@ -726,9 +726,11 @@ impl App {
                             }
                             ui.add_space(9.);
                             ui.vertical_centered(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(88.), Sense::hover());
+                                let (rect, photo) = ui.allocate_exact_size(Vec2::splat(88.), Sense::click());
                                 self.media.face(ui, rect.center(), 44., u, None);
+                                if photo.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(t("Открыть фотографию","View photo")).clicked(){
+                                    action=Some(Action::Portrait(u.id.clone()))
+                                }
                                 let label = u.title();
                                 let width = (ui
                                     .painter()
@@ -972,7 +974,9 @@ impl App {
                         for ch in &c.extra.directory {
                             ui.separator();
                             ui.label(title(&ch.display_name, 15.));
-                            ui.label(small(&ch.purpose));
+                            if let Some(url) = rich::channel_text(ui,&ch.purpose,&mut self.media,&c.extra.emoji) {
+                                action = Some(Action::Link(url));
+                            }
                             if c.channels.iter().any(|v| v.id == ch.id) {
                                 if ui.add(button(t("Открыть", "Open"))).clicked() {
                                     action = Some(Action::Open(ch.id.clone()))
@@ -990,14 +994,22 @@ impl App {
                         let info = matches!(panel, Panel::Info);
                         if info && let Some(ch) = c.active() {
                             ui.label(title(ch.title(&c.me.id, &c.users), 17.));
-                            if !ch.header.trim().is_empty() {
-                                ui.label(&ch.header);
-                            }
-                            if !ch.purpose.trim().is_empty() {
-                                ui.label(small(&ch.purpose));
+                            for (label,value) in [
+                                (t("Назначение канала","Channel purpose"),&ch.purpose),
+                                (t("Заголовок канала","Channel header"),&ch.header),
+                            ] {
+                                if value.trim().is_empty() {continue}
+                                ui.add_space(5.);
+                                ui.label(small(label));
+                                if let Some(url) = rich::channel_text(ui,value,&mut self.media,&c.extra.emoji) {
+                                    action = Some(Action::Link(url));
+                                }
                             }
                             ui.add_space(4.);
                             ui.separator();
+                            if matches!(ch.kind.as_str(),"O"|"P") && kit::row(ui, "users-round", t("Добавить людей", "Add people"), "").clicked() {
+                                action = Some(Action::AddPeople);
+                            }
                             choices::notifications(ui, c, ch, l, false);
                             if kit::row(ui, "pin", t("Закреплённые сообщения", "Pinned posts"), "")
                                 .clicked()
@@ -1092,7 +1104,13 @@ impl App {
                                 );
                             }
                             ui.separator();
-                            kit::section(ui, t("Участники", "Members"));
+                            if c.extra.roles_partial {
+                                ui.label(small(t("Не все роли удалось загрузить","Some roles could not be loaded")));
+                                if ui.add_enabled(!busy, button(t("Повторить","Retry"))).clicked() {
+                                    action = Some(Action::ReloadMembers);
+                                }
+                            }
+                            if c.channel_admins.is_empty(){kit::section(ui,t("Участники","Members"));}else{kit::section(ui,t("Администраторы канала","Channel admins"));}
                         }
                         if !info
                             && c.extra.group.len() >= 2
@@ -1105,6 +1123,10 @@ impl App {
                         let current = c.active().cloned();
                         let owner = nav::scope(c);
                         for (idx, u) in c.found.iter().enumerate() {
+                            if info && !c.channel_admins.is_empty() && !c.channel_admins.contains(&u.id) &&
+                                (idx==0 || c.channel_admins.contains(&c.found[idx-1].id)){
+                                ui.separator();kit::section(ui,t("Участники","Members"));
+                            }
                             let selected = !info && idx == c.desk.people_cursor;
                             if selected {
                                 ui.painter().rect_filled(
@@ -1237,7 +1259,7 @@ impl App {
                             });
                         }
                         if info
-                            && c.found.len() == (c.extra.members_page + 1) * 100
+                            && c.extra.members_more && !busy
                             && ui.button(t("Ещё", "More")).clicked()
                         {
                             action = Some(Action::Members)

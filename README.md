@@ -8,7 +8,7 @@
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать MatterFlow 0.1.5 Beta · Windows x64"></a></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.0/MatterFlow-0.2.0-Setup-x64.exe"><img src="Docs/download-ru.svg" width="174" height="30" alt="Скачать 0.2.0 Alpha"></a><br>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Docs/download-ru.svg" width="174" height="30" alt="Скачать 0.2.1 Alpha"></a><br>
 <small>Экспериментальная сборка для тестирования. Устанавливается вручную.</small></p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Версия 0.1.5 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.1.5%20Beta-2264bd"></a>
@@ -44,11 +44,15 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Сервисы».
 
-**Канал обновлений.** Встроенная проверка предлагает только выпуски Beta. Чтобы попробовать [0.2.0 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.0), закройте MatterFlow через трей и запустите установщик Alpha вручную.
+**Канал обновлений.** Встроенная проверка предлагает только выпуски Beta. Чтобы попробовать [0.2.1 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1), закройте MatterFlow через трей и запустите установщик Alpha вручную.
 
 **Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
 
-## Что попробовать в 0.2.0 Alpha
+## Что попробовать в 0.2.1 Alpha
+
+- **Каналы.** Нажмите на число участников, чтобы увидеть администраторов и добавить коллег. В описании канала ссылки открываются по нажатию на подпись.
+- **Пересылка.** Нажмите правой кнопкой на сообщение в канале или группе и выберите «Переслать». Ссылка появится в черновике выбранного чата. Перед отправкой можно дописать комментарий.
+- **Список чатов.** Выберите сортировку в разделе «Все», отметьте чат непрочитанным или выключите его показ в «Новых» без изменения уведомлений.
 
 - **Jira Data Center.** Добавьте сервер в «Сервисах». Выберите сразу несколько статусов, откройте заявку и прочитайте комментарии. В чатах нажмите на значок Jira на аватарке или сгруппируйте переписки по заявкам в папке Jira.
 - **Active Directory.** Ищите сотрудников по имени и логину. Совпадения из каталога добавляются к локальным результатам и ответам Mattermost. Jira и AD подключаются по желанию. Адреса серверов заранее не заданы.

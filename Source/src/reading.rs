@@ -53,6 +53,39 @@ pub(super) struct ManualRead {
 }
 impl Controller {
     /// Explicit sidebar command. Do not select the room or replace an automatic /view.
+    pub fn set_read(&mut self,id:&str,read:bool){
+        if read {self.read_chat(id);return}
+        let Some(api)=self.api.clone()else{return};
+        if self.running("sidebar-unread")|| self.running("sidebar-read") || self.paused{return}
+        let Some(ch)=self.chat.channels.iter().find(|ch|ch.id==id)else{return};
+        let flat=self.chat.inline_channel(ch);
+        let crt=self.chat.extra.crt;
+        let team=self.chat.team.clone();
+        let user=self.chat.me.id.clone();
+        let id=id.to_owned();
+        self.run("sidebar-unread",async move{
+            let m=api.unread_tail(&id,&user,flat,crt).await?;
+            Ok(Reply::UnreadTail(team,m))
+        })
+    }
+    pub(super) fn finish_unread(&mut self,team:String,m:Membership){
+        if self.chat.team!=team{return}
+        let Some(old)=self.chat.members.get_mut(&m.channel_id)else{return};
+        old.msg_count=m.msg_count;
+        old.msg_count_root=m.msg_count_root;
+        old.mention_count=m.mention_count;
+        old.mention_count_root=m.mention_count_root;
+        old.last_viewed_at=m.last_viewed_at;
+        self.chat.desk.anchors.remove(&m.channel_id);
+        if self.chat.current==m.channel_id{
+            self.cancel("view");
+            self.chat.reading.last=None;
+            self.chat.keep_unread=true;
+            self.chat.extra.unread=m.last_viewed_at;
+            self.chat.feed.version+=1;
+        }
+        self.list_at=Some(Instant::now()+Duration::from_millis(650));
+    }
     pub fn read_chat(&mut self, id: &str) {
         let c = &mut self.chat;
         if self.paused
@@ -125,6 +158,7 @@ impl Controller {
                 self.error("sidebar-read", e)
             } else {
                 if self.chat.current == stamp.channel && self.chat.epoch == stamp.epoch {
+                    self.chat.keep_unread=false;
                     self.chat.navigator.read_through(stamp.at, threads.is_ok());
                     if self.chat.extra.unread <= stamp.at {
                         self.chat.extra.unread = 0;
@@ -155,7 +189,7 @@ impl Controller {
     pub(super) fn mark_read(&mut self, bottom_seen: bool) {
         let Some(a) = self.api.clone() else { return };
         let c = &self.chat;
-        if !self.foreground
+        if !self.foreground || c.keep_unread || self.running("sidebar-unread")
             || c.parked_chat
             || c.guard_read
             || c.extra.context
@@ -354,6 +388,26 @@ mod tests {
     }
     fn push(s: &mut Controller, p: Post) {
         s.live_event(Event::Post(Box::new(p), true));
+    }
+    #[test]
+    fn beta21_unread_and_moderation_scope(){
+        let mut s=session();
+        let c=&mut s.chat;
+        c.channels[0].total_msg_count_root=8;
+        c.channels[0].total_msg_count=8;
+        let m=c.members.get_mut("room").unwrap();
+        m.msg_count=8;m.msg_count_root=8;m.scheme_admin=true;
+        m.notify_props=serde_json::json!({"desktop":"none"});
+        assert!(!c.moderate("room"));
+        c.channels[0].kind="P".into();assert!(c.moderate("room"));
+        c.members.get_mut("room").unwrap().scheme_admin=false;
+        assert!(!c.moderate("room"));
+        let m=||Membership{channel_id:"room".into(),msg_count:7,msg_count_root:7,last_viewed_at:20,..Default::default()};
+        s.finish_unread("other".into(),m());assert!(!s.chat.keep_unread);
+        s.finish_unread(s.chat.team.clone(),m());
+        assert_eq!(s.chat.unread_count(&s.chat.channels[0]),1);
+        assert!(s.chat.keep_unread);
+        assert_eq!(s.chat.members["room"].notify_props["desktop"],"none");
     }
     #[test]
     fn sidebar_hidden_reply_and_late_view_preserve_new_mention() {

@@ -536,6 +536,10 @@ impl Field<'_> {
                 icons = inline_icons(txt.as_str(), list);
                 shape(ui, txt.as_str(), &icons, &f, w)
             };
+            // TextEdit can move its cursor on the secondary press, before the popup opens.
+            let keep = ui.input(|i|i.pointer.secondary_down() || i.pointer.secondary_released())
+                .then(||TextEdit::load_state(ui.ctx(),id)?.cursor.char_range()).flatten()
+                .filter(|v|!v.is_empty());
             let mut out = TextEdit::multiline(body)
                 .layouter(&mut layouter)
                 .id(id)
@@ -547,6 +551,11 @@ impl Field<'_> {
                 .margin(Margin::symmetric(6, 0))
                 .char_limit(65535)
                 .show(ui);
+            if let Some(range)=keep && out.response.contains_pointer() && !out.response.changed() {
+                out.state.cursor.set_char_range(Some(range));
+                out.cursor_range=Some(range);
+                out.state.clone().store(ui.ctx(),id);
+            }
             let hit=super::spell::paint(ui,id,body,&out,out.state.cursor.char_range().map_or(0,|c|c.primary.index));
             let mut replace=None;
             let r = &mut out.response;
@@ -586,7 +595,7 @@ impl Field<'_> {
             let span = cursor.as_sorted_char_range();
             let (a, b) = (span.start.min(n), span.end.min(n));
             let mut image = false;
-            let correction = hit.as_ref().filter(|_|a==b).and_then(|h|
+            let correction = hit.as_ref().filter(|_|a==b).filter(|_|a==b).and_then(|h|
                 h.anchor(&out.galley,out.galley_pos).map(|rect|(h,rect)));
             let mut popup = egui::Popup::context_menu(r);
             if let Some((_,rect)) = correction {
@@ -754,6 +763,35 @@ fn format_toggles_preserve_unicode() {
     assert_eq!(edit("а\nб", 0, 3, 9).0, "1. а\n2. б")
 }
 
+#[test]
+fn beta21_right_click_selection(){
+    let ctx=Context::default();
+    let id=Id::new("secondary-click-test");
+    let mut body=String::from("Пример текста");
+    let mut draw=|events| {
+        let mut bounds=Rect::NOTHING;
+        let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,550.,500.)),events,..Default::default()},|ctx|{
+            CentralPanel::default().show(ctx,|ui|{
+                bounds=Field{id,hint:"",size:15,lang:Lang(false),focus:false,submit:Some(false),images:false}
+                    .show(ui,&mut body,&mut media::Media::default(),&[]).response.rect;
+            });
+        });
+        bounds
+    };
+    let r=draw(vec![]);
+    let start=r.left_center()+vec2(6.,0.);
+    let end=start+vec2(84.,0.);
+    let click=|pos,button,pressed|vec![Event::PointerMoved(pos),Event::PointerButton{pos,button,pressed,modifiers:Modifiers::NONE}];
+    draw(click(start,PointerButton::Primary,true));
+    draw(vec![Event::PointerMoved(end)]);
+    draw(click(end,PointerButton::Primary,false));
+    let value=||TextEdit::load_state(&ctx,id).unwrap().cursor.char_range().unwrap().as_sorted_char_range();
+    let old=value();
+    assert!(old.len()>4);
+    for pressed in [true,false]{draw(click(start+vec2(27.,0.),PointerButton::Secondary,pressed));assert_eq!(value(),old);}
+    draw(vec![]);assert_eq!(value(),old);
+    assert!(Popup::is_any_open(&ctx));
+}
 #[test]
 fn growing_editor_scroll_and_drag() {
     let ctx = Context::default();

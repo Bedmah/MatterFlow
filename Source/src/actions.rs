@@ -21,7 +21,18 @@ impl Progress {
     }
 }
 #[derive(Default)]
+pub struct Invite {
+    pub query: String,
+    pub hits: Vec<User>,
+    pub selected: Vec<User>,
+    pub error: Option<Error>,
+    pub added: usize,
+}
+#[derive(Default)]
 pub struct Extra {
+    pub invite: Option<Invite>,
+    pub members_more: bool,
+    pub roles_partial: bool,
     pub trigger: Option<(String, Instant)>,
     pub waiting_form: Option<Value>,
     pub form: Option<Value>,
@@ -110,6 +121,9 @@ impl Extra {
         self.edit_user = None;
         self.group.clear();
         self.members_page = 0;
+        self.invite = None;
+        self.members_more = false;
+        self.roles_partial = false;
         self.more_thread = false;
     }
     pub fn team_reset(&mut self) {
@@ -201,7 +215,9 @@ pub(super) enum Update {
     ProfileFields(String, Vec<(String, String)>),
     Profile(Box<User>),
     Changed(Box<Command>, Option<Channel>),
-    Members(usize, Vec<User>),
+    Members(String, matterflow::api::ChannelRoster),
+    InviteHits(String, String, Result<Vec<User>>),
+    Invited(String, Vec<String>, Option<Error>),
     Directory(Vec<Channel>),
     Files(Vec<FileInfo>),
     Thread(String, bool, Vec<Post>),
@@ -369,10 +385,86 @@ impl Controller {
             });
         }
     }
+    pub fn invite_query(&mut self) {
+        self.cancel("invite-search");
+        let (Some(a), Some(picker)) = (self.api.clone(), self.chat.extra.invite.as_mut()) else {
+            return;
+        };
+        picker.error = None;
+        picker.hits.clear();
+        let term = picker.query.trim().to_owned();
+        if term.trim_start_matches('@').trim().is_empty() {
+            return;
+        }
+        let Some(channel) = self
+            .chat
+            .active()
+            .filter(|v| matches!(v.kind.as_str(), "O" | "P"))
+        else {
+            return;
+        };
+        let team = channel.team_id.clone();
+        let ch = channel.id.clone();
+        self.run("invite-search", async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let hits = a.invite_candidates(&team, &ch, &term).await;
+            if let Err(e @ (Error::Expired | Error::Terms)) = &hits {
+                return Err(*e);
+            }
+            Ok(Reply::Extra(Update::InviteHits(ch, term, hits)))
+        })
+    }
+    pub fn close_invite(&mut self) {
+        self.cancel("invite-search");
+        self.chat.extra.invite = None;
+    }
+    pub fn add_selected(&mut self) {
+        if self.running("invite-add") || !matches!(self.chat.panel, Panel::Info) {
+            return;
+        }
+        let Some(a) = self.api.clone() else { return };
+        let Some(channel) = self
+            .chat
+            .active()
+            .filter(|v| matches!(v.kind.as_str(), "O" | "P"))
+        else {
+            return;
+        };
+        let (ch, team, me) = (
+            channel.id.clone(),
+            channel.team_id.clone(),
+            self.chat.me.id.clone(),
+        );
+        let Some(picker) = self.chat.extra.invite.as_ref() else {
+            return;
+        };
+        let ids: Vec<_> = picker.selected.iter().map(|u| u.id.clone()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        self.cancel("invite-search");
+        self.run("invite-add", async move {
+            let mut done = Vec::new();
+            let mut error = None;
+            for uid in ids {
+                let cmd = Command::Join(ch.clone(), uid.clone(), true);
+                match a.command(&team, &me, &cmd).await {
+                    Ok(_) => done.push(uid),
+                    Err(e @ (Error::Expired | Error::Terms)) => return Err(e),
+                    Err(e) => {
+                        error = Some(e);
+                        break;
+                    }
+                }
+            }
+            Ok(Reply::Extra(Update::Invited(ch, done, error)))
+        })
+    }
     pub fn members(&mut self, more: bool) {
         if let Some(a) = self.api.clone() {
             if !more {
                 self.dismiss();
+                self.chat.channel_admins.clear();
                 self.chat.panel = Panel::Info
             }
             let page = if more {
@@ -382,10 +474,8 @@ impl Controller {
             };
             let ch = self.chat.current.clone();
             self.run("panel", async move {
-                Ok(Reply::Extra(Update::Members(
-                    page,
-                    a.participants(&ch, page).await?,
-                )))
+                let list = a.channel_roster(&ch, page).await?;
+                Ok(Reply::Extra(Update::Members(ch, list)))
             })
         }
     }
@@ -1216,11 +1306,45 @@ impl Controller {
                 }
                 self.chat.users.insert(u.id.clone(), *u);
             }
-            Update::Members(page, mut users) => {
-                self.ad.decorate(&mut users);
-                self.presence(users.iter().map(|u| u.id.clone()).collect());
-                self.chat.extra.members_page = page;
-                self.chat.found.extend(users)
+            Update::InviteHits(ch, term, result) => {
+                if self.chat.current != ch || !matches!(self.chat.panel, Panel::Info) { return }
+                let Some(picker) = self.chat.extra.invite.as_mut() else {return};
+                if picker.query.trim() != term {return}
+                match result {
+                    Ok(mut hits) => {
+                        hits.retain(|u| u.id != self.chat.me.id && !self.chat.found.iter().any(|m|m.id==u.id));
+                        self.ad.decorate(&mut hits);
+                        picker.hits = hits;
+                    }
+                    Err(e) => picker.error = Some(e),
+                }
+            }
+            Update::Invited(ch, done, error) => {
+                if self.chat.current != ch {return}
+                if !done.is_empty() { self.room_stats(true) }
+                if !matches!(self.chat.panel,Panel::Info) {return}
+                let mut pending = self.chat.extra.invite.take();
+                if let Some(p) = pending.as_mut() {
+                    p.added += done.len();
+                    p.selected.retain(|u| !done.contains(&u.id));
+                    p.hits.retain(|u| !done.contains(&u.id));
+                    p.error = error;
+                }
+                if !done.is_empty() {self.members(false)}
+                if error.is_some() {self.chat.extra.invite = pending}
+            }
+            Update::Members(ch, mut list) => {
+                if self.chat.current != ch || !matches!(self.chat.panel,Panel::Info) {return}
+                self.chat.channel_admins.extend(list.admins);
+                let mut known: HashSet<_> = self.chat.found.iter().map(|u|u.id.clone()).collect();
+                list.users.retain(|u|known.insert(u.id.clone()));
+                self.ad.decorate(&mut list.users);
+                self.presence(list.users.iter().map(|u| u.id.clone()).collect());
+                self.chat.extra.members_page = list.page;
+                self.chat.extra.members_more = list.more && !list.users.is_empty();
+                self.chat.extra.roles_partial |= list.incomplete;
+                self.chat.found.extend(list.users);
+                self.chat.found.sort_by_key(|u|!self.chat.channel_admins.contains(&u.id));
             }
             Update::Directory(ch) => self.chat.extra.directory = ch,
             Update::Files(f) => self.chat.extra.files = f,
@@ -1403,6 +1527,7 @@ impl Controller {
                         self.status_event(self.chat.me.id.clone(), v);
                     }
                     Command::Pin(id, pinned) => {
+                        self.room_stats(true);
                         for p in self
                             .chat
                             .feed
@@ -1499,8 +1624,9 @@ impl Controller {
                             {
                                 self.apply(Reply::Direct(c))
                             }
-                        } else {
-                            self.members(false)
+                        } else if self.chat.current == ch {
+                            self.room_stats(true);
+                            if matches!(self.chat.panel, Panel::Info) {self.members(false)}
                         }
                         self.channels()
                     }
@@ -1802,4 +1928,48 @@ pub struct Alert {
     pub body: String,
     pub attachment: Option<AttachmentType>,
     pub reply: bool,
+}
+
+#[test]
+fn channel21_late_results_and_partial_invites() {
+    let mut s = Controller::new(egui::Context::default(), false);
+    s.chat.current = "one".into();
+    s.chat.panel = Panel::Info;
+    let user = |id: &str| User {
+        id: id.into(),
+        username: id.into(),
+        ..Default::default()
+    };
+    s.chat.extra.invite = Some(Invite {
+        query: "new".into(),
+        selected: vec![user("a"), user("b")],
+        ..Default::default()
+    });
+    for (ch, term) in [("two", "new"), ("one", "old")] {
+        s.update_extra(Update::InviteHits(
+            ch.into(),
+            term.into(),
+            Ok(vec![user("x")]),
+        ));
+        assert!(s.chat.extra.invite.as_ref().unwrap().hits.is_empty());
+    }
+    s.chat.found.push(user("existing"));
+    s.update_extra(Update::InviteHits(
+        "one".into(),
+        "new".into(),
+        Ok(vec![user("b"), user("existing")]),
+    ));
+    assert_eq!(s.chat.extra.invite.as_ref().unwrap().hits.len(), 1);
+    s.update_extra(Update::Invited(
+        "one".into(),
+        vec!["a".into()],
+        Some(Error::Forbidden),
+    ));
+    let p = s.chat.extra.invite.as_ref().unwrap();
+    assert_eq!(p.error, Some(Error::Forbidden));
+    assert_eq!(p.added, 1);
+    assert_eq!(p.selected.len(), 1);
+    assert_eq!(p.selected[0].id, "b");
+    s.dismiss();
+    assert!(s.chat.extra.invite.is_none());
 }
