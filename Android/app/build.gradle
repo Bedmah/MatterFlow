@@ -1,0 +1,48 @@
+plugins {
+ id "com.android.application"
+ id "org.jetbrains.kotlin.plugin.compose"
+}
+// Allows Gradle worker classpaths without non-ASCII characters on Windows.
+if (project.hasProperty("mfBuild")) layout.buildDirectory.set(file(project.property("mfBuild")))
+android {
+ namespace="io.matterflow.mobile"
+ compileSdk=36
+ compileSdkMinor=1
+ defaultConfig {
+  applicationId="io.matterflow.mobile"
+  minSdk=28
+  targetSdk=36
+  versionCode=13
+  buildConfigField "boolean","PUBLIC_VERSION_TEST","false"
+  versionName="0.0.1"
+ }
+ // Optional artwork for local builds. The directory is outside the source tree.
+ if(project.hasProperty("mfLocalArt")) {
+  def art=file(project.property("mfLocalArt"))
+  if(art.listFiles()?.size()!=1 || new File(art,"yadro.a8").length()!=1536*1024) throw new GradleException("Unexpected local wallpaper package")
+  sourceSets.main.assets.srcDir(art)
+ }
+ buildFeatures { compose=true; buildConfig=true }
+ compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }
+ buildTypes {
+  debug { buildConfigField "boolean","PUBLIC_VERSION_TEST", (project.findProperty("mfPublicVersionTest")=="true").toString(); applicationIdSuffix=".lab"; debuggable=false; minifyEnabled=true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
+  release { minifyEnabled=true; shrinkResources=true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
+ }
+}
+dependencies {
+ debugImplementation "com.squareup.okhttp3:mockwebserver:4.12.0"
+ debugImplementation "com.squareup.okhttp3:okhttp-tls:4.12.0"
+ implementation "com.caverock:androidsvg-aar:1.4"
+ implementation platform("androidx.compose:compose-bom:2026.02.01")
+ implementation "androidx.activity:activity-compose:1.8.2"
+ implementation "androidx.compose.material3:material3"
+ implementation "androidx.compose.material:material-icons-core:1.7.8"
+ implementation "androidx.compose.material:material-icons-extended:1.7.8"
+ implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4"
+ implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+ implementation "com.squareup.okhttp3:okhttp:4.12.0"
+ testImplementation "junit:junit:4.13.2"
+ testImplementation "org.json:json:20250107"
+}
+
+

@@ -1,0 +1,7 @@
+FrequencyWords · Hermit Dave · 2018 · OPUS OpenSubtitles2018
+https://github.com/hermitdave/FrequencyWords
+https://github.com/hermitdave/FrequencyWords/blob/master/content/2018/ru/ru_50k.txt
+https://github.com/hermitdave/FrequencyWords/blob/master/content/2018/en/en_50k.txt
+MatterFlow filtered the tables to single-alphabet words of 2–48 letters. Counts are unchanged.
+Original content and filtered data tables frequency-ru.txt and frequency-en.txt are licensed under Creative Commons Attribution-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-sa/4.0/

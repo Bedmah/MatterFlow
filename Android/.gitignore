@@ -1,0 +1,12 @@
+local.properties
+.gradle/
+.idea/
+.kotlin/
+build/
+*.jks
+*.keystore
+*.apk
+*.log
+*.idsig
+out/
+*.p12

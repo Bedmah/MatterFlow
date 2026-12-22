@@ -1,0 +1,3 @@
+<restrictions xmlns:android="http://schemas.android.com/apk/res/android">
+ <restriction android:key="allow_embedded_root" android:restrictionType="bool" android:title="@string/embedded_policy" android:defaultValue="true"/>
+</restrictions>

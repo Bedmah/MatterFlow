@@ -4,10 +4,11 @@
 
 <h1>MatterFlow</h1>
 <p><strong>Independent client for Mattermost and eXpress</strong></p>
-<p>Switch accounts in tabs and open chats side by side across monitors.</p>
+<p>Mattermost chats on your desktop and phone. The Windows client also supports eXpress and multiple windows.</p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="../Assets/Badges/download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="324" height="66" alt="Download MatterFlow 0.2.1 · Windows x64"></a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk"><img src="../Assets/Badges/download-en-android.svg" width="324" height="66" alt="Download MatterFlow 0.0.1 Beta · Android 9+ · APK"></a></p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
 <p><img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
@@ -21,7 +22,7 @@
 | --- | --- | --- | --- |
 | Windows x64 | [0.1.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5) | Default update channel | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json) |
 | Windows x64 | [0.2.1](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1) | Pre-release, manual installation | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SBOM.json) |
-| Android | **0.0.1 Beta** | In development | APK not yet available |
+| Android 9+ | [0.0.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.1) | [Download APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/SBOM.json) |
 
 ![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
@@ -42,7 +43,17 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 
 The table describes Mattermost. [eXpress features](Windows/EXPRESS.md) depend on the web client and your organization's settings.
 
+## Android 0.0.1 Beta
+
+The first Android release supports Mattermost chats, channels, threads, scheduled messages, server folders and local spelling checks in Russian and English. The interface is in Russian. Swipe or tap to switch folders. Hold the send button to schedule a message.
+
+<p align="center"><img src="Screenshots/Android/chats.png" width="30%" alt="Chat list"> <img src="Screenshots/Android/conversation.png" width="30%" alt="Conversation"> <img src="Screenshots/Android/folders.png" width="30%" alt="Moving a chat"></p>
+
+[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.1)
+
 ## Installation
+
+### Windows x64
 
 1. Choose a Windows version above and run the installer under your Windows account. No administrator privileges are required.
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.

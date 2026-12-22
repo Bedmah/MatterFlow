@@ -1,0 +1,328 @@
+@file:OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class,androidx.compose.foundation.ExperimentalFoundationApi::class)
+package io.matterflow.mobile
+
+import android.content.*
+import android.net.Uri
+import androidx.activity.compose.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.pager.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.text.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.filled.*
+import androidx.compose.runtime.saveable.*
+import androidx.compose.foundation.selection.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.*
+import androidx.compose.ui.geometry.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.*
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.*
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import kotlinx.coroutines.*
+import java.util.*
+import java.text.SimpleDateFormat
+import org.json.*
+
+@Composable fun SearchBox(q:String,hint:String,change:(String)->Unit){
+ Row(M.padding(horizontal=16.dp,vertical=8.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(colors.surfaceVariant)
+  .padding(start=12.dp).heightIn(min=46.dp),verticalAlignment=Alignment.CenterVertically){
+  Icon(Icons.Outlined.Search,null,M.size(21.dp),tint=sub)
+  Box(M.weight(1f).padding(horizontal=10.dp,vertical=8.dp)){
+   if(q.isEmpty())Line(if(LocalDensity.current.fontScale>1.2f)"Поиск" else hint,size=16,color=sub)
+   BasicTextField(q,change,modifier=M.fillMaxWidth(),singleLine=true,cursorBrush=SolidColor(accent),
+    textStyle=TextStyle(color=fg,fontSize=16.sp))
+  }
+  if(q.isNotEmpty())Ico(Icons.Outlined.Cancel,"Очистить"){change("")}
+ }
+}
+@Composable fun RoomRow(v:Flow,r:Room,hold:(()->Unit)?=null,pinned:Boolean=false,open:()->Unit){
+ val p=v.latest[r.id]
+ LaunchedEffect(r.id,r.time,v.flat(r)){v.loadPreview(r)}
+ val unread=r.unread>0&&!r.muted
+ val sender=when{p==null||p.deleted||p.event!=null->"";p.uid==v.me->"Вы";r.kind=="D"->"";else->v.author(p).substringBefore(' ')}
+ val body=if(p!=null)preview(p,v.people) else when(r.kind){"D"->status(v.presence[r.peer]);"P"->"Закрытый канал";"G"->"Групповой чат";else->"Канал"}
+ val name=v.title(r)
+ Row(M.fillMaxWidth().combinedClickable(onClick=open,onLongClick=hold).padding(start=14.dp,end=16.dp,top=10.dp,bottom=10.dp),verticalAlignment=Alignment.CenterVertically){
+  Avatar(v,r.peer,name,52,r.kind)
+  Column(M.padding(start=12.dp).weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
+   Row(verticalAlignment=Alignment.CenterVertically){
+    Row(M.weight(1f),verticalAlignment=Alignment.CenterVertically){
+     NameLine(v,name,r.peer,16,M.weight(1f,false))
+     if(r.muted)Icon(Icons.Outlined.NotificationsOff,null,tint=sub,modifier=M.padding(start=4.dp).size(15.dp))
+    }
+    
+    if(r.kind=="D"&&p!=null&&p.uid==v.me&&!p.deleted&&p.event==null){
+     val level=v.receipt(p,r)
+     Icon(if(level==Receipt.Sent)Icons.Outlined.Check else Icons.Outlined.DoneAll,level.label,M.padding(start=4.dp).size(17.dp),tint=accent)
+    }
+    if(pinned)Icon(Icons.Outlined.PushPin,"Закреплено",M.padding(start=4.dp).size(15.dp).rotate(32f),tint=accent)
+    Line(dateLabel(r.time),M.padding(start=6.dp),12,if(unread)accent else sub)
+   }
+   Row(verticalAlignment=Alignment.CenterVertically){
+    val icons=InlineIcons(v)
+    Text(buildAnnotatedString{
+     if(sender.isNotBlank())withStyle(SpanStyle(color=if(r.muted)sub else accent)){append(sender+": ")}
+     icons.appendTo(this,body)
+    },M.weight(1f),inlineContent=icons.content,fontSize=15.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=if(unread)fg.copy(.87f)else sub)
+    if(r.unread>0){Spacer(M.width(8.dp));Count(r.unread,r.mentions>0&&!r.muted,r.muted)}
+   }
+  }
+ }
+}
+@Composable fun Home(v:Flow){
+ var menu by remember{mutableStateOf<Room?>(null)}
+ var teams by remember{mutableStateOf(false)}
+ var options by remember{mutableStateOf(false)}
+ var editing by rememberSaveable{mutableStateOf(false)}
+ val tabs=listOf("Чаты","Обсуждения","Поиск","Настройки")
+ val saved=rememberSaveableStateHolder()
+ if(editing&&v.page=="home"&&v.tab==0){Organize(v){editing=false};return}
+ BoxWithConstraints(M.fillMaxSize()){
+ val constrained=v.tab==2&&maxHeight<260.dp
+ val narrow=maxWidth.value<306f*LocalDensity.current.fontScale
+ Column(M.fillMaxSize()){
+  if(v.tab==0){
+   Row(M.fillMaxWidth().padding(start=16.dp,end=4.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically){
+    Row(M.weight(1f).clickable{teams=true}.heightIn(min=52.dp),verticalAlignment=Alignment.CenterVertically){
+     Image(painterResource(R.drawable.mark),null,M.size(32.dp))
+     Spacer(M.width(10.dp))
+     Column(M.weight(1f,false)){
+      Line(v.teams.find{it.id==v.team}?.name?:"MatterFlow",size=20,bold=true)
+      if(!v.live)Line(if(v.listBusy)"Загрузка…" else "Подключение…",size=12,color=sub)
+     }
+     Icon(Icons.Outlined.ExpandMore,"Сменить команду",tint=sub,modifier=M.size(20.dp))
+    }
+    Ico(Icons.Outlined.Edit,"Порядок чатов и папки",accent){editing=true}
+    Box{
+     Ico(Icons.Outlined.MoreVert,"Сортировка и обновление"){options=true}
+     DropdownMenu(options,{options=false},containerColor=colors.surfaceVariant,shape=round){
+      DropdownMenuItem(text={Text("Начать переписку")},leadingIcon={Icon(Icons.Outlined.AddComment,null)},onClick={options=false;v.tab=2})
+      DropdownMenuItem(text={Text("Порядок чатов и папки")},leadingIcon={Icon(Icons.Outlined.Edit,null)},onClick={options=false;editing=true})
+      HorizontalDivider(color=colors.outline)
+      DropdownMenuItem(text={Text("Обновить")},leadingIcon={Icon(Icons.Outlined.Refresh,null)},onClick={options=false;v.refresh()})
+     }
+    }
+   }
+  }else if(!constrained)Bar(tabs[v.tab],v::goBack){if(v.tab==1)Ico(Icons.Outlined.Refresh,"Обновить"){v.discussions()}}
+  Box(M.weight(1f).fillMaxWidth()){
+   saved.SaveableStateProvider(v.tab){
+    when(v.tab){
+     0->Rooms(v,{menu=it})
+     1->Topics(v)
+     2->Search(v)
+     3->Settings(v)
+    }
+   }
+  }
+  HorizontalDivider(color=colors.outline,thickness=.5.dp)
+  if(!constrained)Row(M.fillMaxWidth().heightIn(min=60.dp).selectableGroup(),verticalAlignment=Alignment.CenterVertically){
+   tabs.forEachIndexed{i,label->
+    val selected=i==v.tab
+    val c by animateColorAsState(if(selected)accent else sub,if(v.motion)tween(130)else snap(),label="tab")
+    Column(M.weight(if(narrow&&selected)2.5f else 1f).then(if(narrow&&!selected)M.semantics{contentDescription=label}else M)
+     .selectable(selected,role=androidx.compose.ui.semantics.Role.Tab,onClick={v.tab=i}).heightIn(min=48.dp).padding(vertical=8.dp),
+     horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
+     val update=if(i==3)v.appUpdates.available else null
+     Box(M.size(24.dp)){
+      if(i==0){
+       Icon(painterResource(if(selected)R.drawable.chats_mail_selected else R.drawable.chats_mail),null,tint=c,modifier=M.size(24.dp))
+      }else{
+       val glyph=when(i){
+        1->if(selected)Icons.Filled.ChatBubble else Icons.Outlined.ChatBubbleOutline
+        2->if(selected)Icons.Filled.Search else Icons.Outlined.Search
+        else->if(selected)Icons.Filled.Settings else Icons.Outlined.Settings
+       }
+       Icon(glyph,update?.let{"Доступна версия $it"},tint=c,modifier=M.size(24.dp))
+      }
+      if(update!=null)Box(M.align(Alignment.TopEnd).offset(x=4.dp,y=(-3).dp).size(12.dp)
+       .background(colors.surface,CircleShape).padding(2.dp).background(Color(0xFFFFBD28),CircleShape))
+     }
+     if(!narrow||selected)Line(label,size=11,color=c,bold=selected)
+    }
+   }
+  }
+ }
+ }
+ menu?.let{r->ScrollingSheet({menu=null},containerColor=colors.surface){
+  Line(v.title(r),M.padding(horizontal=18.dp),18,fg,true)
+  RowItem(Icons.Outlined.DoneAll,if(r.unread>0)"Прочитал" else "Отметить непрочитанным"){menu=null;if(r.unread>0)v.read(r)else v.unread(r)}
+  RoomOptions(v,r){menu=null}
+  RowItem(Icons.Outlined.Info,"Информация"){menu=null;v.open(r);v.info()}
+ }}
+ if(teams)ScrollingSheet({teams=false},containerColor=colors.surface){
+  v.teams.forEach{t->RowItem(if(t.id==v.team)Icons.Outlined.CheckCircle else Icons.Outlined.Groups,t.name){teams=false;if(t.id!=v.team)v.select(v.account!!.copy(team=t.id))}}
+  HorizontalDivider(color=colors.outline)
+  Accounts(v){teams=false}
+ }
+}
+@Composable fun RoomOptions(v:Flow,r:Room,close:()->Unit){
+ RowItem(Icons.Outlined.NotificationsOff,if(r.muted)"Включить уведомления" else "Заглушить чат"){v.mute(r);close()}
+ if(!v.folders.managed(r.id)){
+  val current=v.folders.location(r.id)
+  v.folders.favorites()?.let{fav->
+   val pinned=current==fav
+   RowItem(Icons.Outlined.PushPin,if(pinned)"Открепить чат" else "Закрепить чат",
+    when{pinned->"Убрать из избранного Mattermost";current!=null->"Из «"+current.label+"» в избранное Mattermost";else->"Добавить в избранное Mattermost"}){
+     close();v.moveRoom(r,if(pinned)null else fav)
+   }
+  }
+  RowItem(Icons.Outlined.FolderOpen,"Переместить в папку…",current?.label.orEmpty()){close();v.folderEditor=r}
+ }
+ RowItem(Icons.Outlined.Inbox,if(r.id in v.hidden)"Показывать в «Новых»" else "Скрыть из «Новых»"){v.hide(r);close()}
+}
+fun folderRows(id:String,rooms:List<Room>,folders:List<Folder>,hidden:Set<String>):List<Room> = when(id){
+ "all"->rooms
+ "new"->rooms.filter{it.unread>0&&it.id !in hidden}
+ "dm"->rooms.filter{it.kind=="D"||it.kind=="G"}
+ "channels"->rooms.filter{it.kind=="O"||it.kind=="P"}
+ else->{val ids=folders.find{it.id==id}?.ids.orEmpty().toSet();rooms.filter{it.id in ids}}
+}
+fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions>0)}
+@Composable fun Rooms(v:Flow,hold:(Room)->Unit){
+ val list=remember(v.folders){v.folders.tabs()}
+ val pinned=remember(v.folders){v.folders.favorites()?.ids.orEmpty().toSet()}
+ val unread=remember(v.rooms){v.rooms.filter{it.unread>0}}
+ val selected=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
+ val pager=rememberPagerState(initialPage=selected,pageCount={list.size})
+ val co=rememberCoroutineScope()
+ val scroll=rememberLazyListState()
+ LaunchedEffect(list){
+  val initial=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
+  if(pager.currentPage!=initial)pager.scrollToPage(initial)
+  snapshotFlow{pager.settledPage}.collect{page->
+   list.getOrNull(page)?.let{v.folder=it.first}
+   scroll.animateScrollToItem((page-1).coerceAtLeast(0))
+  }
+ }
+ Column{
+  LazyRow(M.padding(horizontal=10.dp,vertical=5.dp).fillMaxWidth().clip(CircleShape).background(colors.surfaceVariant),
+   state=scroll,contentPadding=PaddingValues(4.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)){
+   itemsIndexed(list,key={_,f->f.first}){i,f->
+    val active=i==pager.currentPage
+    val badge=remember(f.first,unread,v.folders,v.hidden){folderBadge(folderRows(f.first,unread,v.folders,v.hidden))}
+    val fill by animateColorAsState(if(active)colors.primaryContainer else Color.Transparent,if(v.motion)tween(125)else snap(),label="folder")
+    Row(M.clip(CircleShape).background(fill).clickable{co.launch{if(v.motion)pager.animateScrollToPage(i) else pager.scrollToPage(i)}}
+      .heightIn(min=40.dp).padding(horizontal=13.dp),verticalAlignment=Alignment.CenterVertically){
+     Line(f.second,size=15,color=if(active)accent else sub,bold=true)
+     if(badge>0){
+      Spacer(M.width(6.dp))
+      Box(M.background(if(active)blue else sub.copy(.19f),CircleShape).defaultMinSize(20.dp,20.dp).padding(horizontal=5.dp),contentAlignment=Alignment.Center){
+       Line(if(badge>99)"99+" else badge.toString(),size=12,color=if(active)Color.White else fg,bold=true)
+      }
+     }
+    }
+   }
+  }
+  if(v.listBusy&&v.rooms.isEmpty())LinearProgressIndicator(M.fillMaxWidth().height(1.dp))
+  else HorizontalDivider(color=colors.outline,thickness=1.dp)
+  HorizontalPager(pager,M.fillMaxSize(),verticalAlignment=Alignment.Top,key={list[it].first}){i->
+   val id=list[i].first
+   val rows=remember(id,v.rooms,v.folders,v.hidden){folderRows(id,v.rooms,v.folders,v.hidden)}
+   val mode=v.sortMode(id)
+   val sorted=remember(id,rows,mode,v.folders,v.people.toMap()){orderedRooms(id,rows,v.folders,mode,v::title)}
+   LazyColumn(M.fillMaxSize(),contentPadding=PaddingValues(bottom=8.dp)){
+    // At the top, anchor the list to its beginning rather than a chat that may move down.
+    // Once scrolled, the visible room ID remains the anchor.
+    item(key=":top"){Spacer(M.height(1.dp))}
+    items(sorted,key={it.id}){r->RoomRow(v,r,{hold(r)},r.id in pinned){v.open(r)};HorizontalDivider(M.padding(start=78.dp),color=colors.outline,thickness=.5.dp)}
+    if(sorted.isEmpty()&&!v.listBusy)item{Empty(if(id=="new")"Все сообщения прочитаны" else "Здесь пока нет чатов")}
+   }
+  }
+ }
+}
+fun replyLabel(n:Int):String{
+ val word=when{n%100 in 11..14->"ответов";n%10==1->"ответ";n%10 in 2..4->"ответа";else->"ответов"}
+ return "$n $word"
+}
+@Composable fun Topics(v:Flow){
+ LaunchedEffect(v.team){v.discussions()}
+ LazyColumn(M.fillMaxSize()){
+  if(v.topics.isEmpty())item{Empty("Здесь появятся обсуждения, на которые вы подписаны",Icons.Outlined.QuestionAnswer)}
+  items(v.topics,key={it.root.id}){t->
+   val r=v.rooms.find{it.id==t.root.ch}
+   val name=v.author(t.root)
+   Row(M.fillMaxWidth().clickable{if(r!=null)v.open(r,t.root.id)else v.locate(t.root)}.padding(16.dp)){
+    if(t.root.event==null)Avatar(v,t.root.uid,name,44)else Icon(Icons.Outlined.Info,null,M.size(44.dp),tint=sub)
+    Column(M.padding(start=12.dp).weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)){
+     Row(verticalAlignment=Alignment.CenterVertically){
+      Line(r?.let{v.title(it)}?:"Обсуждение",M.weight(1f),16,fg,true)
+      Line(dateLabel(t.root.time),size=12,color=sub)
+     }
+     IconLine(v,(if(t.root.event==null)name+": " else "")+preview(t.root,v.people))
+     Row(verticalAlignment=Alignment.CenterVertically){
+      Icon(Icons.Outlined.QuestionAnswer,null,M.size(16.dp),tint=accent)
+      Line(replyLabel(t.replies),M.padding(start=6.dp).weight(1f),14,accent,true);Count(t.unread)
+     }
+    }
+   };HorizontalDivider(M.padding(start=72.dp),color=colors.outline)
+  }
+ }
+}
+@Composable fun Search(v:Flow){
+ var q by rememberSaveable{mutableStateOf("")}
+ var joining by remember{mutableStateOf<Room?>(null)}
+ joining?.let{c->Confirm("Вступить в канал?",c.title,{joining=null}){joining=null;v.join(c)}}
+ LaunchedEffect(q){v.search(q)}
+ Column{
+  SearchBox(q,"Чаты, люди и сообщения"){q=it}
+  if(v.searching)LinearProgressIndicator(M.fillMaxWidth())
+  LazyColumn{
+   if(q.isBlank())item{
+    RowItem(Icons.Outlined.GroupAdd,"Создать группу"){v.page="group"}
+    RowItem(Icons.Outlined.AddCircleOutline,"Создать канал"){v.page="channel"}
+    HorizontalDivider(color=colors.outline)
+    Section("Недавние чаты")
+   }
+   val rooms=v.rooms.filter{v.title(it).contains(q.trim(),true)}.sortedByDescending{it.time}
+   if(q.isNotBlank()){
+    if(v.results.users.isNotEmpty())item{Section("Люди")}
+    items(v.results.users){u->PersonRow(v,u){v.profile=u}}
+    if(v.results.channels.isNotEmpty())item{Section("Каналы")}
+    items(v.results.channels){r->RowItem(Icons.Outlined.Tag,r.title,"Вступить в канал"){joining=r}}
+   }
+   if(q.isNotBlank()&&rooms.isNotEmpty())item{Section("Чаты")}
+   items(rooms){r->RoomRow(v,r){v.open(r)}}
+   if(q.isNotBlank()&&v.results.posts.isNotEmpty())item{Section("Сообщения")}
+   if(q.isNotBlank())items(v.results.posts){p->PostRow(v,p)}
+   if(!v.searching&&q.isNotBlank()&&rooms.isEmpty()&&v.results==Found())item{Empty("Ничего не найдено",Icons.Outlined.Search)}
+  }
+ }
+}
+@Composable fun PostRow(v:Flow,p:Post){
+ Column(M.fillMaxWidth().clickable{v.locate(p)}.padding(16.dp)){
+  Line(v.author(p)+" · "+stamp(p.time,"dd.MM HH:mm"),color=accent,bold=true)
+  IconLine(v,preview(p,v.people),3)
+ };HorizontalDivider(color=colors.outline)
+}
+@Composable fun Collection(v:Flow,pinned:Boolean){
+ Column{Bar(if(pinned)"Закреплённые" else "Сохранённые",v::back)
+ LazyColumn{if(v.pins.isEmpty())item{Empty("Нет сообщений",Icons.Outlined.BookmarkBorder)}
+ items(v.pins){p->PostRow(v,p)}}}
+}
+@Composable fun Forward(v:Flow){
+ var q by remember{mutableStateOf("")}
+ Column{Bar("Переслать",v::back);SearchBox(q,"Выберите чат"){q=it}
+ Line("Ссылка появится в черновике",M.padding(16.dp),14,sub)
+ LazyColumn{items(v.rooms.filter{v.title(it).contains(q,true)}.sortedByDescending{it.time}){r->RoomRow(v,r){v.forwardTo(r)}}}}
+}
+
+

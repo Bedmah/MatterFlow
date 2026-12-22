@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="324" height="66" viewBox="0 0 324 66" role="img" aria-label="Download MatterFlow Android 0.0.1 Beta">
+  <rect x=".5" y=".5" width="323" height="65" rx="12" fill="#12554E" stroke="#398A7D"/>
+  <g fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M29 20v16m-6-6 6 6 6-6m-15 8v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif" text-anchor="middle">
+    <text x="179" y="29" font-size="17" font-weight="bold" fill="#fff">Download MatterFlow</text>
+    <text x="179" y="48" font-size="14" fill="#DCFFF7">0.0.1 Beta · Android 9+ · APK</text>
+  </g>
+</svg>
