@@ -8,6 +8,8 @@
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="332" alt="Скачать для Windows · 0.2.1 Beta · x64 · EXE"></a>&nbsp;&nbsp;
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk"><img src="Assets/Badges/download-ru-android.svg" width="332" alt="Скачать для Android · 0.0.1 Beta · Android 9+ · APK"></a></p>
+<p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows и Android.</strong><br>
+Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
 <p><a href="#windows-021-beta">Windows</a> · <a href="#android-001-beta">Android</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>

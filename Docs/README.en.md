@@ -8,6 +8,8 @@ Chat, follow threads and organize your conversations in folders. The Windows app
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="332" alt="Download for Windows · 0.2.1 Beta · x64 · EXE"></a>&nbsp;&nbsp;
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk"><img src="../Assets/Badges/download-en-android.svg" width="332" alt="Download for Android · 0.0.1 Beta · Android 9+ · APK"></a></p>
+<p><strong>MatterFlow for Windows and Android includes the Russian Trusted Root CA certificate.</strong><br>
+If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
 <p><a href="#windows-021-beta">Windows</a> · <a href="#android-001-beta">Android</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
