@@ -26,7 +26,7 @@
 
 [Скачать APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk) · [Описание выпуска](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.1)
 
-## MatterFlow 0.2.1
+## MatterFlow 0.2.1 Beta
 
 Выпуск устанавливается вручную. Автоматическая проверка обновлений остаётся на 0.1.5.
 
