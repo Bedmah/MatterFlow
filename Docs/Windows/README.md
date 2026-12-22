@@ -1,0 +1,22 @@
+# MatterFlow для Windows
+
+[На главную](../../README.md) · [Исходники](../../Windows/) · [Снимки экрана](../Screenshots/Windows/)
+
+## Установка и эксплуатация
+
+- [Возможности и совместимость](COMPATIBILITY_MATRIX.md)
+- [Установка и развёртывание](DEPLOYMENT.md)
+- [Изменения в 0.2.1](RELEASE.md)
+- [Производительность](PERFORMANCE.md)
+
+## Подключения и защита данных
+
+- [eXpress](EXPRESS.md) · [Jira](JIRA.md) · [Active Directory](AD.md)
+- [Сетевые обращения](NETWORK.md) · [Приватность](PRIVACY.md)
+- [Безопасность Active Directory и Jira](SECURITY-AD-JIRA.md)
+- [Как сообщить об уязвимости](../../SECURITY.md)
+
+## Сборка
+
+- [Сборка клиента и установщика](BUILD.md)
+- [Зависимости](DEPENDENCIES.md) · [Сторонние компоненты и лицензии](THIRD_PARTY_NOTICES.md)

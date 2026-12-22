@@ -20,7 +20,7 @@ try {
         $files = @(Get-ChildItem -LiteralPath $root -File | Sort-Object Name | Where-Object Name -Match 'LICENSE|LICENCE|COPYING|NOTICE')
         if (!$files.Count) {
             $commit = (Get-Content -LiteralPath "$root/.cargo_vcs_info.json" -Raw | ConvertFrom-Json).git.sha1
-            $files = @(Get-ChildItem -Path "../Docs/licenses/$commit-*" -File)
+            $files = @(Get-ChildItem -Path "../Docs/Windows/licenses/$commit-*" -File)
         }
         if (!$files.Count) { throw "No license text for $name" }
         if ($package.name -eq 'epaint_default_fonts') {
@@ -36,17 +36,17 @@ try {
     }
     $null = $summary.AppendLine().AppendLine('WebView2Loader.dll x64 · Microsoft.Web.WebView2 1.0.3800.47 · [лицензия](licenses/WebView2-LICENSE.txt) · [уведомления](licenses/WebView2-NOTICE.txt)')
     $null = $output.AppendLine('Microsoft.Web.WebView2 1.0.3800.47 · WebView2Loader.dll')
-    foreach ($notice in 'LICENSE','NOTICE') { $null = $output.AppendLine((Get-Content "../Docs/licenses/WebView2-$notice.txt" -Raw)) }
+    foreach ($notice in 'LICENSE','NOTICE') { $null = $output.AppendLine((Get-Content "../Docs/Windows/licenses/WebView2-$notice.txt" -Raw)) }
     $null = $summary.AppendLine('Lucide Static 1.91.0 · [лицензия ISC и MIT](licenses/Lucide.txt)')
-    $null = $output.AppendLine('Lucide Static 1.91.0').AppendLine((Get-Content '../Docs/licenses/Lucide.txt' -Raw))
+    $null = $output.AppendLine('Lucide Static 1.91.0').AppendLine((Get-Content '../Docs/Windows/licenses/Lucide.txt' -Raw))
     $null = $output.AppendLine('Mattermost is a trademark of Mattermost, Inc. eXpress and its logo belong to their respective owner. MatterFlow is independent.')
     foreach ($g in $groups.Values) {
         $null = $output.AppendLine().AppendLine('--------------------------------------------------------')
         $null = $output.AppendLine(($g.packages -join ', ')).AppendLine().AppendLine($g.content)
     }
-    if($UpdateList){Set-Content -LiteralPath '../Docs/DEPENDENCIES.md' -Value $summary.ToString().TrimEnd() -Encoding utf8NoBOM}
-    elseif ((Get-Content '../Docs/DEPENDENCIES.md' -Raw).Replace("`r","").TrimEnd() -cne $summary.ToString().Replace("`r","").TrimEnd()){throw "Dependency list is stale"}
-    [void]$output.AppendLine("Hunspell 1.7.3 (MPL 1.1), modified FileMgr for embedded data. Source included in Source/assets/spell/hunspell. https://github.com/hunspell/hunspell/releases/tag/v1.7.3")
+    if($UpdateList){Set-Content -LiteralPath '../Docs/Windows/DEPENDENCIES.md' -Value $summary.ToString().TrimEnd() -Encoding utf8NoBOM}
+    elseif ((Get-Content '../Docs/Windows/DEPENDENCIES.md' -Raw).Replace("`r","").TrimEnd() -cne $summary.ToString().Replace("`r","").TrimEnd()){throw "Dependency list is stale"}
+    [void]$output.AppendLine("Hunspell 1.7.3 (MPL 1.1), modified FileMgr for embedded data. Source included in Windows/assets/spell/hunspell. https://github.com/hunspell/hunspell/releases/tag/v1.7.3")
     [void]$output.AppendLine("Unmodified dictionaries from https://github.com/LibreOffice/dictionaries (ru_RU, en/en_US)")
     foreach($part in 'COPYING.MPL','README_ru_RU.txt','README_en_US.txt','FREQUENCY.txt'){[void]$output.AppendLine((Get-Content "assets/spell/$part" -Raw))}
     Set-Content -LiteralPath "$OutDir/THIRD_PARTY_NOTICES.txt" -Value $output.ToString() -Encoding utf8NoBOM

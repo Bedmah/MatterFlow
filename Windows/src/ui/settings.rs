@@ -563,7 +563,7 @@ if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone(
     if i==5{qa_rect(ui,s,"qa_alerts",b.rect)}
     if b.clicked(){if i==7{services=true}else{self.settings_page=i+1}}
     }
-    ui.separator();ui.vertical_centered(|ui|{ui.label(small(concat!("MatterFlow  ",env!("CARGO_PKG_VERSION")," Alpha")));});
+    ui.separator();ui.vertical_centered(|ui|{ui.label(small(concat!("MatterFlow  ",env!("CARGO_PKG_VERSION"))));});
    }
    1=>{
     kit::section(ui,t("Язык","Language"));

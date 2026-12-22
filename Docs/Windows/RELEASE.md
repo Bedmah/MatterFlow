@@ -1,4 +1,4 @@
-## MatterFlow 0.2.1 Alpha
+## MatterFlow 0.2.1
 
 **[Скачать MatterFlow-0.2.1-Setup-x64.exe](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe)**
 

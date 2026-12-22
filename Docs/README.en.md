@@ -1,29 +1,33 @@
 <div align="center">
 
-<img src="mark.svg" width="72" height="72" alt="">
+<img src="../Assets/Logo/mark.svg" width="72" height="72" alt="">
 
 <h1>MatterFlow</h1>
-<p><strong>Mattermost and eXpress desktop client for Windows</strong></p>
-<p>Switch work accounts in tabs or move a conversation to a second monitor.</p>
+<p><strong>Independent client for Mattermost and eXpress</strong></p>
+<p>Switch accounts in tabs and open chats side by side across monitors.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="../Assets/Badges/download-en-015.svg" width="324" height="66" alt="Download MatterFlow 0.1.5 Beta · Windows x64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="324" height="66" alt="Download MatterFlow 0.2.1 · Windows x64"></a></p>
+<p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="download-en.svg" width="174" height="30" alt="Download 0.2.1 Alpha"></a><br>
-<small>Experimental build for testing. Manual installation only.</small></p>
-
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Version 0.1.5 Beta" src="https://img.shields.io/badge/Version-0.1.5%20Beta-2264bd"></a>
-<img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
+<p><img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
 
 <p><a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="#installation">Installation</a> · <a href="../README.md" lang="ru">Русский</a></p>
 </div>
 
-![MatterFlow in dark mode with folders, chat list and a sample channel](screenshots/chat.png)
+| Platform | Version | Installation | Release files |
+| --- | --- | --- | --- |
+| Windows x64 | [0.1.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5) | Default update channel | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json) |
+| Windows x64 | [0.2.1](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1) | Pre-release, manual installation | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SBOM.json) |
+| Android | **0.0.1 Beta** | In development | APK not yet available |
 
-<p align="center"><a href="screenshots/light.png">Light theme</a> · <a href="screenshots/thread.png">Open thread</a> · <a href="screenshots/settings-en.png">English settings</a></p>
+![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
-## How it works
+<p align="center"><a href="Screenshots/Windows/light.png">Light theme</a> · <a href="Screenshots/Windows/thread.png">Open thread</a> · <a href="Screenshots/Windows/settings-en.png">English settings</a></p>
+
+## Windows features
 
 MatterFlow is an independent alternative to Mattermost Desktop. The native Mattermost client uses Rust and egui. For eXpress, MatterFlow hosts the official web client in Microsoft WebView2. You can use Mattermost without installing WebView2.
 
@@ -34,21 +38,21 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 | Organize chats | Select chats with Ctrl or Shift and drag them into folders. Mattermost categories sync across clients. Smart folders stay on this device. |
 | Find context | Click a quote to jump to the original message. Show replies inline in direct messages if you prefer. |
 | Share a screenshot | Paste with Ctrl+V and click the thumbnail. Cropping, highlighting and arrows apply to a copy. |
-| Reply later | Set a reminder from a message menu. If your server supports scheduled posts, use the calendar next to the message box. |
+| Reply later | Set a reminder from a message menu. If your server supports scheduled posts, right-click the send button. |
 
-The table describes Mattermost. [eXpress features](EXPRESS.md) depend on the web client and your organization's settings.
+The table describes Mattermost. [eXpress features](Windows/EXPRESS.md) depend on the web client and your organization's settings.
 
 ## Installation
 
-1. [Download the Windows x64 installer](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) and run it under your Windows account. No administrator privileges are required.
+1. Choose a Windows version above and run the installer under your Windows account. No administrator privileges are required.
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Services.
 
-**Update channel.** The built-in updater tracks Beta releases. To try [0.2.1 Alpha](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1), exit MatterFlow from the tray and run the Alpha installer manually.
+The Windows updater stays on **0.1.5 Beta**. To switch to 0.2.1, exit MatterFlow from the system tray and run the installer manually.
 
-**Security.** The app and installer are unsigned. [SHA-256 checksums](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Software bill of materials](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
+The application and installer are unsigned. Check the SHA-256 digest for your chosen release.
 
-## Try in 0.2.1 Alpha
+## What to try in 0.2.1
 
 - **Channels.** Select the member count to see channel admins and add teammates. Links in the channel description now open when you click their labels.
 - **Forwarding.** Right-click a channel or group message and choose Forward. A link goes into the destination chat draft so you can add a comment before sending.
@@ -64,9 +68,9 @@ The table describes Mattermost. [eXpress features](EXPRESS.md) depend on the web
 <details>
 <summary>Explore the new screens with sample data</summary>
 
-![Jira issues and status filters](screenshots/jira.png)
+![Jira issues and status filters](Screenshots/Windows/jira.png)
 
-[Quick setup](screenshots/setup.png) · [Employee search](screenshots/people.png) · [Spelling](screenshots/spelling.png) · [Drag to a chat](screenshots/drag.png)
+[Quick setup](Screenshots/Windows/setup.png) · [Employee search](Screenshots/Windows/people.png) · [Spelling](Screenshots/Windows/spelling.png) · [Drag to a chat](Screenshots/Windows/drag.png)
 
 </details>
 
@@ -83,9 +87,11 @@ In Mattermost, one check means the server accepted the message. Two checks in a 
 
 ## Documentation in Russian
 
-[Jira](JIRA.md) · [Active Directory](AD.md) · [Network access and data storage](SECURITY-AD-JIRA.md)
+[Windows source](../Windows/) · [Project structure](README.md) · [Report an issue](https://github.com/Bedmah/MatterFlow/issues)
 
-[Capabilities and limits](COMPATIBILITY_MATRIX.md) · [Deployment](DEPLOYMENT.md) · [Privacy](PRIVACY.md) · [Security](SECURITY.md) · [Build](BUILD.md) · [Performance testing](PERFORMANCE.md) · [Notices](THIRD_PARTY_NOTICES.md)
+[Jira](Windows/JIRA.md) · [Active Directory](Windows/AD.md) · [Network access and data storage](Windows/SECURITY-AD-JIRA.md)
+
+[Capabilities and limits](Windows/COMPATIBILITY_MATRIX.md) · [Deployment](Windows/DEPLOYMENT.md) · [Privacy](Windows/PRIVACY.md) · [Security](../SECURITY.md) · [Build](Windows/BUILD.md) · [Performance testing](Windows/PERFORMANCE.md) · [Notices](Windows/THIRD_PARTY_NOTICES.md)
 
 ## Contact the developer
 

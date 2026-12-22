@@ -104,7 +104,7 @@ try{
  if((Invoke-GhChecked api "repos/$id" --jq '.permissions.push') -cne 'true'){throw 'No push access'}
  if((Invoke-GitChecked var GIT_COMMITTER_IDENT) -notmatch '^Bedmah <49407188\+Bedmah@users\.noreply\.github\.com> '){throw 'Check tagger identity'}
  $env:GH_PROMPT_DISABLED='1'
- $notes='Docs/RELEASE.md'
+ $notes='Docs/Windows/RELEASE.md'
  for($i=0;$i -lt 12;$i++){
   $refs=@(Invoke-GitChecked ls-remote origin refs/heads/main "refs/tags/$tag" "refs/tags/$tag^{}")
   $main=($refs|Where-Object {$_ -match 'refs/heads/main$'}) -split '\s+'|Select-Object -First 1

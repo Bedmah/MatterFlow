@@ -1,29 +1,33 @@
 <div align="center">
 
-<img src="Docs/mark.svg" width="72" height="72" alt="">
+<img src="Assets/Logo/mark.svg" width="72" height="72" alt="">
 
 <h1>MatterFlow</h1>
-<p><strong>Клиент Mattermost и eXpress для Windows</strong></p>
-<p>Переключайтесь между рабочими аккаунтами во вкладках<br>или откройте два чата рядом на разных мониторах.</p>
+<p><strong>Независимый клиент Mattermost и eXpress</strong></p>
+<p>Работайте с несколькими аккаунтами во вкладках и открывайте чаты рядом на разных мониторах.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Docs/download-ru-015.svg" width="324" height="66" alt="Скачать MatterFlow 0.1.5 Beta · Windows x64"></a></p>
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe"><img src="Assets/Badges/download-ru-015.svg" width="324" height="66" alt="Скачать MatterFlow 0.1.5 Beta · Windows x64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="324" height="66" alt="Скачать MatterFlow 0.2.1 · Windows x64"></a></p>
+<p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Docs/download-ru.svg" width="174" height="30" alt="Скачать 0.2.1 Alpha"></a><br>
-<small>Экспериментальная сборка для тестирования. Устанавливается вручную.</small></p>
-
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5"><img alt="Версия 0.1.5 Beta" src="https://img.shields.io/badge/%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F-0.1.5%20Beta-2264bd"></a>
-<img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
+<p><img alt="Платформа Windows x64" src="https://img.shields.io/badge/Windows-x64-2264bd">
 <a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
 
 <p><a href="CHANGELOG.md">Что нового</a> · <a href="#установка">Установка</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 </div>
 
-![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/screenshots/chat.png)
+| Платформа | Версия | Установка | Файлы выпуска |
+| --- | --- | --- | --- |
+| Windows x64 | [0.1.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.1.5) | Основной канал обновлений | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json) |
+| Windows x64 | [0.2.1](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1) | Предварительный выпуск, вручную | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SBOM.json) |
+| Android | **0.0.1 Beta** | В разработке | APK пока недоступен |
 
-<p align="center"><a href="Docs/screenshots/light.png">Светлая тема</a> · <a href="Docs/screenshots/thread.png">Чат с открытым обсуждением</a></p>
+![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/Screenshots/Windows/chat.png)
 
-## Как устроен MatterFlow
+<p align="center"><a href="Docs/Screenshots/Windows/light.png">Светлая тема</a> · <a href="Docs/Screenshots/Windows/thread.png">Чат с открытым обсуждением</a></p>
+
+## Возможности Windows
 
 MatterFlow — независимая альтернатива Mattermost Desktop. Клиент Mattermost написан на Rust с интерфейсом на egui. Для eXpress открывается официальный веб-клиент через Microsoft WebView2. Если вы пользуетесь только Mattermost, WebView2 не нужен.
 
@@ -34,21 +38,21 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 | Упорядочить чаты | Выделите несколько чатов с Ctrl или Shift и перетащите их в папку. Категории Mattermost синхронизируются, умные папки остаются на устройстве. |
 | Вернуться к контексту | Нажмите на цитату, чтобы перейти к оригиналу. В личной переписке можно показывать ответы прямо в чате. |
 | Отправить снимок экрана | Вставьте его через Ctrl+V и откройте миниатюру. Обрезка, стрелки и выделение применяются к копии. |
-| Ответить позже | Выберите «Напомнить» в меню сообщения. Если сервер поддерживает отложенную отправку, её можно настроить через календарь у поля ввода. |
+| Ответить позже | Выберите «Напомнить» в меню сообщения. Если сервер поддерживает отложенную отправку, её можно настроить через контекстное меню кнопки отправки. |
 
-Возможности в таблице относятся к Mattermost. [Функции eXpress](Docs/EXPRESS.md) зависят от веб-клиента и настроек вашей организации.
+Возможности в таблице относятся к Mattermost. [Функции eXpress](Docs/Windows/EXPRESS.md) зависят от веб-клиента и настроек вашей организации.
 
 ## Установка
 
-1. [Скачайте установщик для Windows x64](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/MatterFlow-0.1.5-Setup-x64.exe) и запустите его под своей учётной записью. Права администратора не нужны.
+1. Выберите версию Windows в таблице выше и запустите скачанный установщик под своей учётной записью. Права администратора не нужны.
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Сервисы».
 
-**Канал обновлений.** Встроенная проверка предлагает только выпуски Beta. Чтобы попробовать [0.2.1](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1), закройте MatterFlow через трей и запустите установщик Alpha вручную.
+Встроенная проверка в Windows остаётся на **0.1.5 Beta**. Чтобы перейти на 0.2.1, закройте MatterFlow через значок в трее и запустите установщик вручную.
 
-**Безопасность.** Приложение и установщик пока без цифровой подписи. [Контрольные суммы SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SHA256SUMS.txt) · [Состав сборки](https://github.com/Bedmah/MatterFlow/releases/download/v0.1.5/SBOM.json)
+Приложение и установщик пока без цифровой подписи. Для проверки файла используйте SHA-256 выбранного выпуска.
 
-## Что попробовать в 0.2.1 Alpha
+## Что попробовать в 0.2.1
 
 - **Каналы.** Нажмите на число участников, чтобы увидеть администраторов и добавить коллег. В описании канала ссылки открываются по нажатию на подпись.
 - **Пересылка.** Нажмите правой кнопкой на сообщение в канале или группе и выберите «Переслать». Ссылка появится в черновике выбранного чата. Перед отправкой можно дописать комментарий.
@@ -64,9 +68,9 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 <details>
 <summary>Новые экраны на демонстрационных данных</summary>
 
-![Заявки Jira с фильтром по нескольким статусам](Docs/screenshots/jira.png)
+![Заявки Jira с фильтром по нескольким статусам](Docs/Screenshots/Windows/jira.png)
 
-[Мастер настройки](Docs/screenshots/setup.png) · [Поиск сотрудников](Docs/screenshots/people.png) · [Орфография](Docs/screenshots/spelling.png) · [Перенос файла в чат](Docs/screenshots/drag.png)
+[Мастер настройки](Docs/Screenshots/Windows/setup.png) · [Поиск сотрудников](Docs/Screenshots/Windows/people.png) · [Орфография](Docs/Screenshots/Windows/spelling.png) · [Перенос файла в чат](Docs/Screenshots/Windows/drag.png)
 
 </details>
 
@@ -83,9 +87,11 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ## Документация
 
-[Jira](Docs/JIRA.md) · [Active Directory](Docs/AD.md) · [Сетевые обращения и хранение данных](Docs/SECURITY-AD-JIRA.md)
+[Исходники Windows](Windows/) · [Структура проекта](Docs/README.md) · [Сообщить об ошибке](https://github.com/Bedmah/MatterFlow/issues)
 
-[Возможности и ограничения](Docs/COMPATIBILITY_MATRIX.md) · [Развёртывание](Docs/DEPLOYMENT.md) · [Приватность](Docs/PRIVACY.md) · [Безопасность](Docs/SECURITY.md) · [Сборка](Docs/BUILD.md) · [Замеры производительности](Docs/PERFORMANCE.md) · [Лицензии](Docs/THIRD_PARTY_NOTICES.md)
+[Jira](Docs/Windows/JIRA.md) · [Active Directory](Docs/Windows/AD.md) · [Сетевые обращения и хранение данных](Docs/Windows/SECURITY-AD-JIRA.md)
+
+[Возможности и ограничения](Docs/Windows/COMPATIBILITY_MATRIX.md) · [Развёртывание](Docs/Windows/DEPLOYMENT.md) · [Приватность](Docs/Windows/PRIVACY.md) · [Безопасность](SECURITY.md) · [Сборка](Docs/Windows/BUILD.md) · [Замеры производительности](Docs/Windows/PERFORMANCE.md) · [Лицензии](Docs/Windows/THIRD_PARTY_NOTICES.md)
 
 ## Связь с разработчиком
 

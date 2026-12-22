@@ -2,5 +2,5 @@
 *.png binary
 *.ico binary
 # Preserve the bytes of the frequency tables embedded in the EXE.
-Source/assets/spell/frequency-*.txt -text
-Source/assets/spell/hunspell/** linguist-vendored=true
+Windows/assets/spell/frequency-*.txt -text
+Windows/assets/spell/hunspell/** linguist-vendored=true

@@ -25,3 +25,19 @@
 **/pattern.a8
 **/TASKS_*.md
 **/CONTINUE.md
+
+# Local packages, Android build output and signing material
+**/.gradle/
+**/.kotlin/
+**/local.properties
+**/keystore.properties
+**/signing.properties
+**/build/
+**/out/
+*.apk
+*.aab
+*.idsig
+*.keystore
+*.jks
+*.p12
+*.a8
