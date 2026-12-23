@@ -73,7 +73,7 @@ internal fun versionRequest(contents:Boolean,fixture:String?=null):Request{
 
 private suspend fun requestVersion(request:Request):VersionResult=suspendCancellableCoroutine{continuation->
  val call=publicClient.newCall(request)
- continuation.invokeOnCancellation{call.cancel()}
+ continuation.invokeOnCancellation{publicClient.dispatcher.executorService.execute{call.cancel()}}
  call.enqueue(object:Callback{
   override fun onFailure(call:Call,e:IOException){continuation.resume(VersionResult.Offline)}
   override fun onResponse(call:Call,response:Response){

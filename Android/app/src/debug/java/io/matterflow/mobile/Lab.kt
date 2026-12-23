@@ -30,6 +30,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
  }
  fun id(i:Int)=i.toString().padStart(26,'a')
  val now=System.currentTimeMillis()
+ @Volatile var logoutCount=0
  val me=id(1)
  val team=id(500)
  val users=listOf("Демо Тест","Ева Лесова","Игорь Давыдов","Алиса Озёрная","Денис Яров","Софья Весна","Юрий Тестов","Вера Мирная").mapIndexed{i,name->
@@ -84,6 +85,19 @@ class Fixture(context:android.content.Context):Dispatcher(){
   event("posted","post",msg)
   event("posted","post",msg)
  }
+ @Synchronized fun burst(online:Boolean,count:Int=4,group:Boolean=false,channel:Boolean=false):List<JSONObject>{
+  val room=rooms[if(channel)0 else if(group)7 else 1]
+  val batch=List(count){i->
+   val t=System.currentTimeMillis()+i
+   val p=obj("id" to id(seq++),"user_id" to id(if(group)2+i%2 else 2),"channel_id" to room.s("id"),
+    "message" to "Тест "+(i+1),"create_at" to t)
+   room.put("last_post_at",t).put("total_msg_count",room.optInt("total_msg_count")+1)
+   posts.add(0,p)
+   if(online){event("posted","post",p);event("posted","post",p)}
+   p
+  }
+  return batch
+ }
  @Synchronized fun simulate(){
   val t=System.currentTimeMillis()
   val msg=obj("channel_id" to id(101),"id" to id(seq++),"user_id" to id(2),"message" to "Фоновая проверка","create_at" to t)
@@ -102,7 +116,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
   category(601,"custom","Проекты",107,102),category(602,"custom","Студия",108,112),
   category(603,"channels","Channels",100,104,111,114),category(604,"direct_messages","Direct messages",106,109,110,113))
  @Volatile var updateCode=200
- @Volatile var androidRelease="0.0.1"
+ @Volatile var androidRelease=BuildConfig.VERSION_NAME
  @Volatile var peerRead=false
  @Synchronized fun remotePin(){
   val fav=categories[0]
@@ -121,6 +135,10 @@ class Fixture(context:android.content.Context):Dispatcher(){
    path=="/versionall.txt"->{
     if(request.method!="GET"||request.getHeader("Authorization")!=null||request.getHeader("Cookie")!=null)MockResponse().setResponseCode(401)
     else MockResponse().setResponseCode(updateCode).setBody("windows - \"9.0.0\"\nandroid - \"$androidRelease\"\n")
+   }
+   path=="users/logout"&&request.method=="POST"&&request.getHeader("Authorization") in setOf("Bearer synthetic","Bearer second")->{
+    logoutCount++
+    ok(obj("status" to "OK"))
    }
    path=="users/login"&&b.s("password")!="demo"->MockResponse().setResponseCode(401)
    path=="users/login"->ok(users[0]).setHeader("Token","synthetic")
@@ -178,6 +196,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
    path.endsWith("/pinned")->list(posts.filter{it.s("channel_id")==parts[1]&&it.optBoolean("is_pinned")})
    path.endsWith("/flagged")->list(posts.take(1))
    path.startsWith("files/"+id(9100))->MockResponse().setHeader("Content-Type","image/png").setBody(logo.clone())
+   path.startsWith("users/")&&path.endsWith("/image")->MockResponse().setHeader("Content-Type","image/png").setBody(logo.clone())
    path.endsWith("/image")->MockResponse().setResponseCode(404)
    path.endsWith("/posts/unread")->{
     val items=posts.filter{it.s("channel_id")==parts[3]}

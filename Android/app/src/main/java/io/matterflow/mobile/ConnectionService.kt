@@ -4,6 +4,7 @@ import android.app.*
 import android.content.*
 import android.net.*
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
@@ -13,6 +14,7 @@ class FlowApp:Application(){
  val flow by lazy{Flow(this)}
  override fun onCreate(){
   super.onCreate()
+  createNoticeChannels()
   if(Lab.testing)Lab.start(this)
  }
 }
@@ -37,24 +39,36 @@ class ConnectionService:Service(){
   }
   override fun onLost(current:Network){if(last==current)last=null}
  }
+ private val wake=object:BroadcastReceiver(){
+  override fun onReceive(context:Context,intent:Intent){
+   if(intent.action==PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED&&!getSystemService(PowerManager::class.java).isDeviceIdleMode)
+    flow.networkRestored()
+  }
+ }
  private fun notification(online:Boolean):Notification {
   val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java)
    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-  return Notification.Builder(this,"connection").setSmallIcon(R.drawable.notice)
+  return Notification.Builder(this,SERVICE_CHANNEL).setCategory(Notification.CATEGORY_SERVICE).setSmallIcon(R.drawable.notice)
    .setContentTitle("MatterFlow").setContentText(if(online)"Уведомления подключены" else "Восстанавливаем соединение…")
    .setOngoing(true).setOnlyAlertOnce(true).setShowWhen(false)
    .setVisibility(Notification.VISIBILITY_SECRET).setContentIntent(open).build()
  }
  override fun onBind(intent:Intent?):IBinder?=null
  override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
-  nm.createNotificationChannel(NotificationChannel("connection","Фоновая связь",NotificationManager.IMPORTANCE_LOW))
+  createNoticeChannels()
   try{startForeground(6001,notification(false))}catch(_:RuntimeException){
    flow.serviceFailed();stopSelf();return START_NOT_STICKY
   }
   if(!flow.alerts||!canNotify()){stopSelf();return START_NOT_STICKY}
+  if(intent==null)flow.resumeService()
   flow.serviceAttached(true)
   if(observer==null){
    runCatching{network.registerDefaultNetworkCallback(callback)}
+   runCatching{
+    val filter=IntentFilter(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+    if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(wake,filter,RECEIVER_NOT_EXPORTED)
+    else registerReceiver(wake,filter)
+   }
    observer=tasks.launch{
     snapshotFlow{Triple(flow.alerts,flow.loading||flow.account!=null,flow.live)}.collectLatest{(allowed,ready,live)->
      if(!allowed||!ready||!canNotify())stopSelf()
@@ -66,6 +80,7 @@ class ConnectionService:Service(){
  }
  override fun onDestroy(){
   tasks.cancel()
+  runCatching{unregisterReceiver(wake)}
   runCatching{network.unregisterNetworkCallback(callback)}
   flow.serviceAttached(false)
   super.onDestroy()

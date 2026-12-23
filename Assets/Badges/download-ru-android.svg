@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="332" height="80" viewBox="0 0 332 80" role="img" aria-label="Скачать для Android · 0.0.1 Beta   ·   Android 9+ · APK">
+<svg xmlns="http://www.w3.org/2000/svg" width="332" height="80" viewBox="0 0 332 80" role="img" aria-label="Скачать для Android · 0.0.2 Beta   ·   Android 9+ · APK">
   <defs>
     <linearGradient id="surface" x2="1" y2=".6">
       <stop stop-color="#105B51"/><stop offset="1" stop-color="#0A413F"/>
@@ -9,7 +9,7 @@
   <path fill="#fff" fill-rule="evenodd" d="M17 49a20 19 0 0 1 40 0zM28 42a2 2 0 1 0 4 0 2 2 0 1 0-4 0m14 0a2 2 0 1 0 4 0 2 2 0 1 0-4 0"/>
   <g font-family="Segoe UI, Arial, sans-serif">
     <text x="72" y="35" font-size="18" font-weight="700" fill="#fff">Скачать для Android</text>
-    <text x="72" y="57" font-size="14" fill="#CAF8EA">0.0.1 Beta   ·   Android 9+ · APK</text>
+    <text x="72" y="57" font-size="14" fill="#CAF8EA">0.0.2 Beta   ·   Android 9+ · APK</text>
   </g>
   <path d="M299 29v15m-6-6 6 6 6-6m-15 9v3h18v-3" stroke="#CAF8EA" stroke-width="2.1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

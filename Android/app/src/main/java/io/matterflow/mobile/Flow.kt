@@ -34,6 +34,13 @@ fun shouldNotify(room:Room,p:Post,me:String,mention:Boolean,presence:String?,vis
  if(p.ch!=room.id||visible||p.deleted||p.uid==me||room.muted||room.push=="none"||presence==null||presence=="dnd")return false
  return mention||room.push=="all"||room.kind=="D"||room.kind=="G"
 }
+// Closing even an idle TLS socket can write close_notify. Run outside the
+// session job so switching accounts cannot cancel cleanup of the previous one.
+internal fun CoroutineScope.releaseTransport(socket:WebSocket?,vararg clients:Closeable?)=launch(Dispatchers.IO){
+ try{socket?.cancel()}catch(_:Exception){}
+ for(client in clients)try{client?.close()}catch(_:Exception){}
+}
+
 class Flow(val app:Application) {
  private val processScope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
  private val config=app.getSharedPreferences("options",0)
@@ -385,6 +392,8 @@ class Flow(val app:Application) {
    finally{probeLock.unlock()}
   }
  }
+ var connectionHidden by mutableStateOf(app.connectionHidden())
+  private set
  var background by mutableStateOf(false)
   private set
  var allowed by mutableStateOf(app.canNotify())
@@ -395,11 +404,17 @@ class Flow(val app:Application) {
  private fun service()=Intent(app,ConnectionService::class.java)
  fun alerts(enable:Boolean){
   dismissAlerts();alerts=enable;prefs()
-  if(!enable)clearNotices()
+  if(!enable){
+   config.edit().remove("noticeCheckpoint").apply()
+   gap=null;syncing?.cancel();recoveryJob?.cancel();clearNotices()
+  }
   checkPermission()
  }
  fun checkPermission(){
+  val wasAllowed=allowed
   allowed=app.canNotify()
+  if(wasAllowed&&!allowed)clearNotices()
+  connectionHidden=app.connectionHidden()
   if(!alerts||!allowed||account==null){
    if(background||starting)app.stopService(service())
    starting=false
@@ -411,19 +426,42 @@ class Flow(val app:Application) {
  fun serviceFailed(){starting=false;error="Не удалось включить фоновую связь. Проверьте ограничения Android."}
  fun serviceAttached(connected:Boolean){
   starting=false;background=connected
-  if(connected)connect()else if(!started)disconnect()
+  if(connected){connect();if(!started)checkpoint()}else if(!started)disconnect()
  }
  private fun disconnect(){
-  resetTyping();reconnect?.cancel();ws?.cancel();ws=null;live=false
+  watchdog?.cancel();resetTyping();reconnect?.cancel()
+  val previous=ws
+  ws=null;live=false
+  if(previous!=null)processScope.releaseTransport(previous)
  }
  fun networkRestored(){
   if(!background)return
-  disconnect();retry=2;connect()
+  rememberGap();disconnect();retry=2;connect()
+ }
+ // Only for Android restarting a sticky service. An ordinary login must not replay old chats.
+ private var stickyRestart=false
+ private var checkpointJob:Job?=null
+ fun resumeService(){
+  stickyRestart=true
+  if(rooms.isNotEmpty())recoverSticky()
+ }
+ private fun checkpoint(){
+  if(!alerts||!allowed||account==null||gap!=null||!live)return
+  config.edit().putString("noticeOwner",nonce).putLong("noticeCheckpoint",System.currentTimeMillis()).apply()
+ }
+ private fun recoverSticky(){
+  if(!stickyRestart||rooms.isEmpty())return
+  stickyRestart=false
+  if(!alerts||!allowed||nonce.isBlank()||config.getString("noticeOwner","")!=nonce)return
+  val last=config.getLong("noticeCheckpoint",0)
+  val now=System.currentTimeMillis()
+  if(last<=0L||last>=now)return
+  val since=maxOf(last,now-15*60_000L)
+  gap=rooms.associate{it.id to it.copy(time=since,mentions=0)}
+  if(live)syncNotices()
  }
  private var retry=1
  private val delivered=android.util.LruCache<String,Boolean>(512)
- private val notified=mutableMapOf<String,String>()
- private val notifiedPosts=mutableMapOf<String,String>()
  private val waiting=linkedMapOf<String,Pair<Post,Boolean>>()
  private var syncing:Job?=null
  private var waitingIntent:Intent?=null
@@ -437,6 +475,7 @@ class Flow(val app:Application) {
   if(nonce.isEmpty()||intent.getStringExtra("notice")!=nonce)return
   val id=intent.getStringExtra("room")?:return
   val thread=intent.getStringExtra("root").orEmpty()
+  clearNotice(id,thread)
   if(rooms.isEmpty()){pendingNotice=id;pendingThread=thread}
   else rooms.find{it.id==id}?.let{open(it,thread)}
  }
@@ -515,9 +554,10 @@ class Flow(val app:Application) {
   appUpdates.foreground(false)
   receipts.clear();denied.clear();pluginMissing=false;nextProbe=0
   generation++;navId++;sessionJob.cancel();sessionJob=SupervisorJob()
-  reconnect?.cancel();ws?.cancel();ws=null;api?.close();jira?.close();jira=null
-  api=null;live=false;account=s;profile=null;picture=null;forward=null;chat=null;busyAction=false;folderEditor=null;stack.clear()
-  allowTyping=true;allowActivity=false;allowMood=false;limitedPreview=false;nameRequests.clear()
+  disconnect()
+  processScope.releaseTransport(null,api,jira)
+  api=null;jira=null;account=s;profile=null;picture=null;forward=null;chat=null;busyAction=false;folderEditor=null;stack.clear()
+  allowTyping=true;allowActivity=false;allowMood=false;limitedPreview=false;policyReady=false;userReady=false;userPush="";gap=null;needsRooms=false;recoveryRetries=0;syncing=null
   flatDM=s?.let{config.getBoolean(it.scope+"inline",false)}?:false
   visibleIds.clear();lastActive.clear();checked.clear();wanted.clear();versions.clear()
   lookupNames.clear();missed.evictAll();glyphCache.evictAll();failedIcons.evictAll();custom=emptyMap();iconsFailed=false;iconsLoading=false
@@ -536,7 +576,7 @@ class Flow(val app:Application) {
   }
   api=a;people[me]=s.user;loadIcons()
   appUpdates.foreground(started)
-  runTask(true){val full=io{person(a.get("users/me"))};if(full.id==me)people[me]=full}
+  runTask(true){val raw=io{a.get("users/me")};val full=person(raw);if(full.id==me){people[me]=full;setPushPrefs(raw)}}
   runTask {
     val prefs=io {store.read(s.scope+"integrations").ifBlank{"{}"}.let(::JSONObject)}
     jiraHost=prefs.s("jira");express=prefs.s("express")
@@ -551,8 +591,7 @@ class Flow(val app:Application) {
    val cfg=io{a.get("config/client?format=old")}
    allowTyping=cfg.optBoolean("EnableUserTypingMessages",true)
    if(!allowTyping)resetTyping()
-   limitedPreview=cfg.s("PushNotificationContents").lowercase() in setOf("generic","generic_no_channel")
-   if(limitedPreview&&notified.isNotEmpty())clearNotices()
+   setPreviewPolicy(cfg)
    allowActivity=cfg.optBoolean("EnableLastActiveTime",false)
    allowMood=cfg.optBoolean("EnableCustomUserStatuses",false)
    if(allowActivity)chat?.let{watch(it.room.peer,true)}
@@ -564,19 +603,20 @@ class Flow(val app:Application) {
  }
  fun logout(expired:Boolean=false){
    val s=account?:return
-   clearNotices()
-   val next=sessions.drop(1)
+   val next=sessions.filterNot{it.base==s.base&&it.user.id==s.user.id}
    sessions=next;select(next.firstOrNull())
    if(next.isEmpty())rememberAccounts()
    if(expired)return
    processScope.launch(disk){store.removeScope(s.scope)}
-   processScope.launch(Dispatchers.IO){runCatching{Api(s.base,s.key,trustContext=if(s.embedded)app else null).raw("users/logout","POST")}}
+   processScope.launch(Dispatchers.IO){
+    runCatching{Api(s.base,s.key,trustContext=if(s.embedded)app else null).use{it.raw("users/logout","POST")}}
+   }
  }
  fun active(v:Boolean){
   started=v
   appUpdates.foreground(v&&api!=null)
   if(v){checkPermission();connect();visibleIds.keys.forEach{watch(it)};chat?.let{watch(it.room.peer);posts.take(20).forEach{p->watch(p.uid)}};if(rooms.isNotEmpty()){refresh();reload()}}
-  else {resetTyping();flushDraft();if(!background&&!starting)disconnect()}
+  else {resetTyping();flushDraft();if(!background&&!starting)disconnect()else checkpoint()}
  }
  fun runTask(quiet:Boolean=false,block:suspend ()->Unit)=scope.launch{
   try{block()}catch(e:CancellationException){throw e}catch(e:Exception){
@@ -599,9 +639,14 @@ class Flow(val app:Application) {
    override fun onFailure(socket:WebSocket,t:Throwable,r:Response?){lost(socket)}
    fun lost(socket:WebSocket){processScope.launch{
     if(epoch!=generation||socket!==ws)return@launch
-    resetTyping();ws=null;live=false;reconnect=scope.launch{delay(retry*1000L);retry=(retry*2).coerceAtMost(60);connect()}
+    rememberGap();watchdog?.cancel();resetTyping();ws=null;live=false;reconnect=scope.launch{delay(retry*1000L);retry=(retry*2).coerceAtMost(60);connect()}
    }}
   })
+  val connecting=ws
+  watchdog=scope.launch{
+   delay(22000)
+   if(ws===connecting&&!live){rememberGap();disconnect();connect()}
+  }
  }
  private fun soon(){
   if(!started||updates?.isActive==true)return
@@ -615,22 +660,23 @@ class Flow(val app:Application) {
     val dm=rooms.find{it.id==ch}?.let{Direct.of(it,me)}?:return
     receipts.event(dm,e,posts+listOfNotNull(latest[ch]))
    }
-   "hello"->{if(!started||waiting.isNotEmpty())syncNotices();if(retry>1&&started){checked.clear();visibleIds.keys.forEach{watch(it)};refresh();reload();loadIcons();chat?.let{watch(it.room.peer)}};retry=1;live=true}
+   "hello"->{watchdog?.cancel();live=true;recoveryRetries=0;if(gap!=null||waiting.isNotEmpty())syncNotices();if(retry>1&&started){checked.clear();visibleIds.keys.forEach{watch(it)};refresh();reload();loadIcons();chat?.let{watch(it.room.peer)}};retry=1}
    "posted","post_edited","post_deleted"->{
     val p=runCatching{post(JSONObject(d.s("post")))}.getOrNull()?:return
     if(ev=="post_deleted"||p.deleted){
      waiting.remove(p.id)
-     if(notifiedPosts[p.ch]==p.id)clearNotice(p.ch)
+     cards.remove(scope,p.ch,p.id)
      erase(p);soon();return
     }
     if(p.id in tombstones)return
     if(ev=="post_edited"){
      waiting.remove(p.id)
-     if(notifiedPosts[p.ch]==p.id)clearNotice(p.ch)
+     cards.remove(scope,p.ch,p.id)
     }
     if(ev=="posted"&&p.uid!=me){
      val mentioned=runCatching{JSONArray(d.s("mentions")).strings().contains(me)}.getOrDefault(false)
      incoming(p,mentioned,hint=d.s("sender_name"))
+     if(background&&!started&&checkpointJob?.isActive!=true)checkpointJob=scope.launch{delay(1200);checkpoint()}
     }
     if(!started)return
     upsert(p)
@@ -651,33 +697,51 @@ class Flow(val app:Application) {
     updateTyping()
    }
    "status_change"->updatePresence(d)
-   "user_updated"->runCatching{person(JSONObject(d.s("user")))}.getOrNull()?.let{if(it.id in people)people[it.id]=it}
+   "user_updated"->runCatching{JSONObject(d.s("user"))}.getOrNull()?.let{raw->
+    val user=runCatching{person(raw)}.getOrNull()?:return@let
+    if(user.id in people)people[user.id]=user
+    if(user.id==me&&raw.has("notify_props"))setPushPrefs(raw)
+   }
    "emoji_added","emoji_deleted"->loadIcons()
    "user_removed"->{if(d.s("user_id")==me){val ch=d.s("channel_id").ifBlank{e.o("broadcast").s("channel_id")};revoke(ch)};soon()}
-   "channel_viewed"->{if(d.s("user_id")==me||d.s("user_id").isBlank())clearNotice(d.s("channel_id"));soon()}
-   "channel_member_updated","user_added","direct_added","group_added"->if(started)soon()else syncNotices()
+   "channel_viewed"->{
+    val ch=d.s("channel_id").ifBlank{e.o("broadcast").s("channel_id")}
+    if(d.s("user_id")==me||d.s("user_id").isBlank())clearNotice(ch,if(rooms.any{it.id==ch&&flat(it)})null else "")
+    soon()
+   }
+   "channel_member_updated","user_added","direct_added","group_added"->if(started)soon()else syncNotices(membership=true)
    "sidebar_category_updated","sidebar_category_created","sidebar_category_order_updated","sidebar_category_deleted","preferences_changed","preferences_deleted"->soon()
-   "channel_updated","thread_updated","thread_read_changed","post_unread","channel_deleted"->soon()
+   "channel_deleted"->{val ch=d.s("channel_id").ifBlank{e.o("broadcast").s("channel_id")};if(ch.isNotBlank())revoke(ch);soon()}
+   "thread_read_changed"->{val id=d.s("thread_id");if(id.isNotBlank())cards.readThread(id);soon()}
+   "channel_updated","thread_updated","post_unread"->soon()
   }
  }
- private fun clearNotice(ch:String){
-  waiting.entries.removeAll{it.value.first.ch==ch}
-  notifiedPosts.remove(ch)
-  val id=notified.remove(ch)?:return
-  app.getSystemService(NotificationManager::class.java).cancel(id,2)
+ private val cards=ChatNotifications(app)
+ internal fun dismissNotice(tag:String){cards.dismiss(tag)}
+ private var userPush=""
+ private var policyReady=false
+ private var userReady=false
+ private var gap:Map<String,Room>?=null
+ private var needsRooms=false
+ private var recoveryJob:Job?=null
+ private var watchdog:Job?=null
+ private fun rememberGap(){
+  if(alerts&&allowed&&gap==null&&rooms.isNotEmpty())gap=rooms.associateBy{it.id}
+ }
+ private fun clearNotice(ch:String,root:String?=null){
+  waiting.entries.removeAll{(_,v)->v.first.ch==ch&&(root==null||v.first.root==root)}
+  cards.clear(ch,root)
  }
  private fun clearNotices(){
-  val nm=app.getSystemService(NotificationManager::class.java)
-  nm.activeNotifications.filter{it.id==2&&it.tag!=null}.forEach{nm.cancel(it.tag,it.id)}
-  notified.clear();notifiedPosts.clear();waiting.clear()
+  cards.clearAll();waiting.clear()
  }
- private val nameRequests=mutableMapOf<String,Deferred<Person?>>()
  private fun incoming(p:Post,mentioned:Boolean,queue:Boolean=true,hint:String=""){
-  if(!alerts||!allowed||p.uid==me||p.deleted||p.id in tombstones||delivered.get(p.id)==true)return
+  val a=api?:return
+  if(!alerts||!allowed||p.id.isEmpty()||p.uid==me||p.deleted||p.id in tombstones||delivered.get(p.id)==true)return
   val r=rooms.firstOrNull{it.id==p.ch}
-  if(r==null||presence[me]==null){
+  if(r==null||!userReady||!policyReady||presence[me]==null&&queue){
    if(queue){
-    if(waiting.size>=50)waiting.remove(waiting.keys.first())
+    if(waiting.size>=80)waiting.remove(waiting.keys.first())
     val full=effectiveMode==NoticeMode.FULL
     waiting[p.id]=p.copy(text=if(full)p.text.take(500) else "",files=if(full)p.files.take(2) else emptyList(),reacts=emptyMap()) to mentioned
     syncNotices()
@@ -685,84 +749,115 @@ class Flow(val app:Application) {
    return
   }
   delivered.put(p.id,true)
-  if(!shouldNotify(r,p,me,mentioned,presence[me],started&&page=="chat"&&inCurrent(p.ch,p.root)))return
-  val nm=app.getSystemService(NotificationManager::class.java)
+  val rule=noticeRule(r,userPush)
+  if(!shouldNotify(r.copy(push=rule),p,me,mentioned,presence[me]?:"unknown",started&&page=="chat"&&inCurrent(p.ch,p.root)))return
   if(!app.canNotify())return
-  notifiedPosts[p.ch]=p.id
-  val name=people[p.uid]?.name.orEmpty().ifBlank{hint}
-  val a=api
-  if(p.event==null&&name.isBlank()&&p.uid.isNotBlank()&&effectiveMode!=NoticeMode.HIDDEN&&a!=null&&
-    (p.uid in nameRequests||nameRequests.size<4)){
-   // Coalesce missing authors. Never revive a read/deleted notice after a delayed lookup.
-   val task=nameRequests.getOrPut(p.uid){
-    scope.async(Dispatchers.IO){runCatching{a.people(listOf(p.uid)).firstOrNull{it.id==p.uid}}.getOrNull()}
-   }
-   runTask(true){
-    val author=withTimeoutOrNull(1200){task.await()}
-    if(task.isCompleted)nameRequests.remove(p.uid,task)
-    else task.invokeOnCompletion{processScope.launch{nameRequests.remove(p.uid,task)}}
-    if(api!==a||notifiedPosts[p.ch]!=p.id||!alerts||!allowed||!app.canNotify())return@runTask
-    val current=rooms.firstOrNull{it.id==p.ch}?:return@runTask
-    if(!shouldNotify(current,p,me,mentioned,presence[me],started&&page=="chat"&&inCurrent(p.ch,p.root)))return@runTask
-    if(author!=null&&author.id !in people)people[author.id]=author
-    publishNotice(nm,current,p,people[p.uid]?.name.orEmpty())
-   }
-  }else publishNotice(nm,r,p,name)
+  val sender=people[p.uid]?.name.orEmpty().ifBlank{hint}
+  val content=noticeText(effectiveMode,r,p,sender,standard.table,people)
+  cards.add(scope,a,nonce,r,p,if(flat(r))"" else p.root,effectiveMode,sender,content,images.get("users/"+p.uid+"/image_256"))
  }
- private fun publishNotice(nm:NotificationManager,r:Room,p:Post,name:String){
-  val text=noticeText(effectiveMode,r,p,name,standard.table,people)
-  val tag=notified.getOrPut(p.ch){UUID.randomUUID().toString()}
-  val intent=Intent(app,MainActivity::class.java).setAction(tag).putExtra("notice",nonce)
-   .putExtra("room",p.ch).putExtra("root",p.root).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-  val pi=PendingIntent.getActivity(app,0,intent,PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-  nm.createNotificationChannel(NotificationChannel("chat","Сообщения",NotificationManager.IMPORTANCE_DEFAULT))
-  val safe=Notification.Builder(app,"chat").setSmallIcon(R.drawable.notice)
-   .setContentTitle("MatterFlow").setContentText("Новое сообщение").build()
-  nm.notify(tag,2,Notification.Builder(app,"chat").setSmallIcon(R.drawable.notice).setContentTitle(text.title)
-   .setContentText(text.body).setStyle(Notification.BigTextStyle().bigText(text.body))
-   .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE)
-   .setPublicVersion(safe).setAutoCancel(true).setContentIntent(pi).build())
+ private fun setPushPrefs(user:JSONObject){
+  if(user.s("id")!=me)return
+  val push=user.o("notify_props").s("push")
+  if(userReady&&push=="none"&&userPush!=push)clearNotices()
+  userPush=push;userReady=true
  }
- // Fetch membership and our own presence once per recovery, never a polling loop.
- private fun syncNotices(){
+ private fun setPreviewPolicy(cfg:JSONObject){
+  val hidden=cfg.s("PushNotificationContents").lowercase() in setOf("generic","generic_no_channel")
+  if(hidden&&!limitedPreview)cards.clearAll()
+  limitedPreview=hidden;policyReady=true
+ }
+ private fun drainWaiting(){
+  for((p,mention) in waiting.values.toList()){
+   if(!userReady||!policyReady||rooms.none{it.id==p.ch})continue
+   waiting.remove(p.id)
+   incoming(p,mention,false)
+  }
+ }
+ // Reconcile on a gap or missing membership, not on every post. Keep queued events on transient failures.
+ private fun syncNotices(membership:Boolean=false){
   val a=api?:return;val uid=me;val tid=team
-  if(!alerts||syncing?.isActive==true)return
+  if(!alerts||!allowed)return
+  if(membership)needsRooms=true
+  if(syncing?.isActive==true)return
   syncing=runTask(true){
-   var drained=false
+   delay(310)
+   var failed=false
+   val previous=gap
+   val fetch=previous!=null||needsRooms||waiting.values.any{w->rooms.none{it.id==w.first.ch}}
+   needsRooms=false
    try{
-   delay(350)
-   val before=rooms.associateBy{it.id}
-   val version=versions[uid]
-   val stamp=fetchId
-   val self=io{JSONArray(a.raw("users/status/ids","POST",JSONArray(listOf(uid)))).rows().find{it.s("user_id")==uid}}
-   if(self!=null&&version==versions[uid])updatePresence(self)
-   val revision=folderVersion
-   val fresh=if(!started||waiting.values.any{it.first.ch !in before})io{a.loadRooms(tid,uid)} else null
-   if(fresh!=null&&stamp==fetchId){
-    rooms=fresh.first;if(revision==folderVersion&&!savingFolder)updateFolders(fresh.second)
-    before.keys.minus(rooms.map{it.id}.toSet()).forEach{revoke(it)}
-   }
-   val queued=waiting.values.toList();waiting.clear();drained=true
-   queued.forEach{(p,m)->incoming(p,m,false)}
-   if(fresh!=null&&!started){
-    val missed=rooms.filter{room->
-     val old=before[room.id]
-     old!=null&&room.time>old.time&&room.unread>0&&!room.muted&&room.push!="none"&&room.id !in notifiedPosts
-    }.sortedByDescending{it.time}.take(8)
-    for(room in missed){
-     val item=io{page(a.get("channels/"+room.id.seg()+"/posts?per_page=1&collapsedThreads="+!flat(room))).firstOrNull()}
-     if(item!=null&&item.ch==room.id&&item.time>before.getValue(room.id).time)
-      incoming(item,room.mentions>before.getValue(room.id).mentions,false)
+    if(!policyReady)setPreviewPolicy(io{a.get("config/client?format=old")})
+    if(!userReady)setPushPrefs(io{a.get("users/me")})
+    if(previous!=null||presence[me]==null){
+     val version=versions[uid]
+     val self=try{io{JSONArray(a.raw("users/status/ids","POST",JSONArray(listOf(uid)))).rows().find{it.s("user_id")==uid}}}
+      catch(e:CancellationException){throw e}catch(_:Exception){null}
+     if(self!=null&&version==versions[uid])updatePresence(self)
     }
-   }
-   }finally{
-    if(api===a&&waiting.isNotEmpty()){
-     // Events can arrive while missed rooms are being fetched, after the queue snapshot.
-     if(drained&&alerts&&allowed){syncing=null;syncNotices()}else waiting.clear()
+    val revision=folderVersion
+    val stamp=fetchId
+    if(fetch){
+     val fresh=io{a.loadRooms(tid,uid)}
+     if(stamp==fetchId){
+      val before=rooms
+      rooms=fresh.first
+      if(revision==folderVersion&&!savingFolder)updateFolders(fresh.second)
+      val ids=rooms.mapTo(hashSetOf()){it.id}
+      before.filterNot{it.id in ids}.forEach{revoke(it.id)}
+      rooms.filter{it.muted||it.push=="none"}.forEach{clearNotice(it.id)}
+     }
+     if(previous!=null&&gap===previous){
+      val missed=fresh.first.filter{room->
+       val old=previous[room.id]
+       old!=null&&canRecover(room,old.time,userPush)
+      }.sortedByDescending{it.time}.take(12)
+      for(room in missed){
+       if(!alerts||!allowed||gap!==previous)break
+       val old=previous.getValue(room.id)
+       val items=try{io{page(a.get("channels/"+room.id.seg()+"/posts?per_page=24&collapsedThreads=false&skipFetchThreads=true"))}}
+       catch(e:CancellationException){throw e}
+       catch(e:Remote){if(e.status==403||e.status==404)clearNotice(room.id) else failed=true;continue}
+       catch(_:Exception){failed=true;continue}
+       if(gap!==previous)break
+       val current=rooms.find{it.id==room.id}?:continue
+       if(noticeRule(current,userPush)=="none")continue
+       if(current.seen>room.seen||current.muted)continue
+       if(needsMentionSummary(room,old,userPush)&&presence[me]!="dnd"&&
+          !(started&&page=="chat"&&inCurrent(room.id,""))&&waiting.values.none{it.first.ch==room.id&&it.second}){
+        cards.mentionSummary(scope,nonce,room,effectiveMode)
+       }
+       val restored=recoveredPosts(room,old.time,uid,items)
+       // A channel mention counter alone cannot identify which post mentioned us.
+       for(p in restored){
+        val queued=waiting.remove(p.id)
+        incoming(p,queued?.second==true,false)
+       }
+      }
+      if(!failed&&live&&gap===previous){gap=null;checkpoint()}
+     }
+    }
+    drainWaiting()
+    if(fetch&&!failed)waiting.entries.removeAll{(_,value)->rooms.none{it.id==value.first.ch}}
+   }catch(e:CancellationException){throw e}
+   catch(_:Exception){failed=true;if(fetch)needsRooms=true;drainWaiting()}
+   finally{
+    if(api===a&&alerts&&allowed){
+     syncing=null
+     if(failed){
+      if(recoveryRetries<3){
+       recoveryJob?.cancel()
+       recoveryJob=scope.launch{delay(1500L shl recoveryRetries++);syncNotices()}
+      }
+     }else{
+      recoveryRetries=0
+      if(needsRooms||waiting.isNotEmpty()||gap!=null&&gap!==previous&&live)syncNotices()
+     }
     }
    }
   }
  }
+ private var recoveryRetries=0
  private fun revoke(id:String){
   receipts.forget(id)
   clearNotice(id)
@@ -787,7 +882,8 @@ class Flow(val app:Application) {
     if(stamp!=fetchId)return@runTask
     val known=pair.first.map{it.id}.toSet()
     rooms.filterNot{it.id in known}.forEach{revoke(it.id)}
-    rooms=pair.first;if(revision==folderVersion&&!savingFolder)updateFolders(pair.second)
+    rooms=pair.first;rooms.filter{it.muted||it.push=="none"}.forEach{clearNotice(it.id)};if(revision==folderVersion&&!savingFolder)updateFolders(pair.second)
+    recoverSticky()
     if(pendingNotice.isNotEmpty()){val id=pendingNotice;pendingNotice="";rooms.find{it.id==id}?.let{open(it,pendingThread)};pendingThread=""}
     val peers=(listOf(me)+rooms.map{it.peer}).filter{it.isNotBlank()}.distinct()
     users(peers)
@@ -922,7 +1018,7 @@ class Flow(val app:Application) {
   runTask{
    io{if(thread.isNotBlank())a.raw("users/me/teams/"+t.seg()+"/threads/"+thread.seg()+"/read/"+System.currentTimeMillis(),"PUT")
       else a.raw("channels/members/me/view","POST",obj("channel_id" to r.id))}
-   if(rooms.find{it.id==r.id}?.time==stamp)clearNotice(r.id)
+   if(rooms.find{it.id==r.id}?.time==stamp)clearNotice(r.id,if(flat(r))null else thread)
    if(thread.isEmpty())rooms=rooms.map{if(it.id==r.id&&it.time==stamp)it.copy(unread=0,mentions=0,seen=System.currentTimeMillis())else it}
    else topics=topics.map{if(it.root.id==thread)it.copy(unread=0)else it}
   }
@@ -1251,6 +1347,7 @@ class Flow(val app:Application) {
    val j=if(host.isNotBlank())Api(host,pat,true)else null
    if(j!=null)io{j.get("myself")}
    io{store.write(id,obj("jira" to host,"pat" to pat,"express" to ex).toString())}
+   processScope.releaseTransport(null,jira)
    jira=j;jiraHost=host;express=ex;page="home";issues=emptyList();error="Подключения сохранены"
   }
  }

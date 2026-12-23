@@ -1,6 +1,8 @@
 package io.matterflow.mobile
 
 import android.content.Context
+import kotlinx.coroutines.*
+import java.io.Closeable
 import android.util.Log
 import okhttp3.*
 import okhttp3.mockwebserver.*
@@ -40,7 +42,20 @@ internal object TlsChecks {
        val ready=accepted.await(4,TimeUnit.SECONDS);ws.cancel();ready
       }else client.newCall(request).execute().use{it.isSuccessful}
      }
-     client.connectionPool.evictAll()
+     if(label=="trusted"){
+      check(client.connectionPool.idleConnectionCount()>0)
+      var closedOffMain=false
+      runBlocking {
+       withContext(Dispatchers.Main){
+        releaseTransport(null,Closeable{
+         client.connectionPool.evictAll()
+         closedOffMain=android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()
+        }).join()
+       }
+      }
+      check(closedOffMain&&client.connectionPool.connectionCount()==0)
+      Log.i("MF_TLS_QA","logout-idle-socket PASS")
+     }else client.connectionPool.evictAll()
      val ok=result.getOrDefault(false)==expected && (expected||server.requestCount==0)
      val reason=if(ok)"" else result.exceptionOrNull()?.causes()?.joinToString(">"){it.javaClass.simpleName+":"+it.message?.take(90)}
      Log.i("MF_TLS_QA",label+" "+if(ok)"PASS" else "FAIL "+reason)

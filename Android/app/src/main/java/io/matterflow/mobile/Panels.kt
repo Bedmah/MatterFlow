@@ -68,7 +68,7 @@ import org.json.*
  AlertDialog(onDismissRequest=v::dismissAlerts,
   icon={Icon(Icons.Outlined.NotificationsActive,null,tint=accent)},
   title={Text("Уведомления в фоне")},
-  text={Text("Чтобы получать сообщения при закрытом окне, MatterFlow будет поддерживать соединение. Android покажет постоянное уведомление. По умолчанию видны отправитель и текст. Это можно изменить в настройках.")},
+  text={Text("Чтобы получать сообщения при закрытом окне, MatterFlow будет поддерживать соединение. Служебное уведомление о связи можно скрыть в настройках Android. По умолчанию видны отправитель и текст. Это можно изменить в настройках.")},
   confirmButton={TextButton({
    v.dismissAlerts()
    if(android.os.Build.VERSION.SDK_INT>=33&&!v.allowed)permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
@@ -197,7 +197,17 @@ import org.json.*
     else v.alerts(enable)
    }
    RowItem(Icons.Outlined.Visibility,"Содержимое уведомлений",if(v.limitedPreview)"Скрыто по настройкам сервера" else v.noticeMode.label){noticeMenu=true}
-   if(!v.allowed||v.alerts)RowItem(Icons.Outlined.Settings,"Настройки уведомлений Android"){
+   if(v.alerts&&v.allowed){
+    RowItem(Icons.Outlined.NotificationsActive,"Сообщения","Звук, вибрация и всплывающие уведомления в Android"){
+     ctx.openNotificationChannel(CHAT_CHANNEL)
+    }
+    RowItem(if(v.connectionHidden)Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+     if(v.connectionHidden)"Показать уведомление о связи" else "Скрыть уведомление о связи",
+     if(v.connectionHidden)"Включите «Фоновая связь» в Android" else "Отключите только «Фоновая связь». Уведомления чатов останутся включены."){
+     ctx.openNotificationChannel(SERVICE_CHANNEL)
+    }
+   }
+   if(!v.allowed)RowItem(Icons.Outlined.Settings,"Разрешить уведомления в Android","Проверьте разрешение и категорию «Сообщения»"){
     ctx.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,ctx.packageName))
    }
    if(v.alerts)RowItem(Icons.Outlined.BatteryStd,"Работа в фоне","Если уведомления задерживаются, проверьте ограничения батареи"){

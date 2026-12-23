@@ -7,12 +7,12 @@
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows также доступен eXpress.</p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="332" alt="Скачать для Windows · 0.2.1 Beta · x64 · EXE"></a>&nbsp;&nbsp;
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk"><img src="Assets/Badges/download-ru-android.svg" width="332" alt="Скачать для Android · 0.0.1 Beta · Android 9+ · APK"></a></p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="Assets/Badges/download-ru-android.svg" width="332" alt="Скачать для Android · 0.0.2 Beta · Android 9+ · APK"></a></p>
 <p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows и Android.</strong><br>
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-021-beta">Windows</a> · <a href="#android-001-beta">Android</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-021-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
 </div>
@@ -36,9 +36,9 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 Возможности в таблице относятся к Mattermost. [Функции eXpress](Docs/Windows/EXPRESS.md) зависят от веб-клиента и настроек вашей организации.
 
-## Android 0.0.1 Beta
+## Android 0.0.2 Beta
 
-Первый выпуск для Android 9 и новее. Войдите в Mattermost по адресу своего сервера и выберите команду. В списке чатов смахните в сторону, чтобы сменить папку, или нажмите на её название. Для отложенной отправки удерживайте кнопку отправки. Локальная проверка орфографии работает на русском и английском языках.
+Исправили вылет при выходе из аккаунта. Разверните уведомление, чтобы увидеть последние сообщения и аватары. После перерыва в сети приложение проверяет пропущенные сообщения. Поддерживается Android 9 и новее. Войдите в Mattermost по адресу своего сервера и выберите команду. В списке чатов смахните в сторону, чтобы сменить папку, или нажмите на её название. Для отложенной отправки удерживайте кнопку отправки. Локальная проверка орфографии работает на русском и английском языках.
 
 <p align="center"><img src="Docs/Screenshots/Android/chats.png" width="30%" alt="Список чатов"> <img src="Docs/Screenshots/Android/conversation.png" width="30%" alt="Переписка"> <img src="Docs/Screenshots/Android/folders.png" width="30%" alt="Перенос чата"></p>
 
@@ -47,7 +47,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SBOM.json) |
-| Android 9+ | [0.0.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.1) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/SBOM.json) |
+| Android 9+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SBOM.json) |
 
 ### Windows x64
 
@@ -61,7 +61,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ### Android 9+
 
-[Скачайте подписанный APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.1/MatterFlow-0.0.1.apk) и откройте его на телефоне. Уведомления в фоне включаются в настройках. [Руководство и исходники](Android/) · [Что нового](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.1)
+[Скачайте подписанный APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk) и откройте его на телефоне. Уведомления в фоне включаются в настройках. [Руководство и исходники](Android/) · [Что нового](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2)
 
 ## Что попробовать в 0.2.1 Beta
 

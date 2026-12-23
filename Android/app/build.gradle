@@ -12,9 +12,9 @@ android {
   applicationId="io.matterflow.mobile"
   minSdk=28
   targetSdk=36
-  versionCode=13
+  versionCode=15
   buildConfigField "boolean","PUBLIC_VERSION_TEST","false"
-  versionName="0.0.1"
+  versionName="0.0.2"
  }
  // Optional artwork for local builds. The directory is outside the source tree.
  if(project.hasProperty("mfLocalArt")) {

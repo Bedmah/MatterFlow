@@ -7,6 +7,7 @@
  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
  <application android:name=".FlowApp" android:allowBackup="false" android:label="MatterFlow" android:icon="@drawable/mark" android:theme="@style/Theme.Flow" android:usesCleartextTraffic="false" android:enableOnBackInvokedCallback="true">
   <meta-data android:name="android.content.APP_RESTRICTIONS" android:resource="@xml/restrictions"/>
+  <receiver android:name=".NoticeDismiss" android:exported="false"/>
   <service android:name=".ConnectionService" android:foregroundServiceType="remoteMessaging" android:exported="false" android:stopWithTask="false"/>
   <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize" android:launchMode="singleTop">
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

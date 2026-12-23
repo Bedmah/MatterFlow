@@ -74,7 +74,7 @@ class SafeStore(context:Context) {
 }
 
 data class Pick(val uri:Uri,val name:String,val size:Long,val mime:String)
-class Api(val base:String,private var token:String="",private val jira:Boolean=false,trustContext:Context?=null) {
+class Api(val base:String,private var token:String="",private val jira:Boolean=false,trustContext:Context?=null):java.io.Closeable {
  private val client=OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS).readTimeout(35,TimeUnit.SECONDS)
     .writeTimeout(90,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).apply{
      if(trustContext!=null){
@@ -90,7 +90,7 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
   if(token.isNotBlank())b.header("Authorization","Bearer "+token)
   return b
  }
- fun close(){client.dispatcher.cancelAll();client.connectionPool.evictAll()}
+ override fun close(){try{client.dispatcher.cancelAll()}finally{client.connectionPool.evictAll()}}
  private val socketClient by lazy{client.newBuilder().pingInterval(35,TimeUnit.SECONDS).build()}
  fun stream(events:WebSocketListener):WebSocket=socketClient.newWebSocket(request("websocket").build(),events)
  fun handshake()=obj("seq" to 1,"action" to "authentication_challenge","data" to obj("token" to token)).toString()
@@ -140,6 +140,7 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
  fun people(ids:Collection<String>)=ids.filter{it.isNotEmpty()}.distinct().chunked(100).flatMap {
   JSONArray(raw("users/ids","POST",JSONArray(it))).rows().map(::person)
  }
+ fun noticeAvatar(id:String)=call(request("users/"+id.seg()+"/image").build(),4).use{it.bytes(1024*1024)}
  fun picture(path:String,limit:Int=24*1024*1024)=call(request(path).build()).use{it.bytes(limit)}
  fun download(id:String,out:OutputStream){
   call(request("files/"+id.seg()).build()).use { r -> r.body!!.byteStream().use{it.copyTo(out)} }

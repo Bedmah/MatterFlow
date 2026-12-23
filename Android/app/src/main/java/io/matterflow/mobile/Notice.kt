@@ -30,3 +30,38 @@ fun noticeText(mode:NoticeMode,room:Room,p:Post,sender:String,emoji:Map<String,S
  }
  return NoticeText(title,body)
 }
+
+internal data class Conversation(val channel:String,val root:String)
+internal data class NoticeLine(val id:String,val uid:String,val time:Long,val name:String,val body:String)
+
+// Retain only the redacted lines that Android may display, never Post or attachment objects.
+internal class NoticeWindow {
+ private val lines=mutableListOf<NoticeLine>()
+ val messages get()=lines.toList()
+ fun add(item:NoticeLine):Boolean{
+  if(lines.any{it.id==item.id})return false
+  lines.add(item)
+  lines.sortBy{it.time}
+  if(lines.size>8)lines.removeAt(0)
+  return item in lines
+ }
+ fun remove(id:String)=lines.removeAll{it.id==id}
+ fun author(id:String,name:String){
+  if(name.isNotBlank())lines.replaceAll{if(it.uid==id)it.copy(name=name.snippet(80))else it}
+ }
+}
+
+internal fun noticeRule(room:Room,global:String)=room.push.takeIf{it in setOf("all","none","mention")}?:global
+internal fun canRecover(room:Room,oldTime:Long,global:String):Boolean{
+ val rule=noticeRule(room,global)
+ return !room.muted&&rule!="none"&&room.time>maxOf(oldTime,room.seen)&&room.unread>0&&
+  (room.kind in setOf("D","G")||rule=="all"||room.mentions>0)
+}
+internal fun recoveredPosts(room:Room,after:Long,me:String,items:List<Post>)=
+ items.asSequence().filter{it.ch==room.id&&!it.deleted&&it.time>maxOf(after,room.seen)&&it.uid!=me&&it.id.isNotBlank()}
+  .distinctBy{it.id}.sortedByDescending{it.time}.take(room.unread.coerceIn(0,8)).toList().asReversed()
+
+internal fun needsMentionSummary(room:Room,old:Room,global:String):Boolean{
+ return room.kind !in setOf("D","G")&&room.mentions>old.mentions&&
+  noticeRule(room,global)!="all"&&canRecover(room,old.time,global)
+}
