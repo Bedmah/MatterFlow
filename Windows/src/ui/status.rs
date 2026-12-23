@@ -31,6 +31,33 @@ pub(super) fn name(
     )
 }
 #[allow(clippy::too_many_arguments)]
+pub(super) fn list_name(
+    ui: &Ui,
+    m: &mut media::Media,
+    c: &Chat,
+    user: Option<&User>,
+    l: Lang,
+    at: Pos2,
+    label: &str,
+    f: FontId,
+    color: Color32,
+    width: f32,
+) {
+    render(
+        ui,
+        m,
+        &c.extra.cfg,
+        &c.extra.emoji,
+        user,
+        l,
+        at,
+        label,
+        f,
+        color,
+        width, false,
+    )
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw(
     ui: &Ui,
     m: &mut media::Media,
@@ -44,11 +71,27 @@ pub(super) fn draw(
     color: Color32,
     width: f32,
 ) {
+    render(ui,m,cfg,list,user,l,at,label,f,color,width,true)
+}
+#[allow(clippy::too_many_arguments)]
+fn render(
+    ui: &Ui,
+    m: &mut media::Media,
+    cfg: &serde_json::Value,
+    list: &[Emoji],
+    user: Option<&User>,
+    l: Lang,
+    at: Pos2,
+    label: &str,
+    f: FontId,
+    color: Color32,
+    width: f32, original_hint: bool,
+) {
     if !ui.is_rect_visible(place(at.x, at.y - 12., width.max(1.), 24.)) {
         return;
     }
     let hover=place(at.x,at.y-10.,width.min(label.chars().count() as f32 * f.size*0.58),20.);
-    if ui.rect_contains_pointer(hover)&&let Some(original)=user.and_then(User::original_spelling){
+    if original_hint && ui.rect_contains_pointer(hover)&&let Some(original)=user.and_then(User::original_spelling){
         Tooltip::always_open(ui.ctx().clone(),ui.layer_id(),ui.id().with(("original",label)),hover).show(|ui|{ui.label(original);});
     }
     let now = Timestamp::now();

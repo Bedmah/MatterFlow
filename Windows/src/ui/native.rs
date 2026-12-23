@@ -250,9 +250,12 @@ impl Services {
         let front = !hidden && ctx.input(|i| i.focused && i.viewport().minimized != Some(true));
         for (&p, n) in &mut self.natives {
             let Page::Native(i) = p else { continue };
-            let a = &self.cfg.native[&i];
+            let Some(a) = self.cfg.native.get(&i) else { continue };
             let detached = self.detached.contains(&p);
-            let visible = detached
+            let configuring=self.page==Page::Settings && front && match self.settings_section {
+                0=>self.mm_settings==p, 7=>self.cfg.ad.slot==i, _=>false,
+            };
+            let visible = detached || configuring
                 || self.page == p && !hidden && ctx.input(|i| i.viewport().minimized != Some(true));
             let s = &mut n.state;
             s.foreground = if detached {
@@ -287,7 +290,7 @@ impl Services {
                 n.media.poll(ctx, s)
             }
             if !visible || s.paused || s.api.is_none() || s.chat.extra.viewer.is_some() {
-                n.media.movie = None
+                n.media.poster = None;n.media.movie = None
             }
             if s.paused || s.api.is_none() || s.chat.extra.viewer.is_none() {
                 n.viewer = None

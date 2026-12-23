@@ -79,7 +79,7 @@ pub struct Extra {
     pub generation: u64,
     pub mention: Option<String>,
     pub alerts: VecDeque<(String, String, Alert)>,
-    seen: VecDeque<String>,
+    pub(super) seen: VecDeque<String>,
     last_type: Option<(String, String, Instant)>,
     pub cfg: Value,
     pub edit_user: Option<User>,
@@ -127,6 +127,9 @@ impl Extra {
         self.more_thread = false;
     }
     pub fn team_reset(&mut self) {
+        self.pending_status.clear();
+        self.fetching_status.clear();
+        self.unread=0;
         self.categories.clear();
         self.category_stale = false;
         self.tracked.clear();
@@ -1447,6 +1450,17 @@ impl Controller {
                 }
                 let ch = &self.chat.current;
                 let mut merged = std::mem::take(&mut self.chat.results);
+                if !older && std::mem::take(&mut self.chat.thread_ui.fetching_tail) {
+                    // A disjoint tail is a new window. Never glue it to older replies.
+                    merged.retain(|p|p.id==root);
+                    let thread=&mut self.chat.thread_ui;
+                    thread.smooth_tail=true;
+                    thread.after=false;
+                    thread.opening=true;
+                    thread.edge=0;
+                    thread.unread=0;
+                    thread.jump=None;
+                }
                 let previous = merged.len();
                 let full = posts.len() >= 60;
                 for p in posts.into_iter().filter(|p| {

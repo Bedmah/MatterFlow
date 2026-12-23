@@ -794,6 +794,27 @@ impl Api {
         drop(partial);
         Ok(())
     }
+    /// One inclusive range of an immutable Mattermost file. Keep authentication,
+    /// rate limits and the TLS policy on the same path as normal downloads.
+    pub async fn video_range(&self, file:&str, size:u64, start:u64, end:u64) -> Result<(reqwest::Response,bool)> {
+        if start > end || end>=size || size>512<<20 {return Err(Error::Protocol)}
+        let req=self.http.get(self.url(&format!("files/{}",id(file)?)))
+            .header(reqwest::header::ACCEPT_ENCODING,"identity")
+            .header(reqwest::header::RANGE,format!("bytes={start}-{end}"))
+            .timeout(Duration::from_secs(3600));
+        let r=tokio::time::timeout(Duration::from_secs(20),self.request(req)).await.map_err(|_|Error::Timeout)??;
+        let h=r.headers();
+        if h.get(reqwest::header::CONTENT_ENCODING).is_some_and(|s|!s.as_bytes().eq_ignore_ascii_case(b"identity")){return Err(Error::Protocol)}
+        let span=h.get(reqwest::header::CONTENT_RANGE);
+        let partial=match r.status().as_u16(){
+            206 if span.and_then(|v|v.to_str().ok())==Some(format!("bytes {start}-{end}/{size}").as_str())=>true,
+            200 if span.is_none()=>false,
+            _=>return Err(Error::Protocol)
+        };
+        let expected=if partial{end-start+1}else{size};
+        if r.content_length().is_some_and(|n|n!=expected){return Err(Error::Protocol)}
+        Ok((r,partial))
+    }
     pub async fn download_into(
         &self,
         f: &FileInfo,

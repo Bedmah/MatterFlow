@@ -539,7 +539,7 @@ pub(super) fn channel_header(
     let galley = ui.fonts_mut(|f| f.layout_job(b.job.clone()));
     let mut r = head.clone();
     r.rect = Rect::from_min_size(
-        head.rect.left_top() + vec2(15., 34. - galley.size().y * 0.5),
+        head.rect.left_top() + vec2(0., 34. - galley.size().y * 0.5),
         galley.size(),
     );
     ui.painter()

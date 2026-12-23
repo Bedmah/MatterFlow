@@ -76,6 +76,8 @@ impl Drop for Writer {
     }
 }
 
+include!("preview_receipts.rs");
+
 struct DialogProgress {
     tracker: Tracker,
     gate: Gate,
@@ -140,21 +142,13 @@ impl Progress {
         let when = now + Duration::from_millis(if send { 2500 } else { 160 });
         self.next = Some(self.next.map_or(when, |v| v.min(when)));
     }
-    fn request(
-        &mut self,
-        c: &Chat,
-        base: &str,
-        counts: &HashMap<String, (usize, Option<String>)>,
-        edges: &HashMap<String, (String, i64)>,
-        force: bool,
-    ) -> Option<Probe> {
-        let ch = c.active()?;
-        let who = peer(c, &ch.id)?;
+    fn ensure_dialog(&mut self,c:&Chat,ch:&Channel,base:&str,who:&str)->Option<()> {
         if self.cache.len() >= 64
             && !self.cache.contains_key(&ch.id)
             && let Some(k) = self
                 .cache
                 .iter()
+                .filter(|(id,_)| **id != c.current)
                 .min_by_key(|(_, v)| v.used)
                 .map(|(k, _)| k.clone())
         {
@@ -176,6 +170,19 @@ impl Progress {
                 },
             );
         }
+        Some(())
+    }
+    fn request(
+        &mut self,
+        c: &Chat,
+        base: &str,
+        counts: &HashMap<String, (usize, Option<String>)>,
+        edges: &HashMap<String, (String, i64)>,
+        force: bool,
+    ) -> Option<Probe> {
+        let ch = c.active()?;
+        let who = peer(c, &ch.id)?;
+        self.ensure_dialog(c,ch,base,who)?;
         let d = self.cache.get_mut(&ch.id)?;
         if !force && matches!(d.gate.support, Support::Denied) {
             self.next = None;
@@ -271,6 +278,9 @@ impl Controller {
             .posts
             .iter_mut()
             .chain(&mut self.chat.results)
+            .chain(self.chat.extra.snippets.get_mut(&a.channel_id))
+            .chain(self.chat.extra.cache.get_mut(&a.channel_id).into_iter().flat_map(|t|t.posts.iter_mut()))
+            .chain(self.chat.preview.held.get_mut(&a.channel_id))
             .filter(|p| {
                 p.id == a.post_id
                     && p.channel_id == a.channel_id
@@ -350,6 +360,7 @@ impl Gate {
 }
 pub(super) enum Response {
     Standard(u64, String, Result<Option<ResultSet>>),
+    Sidebar(Box<SidebarResult>),
     Dm(String, Result<Option<(String, i64)>>),
     Sent(String, i64, Result<Option<(String, i64)>>),
     Lists(Result<Vec<(String, Vec<String>)>>),
@@ -358,6 +369,7 @@ pub(super) enum Response {
 #[derive(Default)]
 pub struct Book {
     pub(super) progress: Progress,
+    sidebar: SidebarChecks,
     last_event: Option<(bool, String)>,
     no_dm: bool,
     dm_empty: bool,
@@ -486,7 +498,20 @@ impl Book {
         if p.user_id != c.me.id || !regular(p) {
             return Mark::Sent;
         }
-        let who = peer(c, &p.channel_id);
+        self.evidence(p,peer(c, &p.channel_id))
+    }
+    // Read the same server evidence as the bubble. No network activity or
+    // repeated scan of all channels when rendering the sidebar.
+    pub fn preview_mark(&self, c:&Chat, ch:&Channel, p:&Post)->Option<Mark> {
+        if c.me.id.is_empty() || p.user_id!=c.me.id || ch.id!=p.channel_id
+            || !regular(p) || c.drafts.has(&ch.id) || c.deleted_tail(ch).is_some()
+            || c.removals.contains(&p.id) || !p.sidebar_post(!c.peer_dialog(ch)) {
+            return None;
+        }
+        let who=ch.peer(&c.me.id).filter(|id|valid(id)&&*id!=c.me.id);
+        Some(self.evidence(p,who))
+    }
+    fn evidence(&self,p:&Post,who:Option<&str>)->Mark {
         if who.is_some_and(|w| confirmed(p, w)) {
             return Mark::Peer(Evidence::Acknowledged);
         }
@@ -660,6 +685,7 @@ impl Controller {
     pub(super) fn reset_receipts(&mut self) {
         for key in [
             "receipt-peer",
+            "receipt-sidebar",
             "receipt-dm",
             "receipt-read",
             "receipt-seen",
@@ -682,6 +708,7 @@ impl Controller {
     pub(super) fn received_receipts(&mut self, r: Response) {
         let b = &mut self.receipts;
         match r {
+            Response::Sidebar(data) => self.apply_sidebar(*data),
             Response::Standard(epoch, ch, r) => {
                 if epoch != self.serial_session || self.chat.current != ch {
                     return;
@@ -1063,6 +1090,109 @@ mod contract {
             user_id: ident('a'),
             create_at: at,
             ..Default::default()
+        }
+    }
+    #[test]
+    fn events22_visible_preview_refresh_is_read_only(){
+        use std::{net::TcpListener,io::{Read,Write}};
+        for plugin in [false,true] {
+            let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut s=setup();
+            s.chat.online=true;
+            s.api=Some(Api::new(&format!("http://{}",listener.local_addr().unwrap())).unwrap());
+            let ch=s.chat.channels[0].clone();
+            s.chat.members.insert(ch.id.clone(),Membership{channel_id:ch.id.clone(),..Default::default()});
+            let p=post('p',100);
+            s.remember_preview(&p);
+            s.chat.current=ident('x');
+            s.foreground=false;s.sidebar_receipts(&[0]);
+            assert!(!s.running("receipt-sidebar"));
+            s.foreground=true;s.sidebar_receipts(&[]);
+            assert!(!s.running("receipt-sidebar"));
+            s.sidebar_receipts(&[0,0]);s.sidebar_receipts(&[0]);
+            assert!(s.running("receipt-sidebar"));
+            let start=Instant::now();
+            let mut calls=0;
+            loop{
+                assert!(start.elapsed()<Duration::from_secs(5));
+                if let Ok((mut stream,_))=listener.accept(){
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut buf=[0;4096];let len=stream.read(&mut buf).unwrap();
+                    let req=String::from_utf8_lossy(&buf[..len]);
+                    assert!(req.starts_with("GET "));
+                    let path=req.split_whitespace().nth(1).unwrap();
+                    let (status,json)=if path.ends_with(&format!("/seen/{}",ch.id)){
+                        if plugin{("200 OK",serde_json::json!({"reader_id":ident('b'),"last_viewed_at":100}))}
+                        else{("404 Not Found",serde_json::json!({}))}
+                    }else if path.ends_with(&format!("/channels/{}",ch.id)){
+                        ("200 OK",serde_json::json!({"type":"D","id":ch.id,"name":ch.name,"last_post_at":100}))
+                    }else{
+                        assert!(path.ends_with(&format!("/channels/{}/members/{}",ch.id,ident('b'))));
+                        ("200 OK",serde_json::json!({"user_id":ident('b'),"channel_id":ch.id,"last_viewed_at":100}))
+                    };
+                    let body=json.to_string();
+                    write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    calls+=1;
+                }
+                if let Ok((key,_,reply))=s.rx.try_recv(){
+                    assert_eq!(key,"receipt-sidebar");
+                    s.jobs.remove(key);s.apply(reply.unwrap());break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert_eq!(calls,if plugin{1}else{3});
+            assert_eq!(s.chat.current,ident('x'));
+            assert_eq!(s.receipts.preview_mark(&s.chat,&ch,&p),Some(if plugin{Mark::Read}else{Mark::Peer(Evidence::ChatViewed)}));
+            s.receipts.sidebar.next=None;
+            s.sidebar_receipts(&[0]);assert!(!s.running("receipt-sidebar"));
+            let next=post('q',200);
+            s.remember_preview(&next);
+            s.apply_sidebar(SidebarResult{epoch:s.serial_session,channel:ch.id.clone(),post:p.id,plugin:Some(Ok(Some((ident('b'),201)))),standard:None});
+            s.apply_sidebar(SidebarResult{epoch:s.serial_session+1,channel:ch.id.clone(),post:next.id.clone(),plugin:Some(Ok(Some((ident('b'),201)))),standard:None});
+            assert_eq!(s.receipts.preview_mark(&s.chat,&ch,&next),Some(Mark::Sent));
+            s.api=None;
+        }
+    }
+    #[test]
+    fn sidebar22_receipts_follow_the_actual_preview(){
+        let mut s=setup();
+        let ch=s.chat.channels[0].clone();
+        let p=post('p',100);
+        let last=|s:&Controller|s.chat.preview_post(&ch).and_then(|p|s.receipts.preview_mark(&s.chat,&ch,p));
+        s.remember_preview(&p);
+        assert_eq!(last(&s),Some(Mark::Sent));
+        s.chat.current=ident('x');
+        let mut cache=Timeline::default();
+        cache.upsert(p.clone());
+        s.chat.extra.cache.insert(ch.id.clone(),cache);
+        let ack=Ack{user_id:ident('b'),channel_id:ch.id.clone(),post_id:p.id.clone(),acknowledged_at:101};
+        s.live_event(Event::Acknowledgement(ack.clone(),true));
+        assert_eq!(last(&s),Some(Mark::Peer(Evidence::Acknowledged)));
+        s.chat.extra.cache.clear();
+        assert_eq!(last(&s),Some(Mark::Peer(Evidence::Acknowledged)));
+        s.live_event(Event::Acknowledgement(ack,false));
+        assert_eq!(last(&s),Some(Mark::Sent));
+        s.live_event(Event::Boundary(ch.id.clone(),ident('b'),100));
+        assert_eq!(last(&s),Some(Mark::Read));
+        *s.chat.drafts.text(&ch.id)="draft".into();
+        assert_eq!(last(&s),None);
+        s.chat.drafts.clear(&ch.id);
+        s.remember_preview(&post('q',200));
+        assert_eq!(last(&s),Some(Mark::Sent));
+        let mut incoming=post('r',300);
+        incoming.user_id=ident('b');
+        s.remember_preview(&incoming);
+        assert_eq!(last(&s),None);
+        let mut deleted=post('s',400);deleted.delete_at=500;
+        assert_eq!(s.receipts.preview_mark(&s.chat,&ch,&deleted),None);
+        let mut reply=post('t',90);reply.root_id=ident('p');
+        assert_eq!(s.receipts.preview_mark(&s.chat,&ch,&reply),Some(Mark::Sent));
+        for kind in ["G","O","P"] {
+            let mut channel=ch.clone();channel.kind=kind.into();
+            assert_eq!(s.receipts.preview_mark(&s.chat,&channel,&p),Some(Mark::Sent));
+            assert_eq!(s.receipts.preview_mark(&s.chat,&channel,&reply),None);
         }
     }
     #[test]

@@ -365,7 +365,20 @@ impl Desktop {
         &mut self.opts.folders
     }
     pub fn prefs(&self) -> Prefs {
-        self.opts.services.clone()
+        let mut cfg = self.opts.services.clone();
+        cfg.original_wall_light.get_or_insert(self.opts.light && !cfg.graphite);
+        cfg
+    }
+    // Save the theme and the matching wallpaper together, even on immediate exit.
+    pub(super) fn persist_appearance(&mut self,cfg:&Prefs,light:bool) {
+        let old=&self.opts.services;
+        if self.enabled && (self.opts.light!=light || old.graphite!=cfg.graphite ||
+            old.original_wall_light!=cfg.original_wall_light || old.graphite_tone!=cfg.graphite_tone || old.wallpapers!=cfg.wallpapers ||
+            old.local_overlays!=cfg.local_overlays){
+            self.opts.light=light;
+            self.opts.services.clone_from(cfg);
+            self.save_options();
+        }
     }
     pub fn persist(&mut self, cfg: &Prefs) {
         if !self.enabled {

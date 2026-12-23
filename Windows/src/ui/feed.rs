@@ -3,6 +3,56 @@ use super::*;
 use crate::controller::Chat;
 use crate::controller::quote;
 use std::collections::BTreeMap;
+use crate::controller::receipts::Mark;
+
+fn sidebar_ink(read:bool) -> Color32 {
+    match (IS_LIGHT.get(),read) {
+        (false,true)=>Color32::from_rgb(111,227,255),
+        (false,false)=>Color32::from_rgb(218,229,246),
+        (true,true)=>Color32::from_rgb(0,83,166),
+        (true,false)=>Color32::from_rgb(62,80,103),
+    }
+}
+/// Shared receipt glyph for message metadata and the conversation list.
+pub(super) fn checks(ui:&Ui,at:Pos2,value:&Mark,small:bool) {
+    let read=*value!=Mark::Sent;
+    let color=if graphite::active(){if read{acc_color()}else{dim_color()}}else if small {sidebar_ink(read)} else if !read {dim_color()} else if IS_LIGHT.get() {
+        Color32::from_rgb(14,111,200)
+    } else { Color32::from_rgb(110,200,255) };
+    let stroke=Stroke::new(if small{1.9_f32}else{1.45},color);
+    let start=at-vec2(if read {7.5} else {5.},0.);
+    let tick=|p:Pos2|ui.painter().add(Shape::line(vec![p,p+vec2(3.,3.),p+vec2(9.5,-4.)],stroke));
+    tick(start);
+    if read {tick(start+vec2(5.,0.));}
+}
+pub(super) fn receipt_tip(response: Response, text: String) {
+    if !Tooltip::should_show_tooltip(&response, true) { return; }
+    let rgb = Color32::from_rgb;
+    let (fg, bg, edge) = if IS_LIGHT.get() {
+        (rgb(19, 39, 62), Color32::WHITE, rgb(196, 209, 224))
+    } else if graphite::active() {
+        (rgb(248, 249, 252), rgb(32, 33, 37), rgb(79, 81, 88))
+    } else {
+        (rgb(247, 250, 255), rgb(17, 29, 45), rgb(62, 84, 108))
+    };
+    let frame = Frame::popup(&response.ctx.style())
+        .fill(bg).stroke(Stroke::new(1_f32, edge))
+        .inner_margin(Margin::symmetric(9, 5)).corner_radius(8)
+        .shadow(egui::epaint::Shadow { offset: [0, 2], blur: 8, spread: 0,
+            color: Color32::from_black_alpha(if IS_LIGHT.get() { 24 } else { 42 }) });
+    let mut tip = Tooltip::for_enabled(&response);
+    tip.popup = tip.popup.frame(frame).align(egui::emath::RectAlign::BOTTOM).gap(3.);
+    tip.show(|ui| ui.label(RichText::new(text).font(font(14.)).color(fg)));
+}
+pub(super) fn receipt_hint(value:&Mark,l:Lang,direct:bool)->String {
+    match value {
+        Mark::Sent=>l.t("Отправлено · нет подтверждения прочтения","Sent · no read confirmation").into(),
+        Mark::Peer(e)=>e.tooltip(!l.0).into(),
+        Mark::Read=>l.t("Прочитано","Read").into(),
+        Mark::Readers(_) if direct=>l.t("Прочитано","Read").into(),
+        Mark::Readers(n)=>format!("{} · {n}",l.t("Прочитали","Read by")),
+    }
+}
 #[derive(Default, PartialEq)]
 struct LayoutKey {
     channel: String,
@@ -17,14 +67,20 @@ struct LayoutKey {
     link_cards: bool,
     scope: u64,
     light: bool,
+    graphite: Option<u8>,
     history_retry: bool,
     english: bool,
     hide: bool,
+    hide_events: bool,
     unread: i64,
     dense: bool,
 }
 #[derive(Default)]
 pub(super) struct LayoutCache {
+    lane: Option<Id>,
+    travel: travel::Travel,
+    room_change: travel::RoomChange,
+    buttons: [travel::ButtonSlot; 3],
     key: LayoutKey,
     rows: Vec<Row>,
     selection:Option<Span>,
@@ -119,7 +175,13 @@ pub(super) fn author_color(id: &str) -> Color32 {
     let [r, g, b] = colors[h as usize % colors.len()];
     Color32::from_rgb(r, g, b)
 }
+pub(super) fn incoming()->Color32{
+    if graphite::active(){graphite::rgb(0x272728)}
+    else if IS_LIGHT.get(){surface_color()}
+    else {Color32::from_rgb(34,46,63)}
+}
 pub(super) fn outgoing() -> Color32 {
+    if let Some(i)=graphite::current(){return graphite::tinted(i,true)}
     if IS_LIGHT.get() {
         Color32::from_rgb(202, 228, 255)
     } else {
@@ -133,53 +195,68 @@ pub(super) fn membership(kind: &str) -> bool {
             | "system_guest_join_channel"
             | "system_leave_channel"
             | "system_join_leave"
+            | "system_join_team" | "system_leave_team"
+            | "system_add_to_channel" | "system_remove_from_channel" | "system_add_guest_to_chan"
+            | "system_add_to_team" | "system_remove_from_team"
+            | "system_team_abac_addition" | "system_team_abac_removal"
     )
 }
-pub(super) fn hide_membership(c: &Chat, local: bool) -> bool {
-    let cfg = &c.extra.cfg["EnableJoinLeaveMessageByDefault"];
-    local
-        || c.extra
-            .pref("advanced_settings", "join_leave")
-            .map_or(cfg == false || cfg == "false", |s| s == "false")
-}
-pub(super) fn event_text(p: &Post, c: &Chat, l: Lang) -> String {
-    if l.0 {
-        return p.message.clone();
+// A membership event can be posted by an administrator on someone else's behalf.
+fn event_profile(p:&Post)->Option<Action>{
+    if p.delete_at!=0 || !membership(&p.kind) || p.kind=="system_join_leave" {return None}
+    let (id,login)=p.event_target().unwrap_or((&p.user_id,p.props["username"].as_str().unwrap_or_default()));
+    if !id.is_empty() && id.bytes().all(|b|b.is_ascii_alphanumeric()) {
+        return Some(Action::Profile(id.into()));
     }
-    let who = |id: &str, key: &str| {
-        c.users
-            .get(id)
-            .map(User::title)
-            .or_else(|| p.props[key].as_str().map(|n| format!("@{n}")))
-            .unwrap_or_else(|| "Участник".into())
+    let login=login.trim().trim_start_matches('@');
+    (!login.is_empty() && login.len()<=64 &&
+        login.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b)))
+        .then(||Action::Mention(login.into(),false))
+}
+// The server default governs the web client. MatterFlow has its own explicit
+// visibility setting and never changes the account's server preferences.
+pub(super) fn event_text(p: &Post, c: &Chat, l: Lang) -> String {
+    if p.delete_at != 0 { return l.t("Сообщение удалено","Message deleted").into() }
+    if !p.system_notice() || l.0 && !p.message.trim().is_empty() {return p.message.clone()}
+    let t = |a,b|l.t(a,b);
+    let name = |id:&str,login:&str| {
+        let login = login.trim().trim_start_matches('@');
+        c.users.get(id).map(User::title).filter(|n|!n.trim().is_empty())
+            .or_else(|| (!login.is_empty()).then(||format!("@{login}")))
+    };
+    let fallback = |label:&str| if p.message.trim().is_empty(){label.to_owned()}else{p.message.clone()};
+    let actor = |action:&str| name(&p.user_id,p.props["username"].as_str().unwrap_or_default())
+        .map_or_else(||fallback(t("Изменился состав участников","Membership changed")),|n|format!("{n} {action}"));
+    let member = |action:&str| p.event_target().and_then(|(id,login)| name(id,login))
+        .map_or_else(||fallback(action),|n|format!("{action} · {n}"));
+    let change = |key:&str,label:&str| match p.props[key].as_str().map(str::trim) {
+        Some("") => label.into(),
+        Some(value) => format!("{label} «{value}»"),
+        None => fallback(label),
     };
     match p.kind.as_str() {
-        "system_join_channel" => format!("{} теперь в канале", who(&p.user_id, "username")),
-        "system_guest_join_channel" => {
-            format!("Гость {} теперь в канале", who(&p.user_id, "username"))
-        }
-        "system_leave_channel" => format!("{} покинул канал", who(&p.user_id, "username")),
-        "system_add_to_channel" | "system_add_guest_to_chan" => format!(
-            "В канал добавлен {}",
-            who(
-                p.props["addedUserId"].as_str().unwrap_or_default(),
-                "addedUsername"
-            )
-        ),
-        "system_remove_from_channel" => format!(
-            "Из канала удалён {}",
-            who(
-                p.props["removedUserId"].as_str().unwrap_or_default(),
-                "removedUsername"
-            )
-        ),
-        "system_displayname_change" => p.props["new_displayname"].as_str().map_or_else(
-            || "Название канала изменено".into(),
-            |s| format!("Новое название канала «{s}»"),
-        ),
-        "system_channel_deleted" => "Канал архивирован".into(),
-        "system_channel_restored" => "Канал восстановлен".into(),
-        _ => p.message.clone(),
+        "system_join_channel" => actor(t("теперь в канале","joined the channel")),
+        "system_guest_join_channel" => actor(t("теперь в канале как гость","joined as a guest")),
+        "system_leave_channel" => actor(t("покинул канал","left the channel")),
+        "system_join_team" => actor(t("теперь в команде","joined the team")),
+        "system_leave_team" => actor(t("покинул команду","left the team")),
+        "system_add_to_channel" => member(t("Новый участник канала","New channel member")),
+        "system_add_guest_to_chan" => member(t("Новый гость канала","New guest")),
+        "system_remove_from_channel" => member(t("Из канала удалили участника","Member removed from channel")),
+        "system_add_to_team" | "system_team_abac_addition" => member(t("Новый участник команды","New team member")),
+        "system_remove_from_team" | "system_team_abac_removal" => member(t("Из команды удалили участника","Member removed from team")),
+        "system_displayname_change" => change("new_displayname",t("Новое название канала","New channel name")),
+        "system_header_change" => change("new_header",t("Обновлён заголовок канала","Channel header updated")),
+        "system_purpose_change" => change("new_purpose",t("Изменено назначение канала","Channel purpose updated")),
+        "system_channel_deleted" => t("Канал архивирован","Channel archived").into(),
+        "system_channel_restored" => t("Канал восстановлен","Channel restored").into(),
+        "system_gm_to_channel" => t("Групповой чат преобразован в канал","Group converted to a channel").into(),
+        "system_autotranslation" => match p.props["enabled"].as_bool().or_else(||p.props["enabled"].as_str()?.parse().ok()) {
+            Some(true)=>t("Автоперевод включён","Auto-translation enabled").into(),
+            Some(false)=>t("Автоперевод отключён","Auto-translation disabled").into(),
+            None=>fallback(t("Настройки автоперевода изменены","Auto-translation changed")),
+        },
+        _ => fallback(t("Системное событие","System event")),
     }
 }
 fn grouped(prev: Option<&Post>, p: &Post, boundary: bool) -> bool {
@@ -533,13 +610,15 @@ impl LayoutCache {
             },
             english: l.0,
             light,
+            graphite:graphite::current(),
             text: cfg.text_size,
             classic: cfg.classic,
             direct: c.active().is_some_and(|ch| ch.kind == "D"),
             link_cards: cfg.link_cards,
             inline_dm: root.is_none() && c.inline(&c.current),
             scope: Id::new((&c.dm_scope, &c.team, c.teams.len())).value(),
-            hide: hide_membership(c, cfg.hide_joins),
+            hide: cfg.hide_joins,
+            hide_events: cfg.hide_events,
             unread: if root.is_some() { c.thread_ui.edge } else { c.extra.unread },
             dense: cfg.compact_rows,
         };
@@ -549,6 +628,7 @@ impl LayoutCache {
         let mut old = if self.key.channel == key.channel
             && self.key.epoch == key.epoch
             && self.key.light == key.light
+            && self.key.graphite == key.graphite
             && self.key.text == key.text
             && self.key.scope == key.scope
             && self.key.link_cards == key.link_cards
@@ -579,7 +659,12 @@ impl LayoutCache {
         let usable = width - 2. * margin(width);
         let classic = key.classic;
         for (index, p) in posts.iter().enumerate() {
-            if root == Some(&p.id) || key.hide && membership(&p.kind) {
+            let system = p.system_notice() && p.kind != "system_auto_responder"
+                && p.files().is_empty()
+                && p.reactions().is_empty()
+                && actions(p).next().is_none()
+                && p.reply_count == 0;
+            if root == Some(&p.id) || system && (key.hide_events || key.hide && membership(&p.kind)) {
                 prev = None;
                 continue;
             }
@@ -590,11 +675,7 @@ impl LayoutCache {
             let date = stamp(p.create_at, true);
             let new_day = date != day;
             day = date;
-            let system = p.kind.starts_with("system_")
-                && p.files().is_empty()
-                && p.reactions().is_empty()
-                && actions(p).next().is_none()
-                && p.reply_count == 0;
+
             let own = p.user_id == c.me.id;
             let unread = waiting && p.delete_at==0 && p.create_at > key.unread && !own && !system;
             if unread {
@@ -1034,6 +1115,9 @@ fn paint_selectable(ui: &mut Ui, label: Label) -> (Response, std::sync::Arc<Gall
             visuals.text_color(),
             underline,
         );
+        if g.rows.len()>1 && ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection() {
+            editor::finish_selection(ui,&g,None);
+        }
     }
     (r, g)
 }
@@ -1742,7 +1826,7 @@ pub(super) fn files(
                 button,
                 14,
                 if b.hovered() {
-                    BLUE
+                    button_color()
                 } else {
                     Color32::from_black_alpha(160)
                 },
@@ -1783,7 +1867,8 @@ pub(super) fn files(
                 let mut clip = r;
                 clip.max.y = footer.min.y;
                 let sub = ui.new_child(UiBuilder::new().id(id).max_rect(clip));
-                video::card(&sub, m, f, clip, l);
+                let cover=p.delete_at==0 && p.props["is_sensitive"]!=true && p.props["is_burn_on_read"]!=true && !p.kind.contains("burn_on_read");
+                video::card(&sub, m, f, clip, l,cover);
             }
             let ext = f
                 .name
@@ -2281,6 +2366,11 @@ impl App {
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
+        if thread && s.chat.thread_ui.smooth_tail && s.chat.thread_ui.after {
+            s.latest_replies();
+        }else if !thread && s.chat.smooth_tail && s.chat.go_end && s.chat.extra.context {
+            s.latest_chat();
+        }
         let root = match &s.chat.panel {
             Panel::Thread(id) if thread => Some(id.clone()),
             _ => None,
@@ -2319,16 +2409,56 @@ impl App {
         } else {
             s.chat.history_failed
         };
-        if posts.is_empty()
+        let empty = (posts.is_empty()
+            || thread && posts.len() == 1 && root.as_ref() == Some(&posts[0].id))
             && !available
             && !failed
             && s.chat
                 .feed
                 .markers(root.as_deref(), !thread && s.chat.inline(&s.chat.current))
                 .next()
-                .is_none()
-        {
-            if !loading && !thread {
+                .is_none();
+        let layout = if thread {
+            &mut self.thread_layout
+        } else {
+            &mut self.layout
+        };
+        let key = root.as_deref().unwrap_or(&s.chat.current);
+        let scope = Id::new((
+            &s.chat.dm_scope,
+            &s.chat.team,
+            &s.chat.me.id,
+            s.serial_session,
+            ui.ctx().viewport_id(),
+        ));
+        let interrupt = ui.input(|i| {
+            !i.focused
+                || i.pointer.hover_pos().is_some_and(|p| bounds.contains(p))
+                    && (i.pointer.any_down() || i.raw_scroll_delta.y != 0.)
+        });
+        let targeted = if thread {
+            s.chat.thread_ui.jump.is_some()
+        } else {
+            s.chat.extra.jump.is_some()
+        };
+        let mut reveal = layout.room_change.update(
+            ui,
+            scope,
+            Id::new(key),
+            loading && empty,
+            interrupt || s.relay.drag.is_some() || targeted || failed,
+            if thread {
+                t("Загружаем ответы…", "Loading replies…")
+            } else {
+                t("Загружаем сообщения…", "Loading messages…")
+            },
+        );
+        if empty && loading {
+            layout.travel.cancel();
+            return;
+        }
+        if empty && posts.is_empty() {
+            if !thread {
                 let focused = ui.input(|i| i.focused && i.viewport().minimized != Some(true))
                     && !Popup::is_any_open(ui.ctx())
                     && ui.ctx().memory(|m| m.top_modal_layer().is_none())
@@ -2337,9 +2467,8 @@ impl App {
                 s.visible_posts(false, &[], focused, true);
             }
             ui.centered_and_justified(|ui| {
-                if loading {
-                    ui.spinner();
-                } else if s.error.is_none() {
+                if s.error.is_none() {
+                    ui.multiply_opacity(reveal.opacity);
                     if let Some(user) = s
                         .chat
                         .channels
@@ -2367,12 +2496,6 @@ impl App {
         }
         let width = (ui.available_width() - 50.).floor().max(80.);
         let height = ui.available_height();
-        let layout = if thread {
-            &mut self.thread_layout
-        } else {
-            &mut self.layout
-        };
-        let key = root.as_deref().unwrap_or(&s.chat.current);
         let same = layout.key.channel == key && layout.key.epoch == s.chat.epoch;
         let changed = layout.update(ui, s, width, l, self.light, &self.dock.cfg, root.as_deref());
         let classic = layout.key.classic;
@@ -2381,45 +2504,174 @@ impl App {
             .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .stick_to_bottom(true);
-        let changed=changed || (layout.viewport-height).abs()>0.5;
-        layout.viewport=height;
-        let opening=if thread{s.chat.thread_ui.opening}else{s.chat.just_opened || s.chat.anchor.is_some()};
-        let wait=(loading || failed && layout.rows.is_empty()) && opening;
-        let end=!thread && s.chat.go_end;
-        let jump=if thread{s.chat.thread_ui.jump.clone()}else{s.chat.extra.jump.clone()};
-        let saved=if thread{s.chat.thread_ui.resume.clone()}else{s.chat.anchor.clone()};
-        let resume=saved.as_ref().and_then(|(id,d)|layout.offset(id,*d));
-        let inset=(height-layout.height).max(0.);
-        let target=jump.as_ref().and_then(|id|layout.rows.iter().find(|r|&r.signature.0==id))
-            .or_else(||(opening && !wait && !end && resume.is_none() && jump.is_none()).then(||layout.rows.iter().find(|r|r.unread)).flatten());
-        if let Some(row)=target {
-            let top=row.y+row.h-row.inner_h-row.footer_h;
-            let y=(top-(height-row.inner_h).max(0.)*0.5).max(0.);
-            // Never extend the scroll range to center a post near the tail.
-            let y=y.min((layout.height-height).max(0.));
-            area=area.stick_to_bottom(false).vertical_scroll_offset(y);
-            if jump.is_some(){
-                if thread{s.chat.thread_ui.jump=None}else{s.chat.extra.jump=None}
-                s.chat.quotes.highlight=Some((row.signature.0.clone(),std::time::Instant::now()));
-            }
-        }else if end || !wait && opening && resume.is_none() || !same && resume.is_none() ||
-            changed && same && layout.bottom && resume.is_none() && (thread||!s.chat.guard_read) {
-            area=area.vertical_scroll_offset((layout.height-height).max(0.));
-        }else if let Some(y)=resume.or_else(||{
-            let point=if thread{&layout.anchor}else{&s.chat.last_visible};
-            point.as_ref().filter(|_|changed&&same).and_then(|(id,d)|layout.offset(id,*d))
-        }){
-            area=area.stick_to_bottom(false).vertical_scroll_offset(y.min((layout.height-height).max(0.)));
+        let changed = changed || (layout.viewport - height).abs() > 0.5;
+        layout.viewport = height;
+        let opening = if thread {
+            s.chat.thread_ui.opening
+        } else {
+            s.chat.just_opened || s.chat.anchor.is_some()
+        };
+        let wait = (loading || failed && layout.rows.is_empty()) && opening;
+        use travel::Destination;
+        let smooth_tail = if thread {
+            s.chat.thread_ui.smooth_tail
+        } else {
+            s.chat.smooth_tail && s.chat.go_end
+        };
+        let end = if thread { smooth_tail } else { s.chat.go_end };
+        let jump = if thread {
+            s.chat.thread_ui.jump.clone()
+        } else {
+            s.chat.extra.jump.clone()
+        };
+        let saved = if thread {
+            s.chat.thread_ui.resume.clone()
+        } else {
+            s.chat.anchor.clone()
+        };
+        let resume = saved.as_ref().and_then(|(id, d)| layout.offset(id, *d));
+        let inset = (height - layout.height).max(0.);
+        let max_y = (layout.height - height).max(0.);
+        let center = |row: &Row| {
+            let top = row.y + row.h - row.inner_h - row.footer_h;
+            (top - (height - row.inner_h).max(0.) * 0.5).clamp(0., max_y)
+        };
+        let target = jump
+            .as_ref()
+            .and_then(|id| layout.rows.iter().find(|r| &r.signature.0 == id))
+            .or_else(|| {
+                (opening && !wait && !end && resume.is_none() && jump.is_none())
+                    .then(|| layout.rows.iter().find(|r| r.unread))
+                    .flatten()
+            });
+        let (now, interrupt) = ui.input(|i| {
+            let inside = i.pointer.hover_pos().is_some_and(|p| bounds.contains(p));
+            (
+                i.time,
+                !i.focused
+                    || i.key_pressed(Key::Escape)
+                    || inside
+                        && (i.raw_scroll_delta.y != 0.
+                            || i.pointer.any_pressed()
+                            || i.pointer.primary_down()
+                            || [Key::PageUp, Key::PageDown, Key::End, Key::Home]
+                                .iter()
+                                .any(|k| i.key_pressed(*k))),
+            )
+        });
+        let lane = Id::new((
+            &s.chat.dm_scope,
+            &s.chat.me.id,
+            s.serial_session,
+            key,
+            thread,
+        ));
+        let replaced = layout.lane != Some(lane) || !same || opening;
+        if replaced || interrupt || jump.is_some() {
+            layout.travel.cancel();
         }
-        if !wait && !ui.ctx().will_discard(){
-            if thread{s.chat.thread_ui.opening=false;s.chat.thread_ui.resume=None;}
-            else{s.chat.just_opened=false;s.chat.anchor=None;s.chat.go_end=false;}
+        let continuing = layout.lane == Some(lane);
+        layout.lane = Some(lane);
+        let mut fixed = None;
+        if let Some(row) = target {
+            let y = center(row);
+            if jump.is_some() {
+                if thread {
+                    s.chat.thread_ui.jump = None
+                } else {
+                    s.chat.extra.jump = None
+                }
+                let pid = row.signature.0.clone();
+                if continuing && !interrupt && !wait {
+                    layout
+                        .travel
+                        .start(now, Destination::Post(pid), y, height, replaced);
+                } else {
+                    fixed = Some(y);
+                    s.chat.quotes.highlight = Some((pid, std::time::Instant::now()));
+                }
+            } else {
+                fixed = Some(y)
+            }
+        } else if smooth_tail && !wait && continuing {
+            if !replaced && layout.bottom {
+                fixed = Some(max_y);
+            } else if !interrupt {
+                layout
+                    .travel
+                    .start(now, Destination::Tail, max_y, height, replaced);
+            }
+        } else if changed && layout.travel.active() {
+            // Keep targeting a message, never a stale pixel after a reflow.
+            let y = match layout.travel.goal() {
+                Some(Destination::Tail) => Some(max_y),
+                Some(Destination::Post(id)) => layout
+                    .rows
+                    .iter()
+                    .find(|r| &r.signature.0 == id)
+                    .map(center),
+                None => None,
+            };
+            if let Some(y) = y {
+                layout.travel.retarget(y)
+            } else {
+                layout.travel.cancel()
+            }
+        }
+        let mut page_alpha = 1.;
+        if let Some((y, alpha, finished)) = layout.travel.step(ui.ctx(), now, height) {
+            fixed = Some(y.clamp(0., max_y));
+            page_alpha = alpha;
+            if let Some(Destination::Post(id)) = finished {
+                s.chat.quotes.highlight = Some((id, std::time::Instant::now()));
+            }
+        }
+        let moving = layout.travel.active();
+        if moving || smooth_tail {
+            reveal = travel::Reveal::STILL;
+        }
+        page_alpha *= reveal.opacity;
+        if let Some(y) = fixed {
+            area = area.stick_to_bottom(false).vertical_scroll_offset(y);
+        } else if end && !(smooth_tail && interrupt && !replaced)
+            || !wait && opening && resume.is_none()
+            || !same && resume.is_none()
+            || changed && same && layout.bottom && resume.is_none() && (thread || !s.chat.guard_read)
+        {
+            area = area.vertical_scroll_offset(max_y);
+        } else if let Some(y) = resume.or_else(|| {
+            let point = if thread {
+                &layout.anchor
+            } else {
+                &s.chat.last_visible
+            };
+            point
+                .as_ref()
+                .filter(|_| changed && same)
+                .and_then(|(id, d)| layout.offset(id, *d))
+        }) {
+            area = area
+                .stick_to_bottom(false)
+                .vertical_scroll_offset(y.min(max_y));
+        }
+        if !wait && (!ui.ctx().will_discard() || moving) {
+            if thread {
+                s.chat.thread_ui.opening = false;
+                s.chat.thread_ui.resume = None;
+                s.chat.thread_ui.smooth_tail = false;
+            } else {
+                s.chat.just_opened = false;
+                s.chat.anchor = None;
+                s.chat.go_end = false;
+                s.chat.smooth_tail = false;
+            }
         }
         let mut latest = false;
         let mut navigate = None;
         let mut visible = None;
         let mut in_view = Vec::new();
         let mut action = None;
+        let cfg=&mut self.dock.cfg;
         let mut retry = false;
         let scope=Id::new((ui.ctx().viewport_id(),&s.chat.dm_scope,&s.chat.me.id,s.serial_session,key,thread));
         let (pressed,down,released,point,esc,focus)=ui.input(|i|(i.pointer.primary_pressed(),i.pointer.primary_down(),i.pointer.primary_released(),i.pointer.interact_pos(),i.key_pressed(Key::Escape),i.focused));
@@ -2443,15 +2695,28 @@ impl App {
         if span.is_some_and(|v|v.dragging) && down && !popup {
             area=area.stick_to_bottom(false).animated(false);
         }
+        // Keep scroll state and read tracking at the final position. Only move
+        // the visible tail, and let direct manipulation win immediately.
+        let tail=layout.rows.last();
+        let entering=s.chat.arrival_motion[usize::from(thread)].as_ref().filter(|(pid,_)|{
+            tail.is_some_and(|r| r.signature.0==*pid && !r.system && !r.bare && r.inner_h<height*0.7)
+            && !moving && reveal.lift==0. && !opening && !wait && !popup && focus && !down && span.is_none()
+            && !s.chat.extra.context && (jump.is_none() || thread && jump.as_ref()==Some(pid))
+            && ui.ctx().style().animation_time>0. && ui.input(|i|i.smooth_scroll_delta.y==0.)
+        });
         let mut nearest=None;
         let mut distance=f32::INFINITY;
         let out = area.show_viewport(ui, |ui, v| {
             ui.set_height(layout.height.max(height));
+            let normal_alpha=ui.opacity();
+            if page_alpha<1. {ui.multiply_opacity(page_alpha);}
             let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
             let origin = ui.max_rect().min;
-            let left = origin.x + margin(width);
-            let right = origin.x + width - margin(width);
-            let mid = origin.x + width / 2.;
+            // Only row coordinates move. Header, editor, scrollbar and floating controls
+            // keep their geometry, and the same row origin drives painting and hit testing.
+            let left = origin.x + reveal.shift + margin(width);
+            let right = origin.x + reveal.shift + width - margin(width);
+            let mid = origin.x + reveal.shift + width / 2.;
             if v.min.y < 46. {
                 let rect = place(left, origin.y + 7., right - left, 32.);
                 if layout.key.history_retry && !loading {
@@ -2461,16 +2726,54 @@ impl App {
                             button(t("Повторить загрузку истории", "Retry loading history")),
                         )
                         .clicked()
-                } else if loading && layout.rows.is_empty() {
-                    ui.place(rect, Spinner::new());
-                } else if thread && posts.len() >= LIMIT {
+                } else if !loading && !thread && layout.rows.is_empty() && layout.deletions.is_empty() && !posts.is_empty() && (cfg.hide_events||cfg.hide_joins) {
+                        if ui.place(rect,button(t("Служебные сообщения скрыты · Показать","Service messages hidden · Show"))).clicked(){
+                            cfg.hide_joins=false;
+                            cfg.hide_events=false;
+                        }
+                    } else if thread && posts.len() >= LIMIT {
                     ui.place(
                         rect,
                         Label::new(small(t("Достигнут лимит истории", "History limit reached"))),
                     );
                 }
             }
-            let origin = origin + vec2(0., inset);
+            let remaining = if v.max.y + 2. >= layout.height
+                && let Some((_, at)) = entering
+            {
+                let progress = at.elapsed().as_secs_f32() / 0.18;
+                if progress < 1. {
+                    ui.ctx().request_repaint();
+                    (1. - progress).powi(3)
+                } else {
+                    0.
+                }
+            } else {
+                0.
+            };
+            let mut rise = reveal.lift;
+            let mut launch = 0.;
+            if remaining > 0.
+                && let Some(row) = tail
+            {
+                rise = row.h.min(64.) * remaining;
+                if row.own {
+                    // The input can be shrinking at the same time. Account for
+                    // that travel once, so the bubble never reverses direction.
+                    let slot =
+                        crate::controller::slot(&s.chat.current, root.as_deref().unwrap_or(""));
+                    let lift_key = Id::new(("compose", &s.chat.dm_scope, &slot))
+                        .with(("box", s.serial_session, ui.ctx().viewport_id()))
+                        .with("collapsing");
+                    let shrinking = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<f32>(lift_key))
+                        .unwrap_or_default();
+                    rise = rise.max(shrinking.min(row.h));
+                    launch = 24. * remaining;
+                }
+            }
+            let origin = origin + vec2(0., inset + rise);
             let start = layout.deletions.partition_point(|d| d.y + d.h <= v.min.y);
             for d in layout.deletions.iter().skip(start).take_while(|d| d.y < v.max.y) {
                 let info = s.chat.removals.find(&d.id);
@@ -2487,7 +2790,7 @@ impl App {
                     } else { avatar(ui, center, AVATAR, &name, author) }
                 }
                 if !classic {
-                    let fill = if d.own { outgoing() } else if IS_LIGHT.get() { surface_color() } else { Color32::from_rgb(34,46,63) };
+                    let fill = if d.own { outgoing() } else { incoming() };
                     ui.painter().rect_filled(r, 12, fill);
                 }
                 let mut y = r.top() + 16.;
@@ -2515,7 +2818,8 @@ impl App {
             for (index,row) in layout.rows.iter().enumerate().skip(first).take_while(|(_,r)| r.y < v.max.y) {
                 let p = &posts[row.index];
                 let mut on_name = false;
-                let top = origin.y + row.y;
+                let dy=if index+1==layout.rows.len(){launch}else{0.};
+                let top = origin.y + row.y+dy;
                 let id = Id::new(("feed", base, &s.chat.me.id, thread, &p.channel_id, &p.id));
                 let mut lane = ui.new_child(UiBuilder::new().id(id).max_rect(place(
                     left,
@@ -2569,13 +2873,32 @@ impl App {
                     job.wrap.break_anywhere = true;
                     let g = ui.fonts_mut(|f| f.layout_job(job));
                     let rect = Rect::from_center_size(pos2(mid, y + row.inner_h * 0.5), g.size());
-                    ui.painter().galley(rect.min, g, dim_color());
-                    Popup::context_menu(
-                        &ui.interact(rect, id.with("event"), Sense::click())
-                            .on_hover_text(&p.message),
-                    )
-                    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| menu(ui, &s.chat, base, p, l, &mut action, &mut self.media));
+                    let mut response=ui.interact(rect,id.with("event"),Sense::click());
+                    let person=event_profile(p);
+                    if person.is_some(){
+                        qa_rect(ui,s,"qa_event_user",rect);
+                        response=response.on_hover_cursor(CursorIcon::PointingHand);
+                        if response.clicked(){action=event_profile(p)}
+                    }
+                    if person.is_some() && response.hovered(){
+                        ui.painter().galley_with_override_text_color(rect.min,g,acc_color());
+                        response=response.on_hover_text(t("Открыть профиль","Open profile"));
+                    }else{
+                        if g.elided {response=response.on_hover_text(&event)}
+                        ui.painter().galley(rect.min,g,dim_color());
+                    }
+                    Popup::context_menu(&response)
+                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui|{
+                            ui.set_width(238.);
+                            if person.is_some() && kit::command(ui,"users-round",t("Открыть профиль","Open profile"),false,false).clicked(){
+                                action=event_profile(p);
+                                ui.close();
+                            }
+                            super::settings::event_menu(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
+                            ui.separator();
+                            menu(ui,&s.chat,base,p,l,&mut action,&mut self.media);
+                        });
                     continue;
                 }
                 let own = row.own && !classic;
@@ -2612,10 +2935,15 @@ impl App {
                 let w = body_w + 2. * PAD;
                 let highlight = highlight_strength(ui.ctx(), &s.chat, &p.id);
                 let pulse = highlight.map_or(0., |(_, v)| v);
-                let x = lane_x(left, right, w, own, pulse);
+                let entry=if index+1==layout.rows.len(){remaining}else{0.};
+                if entry>0.{ui.set_opacity(1.-entry*0.72);}
+                let final_x=lane_x(left, right, w, own, pulse);
+                let x=if own {final_x-(final_x-left).clamp(0.,88.)*entry}else{final_x};
                 let bubble = place(x, y, w, row.inner_h);
                 if ui.is_rect_visible(bubble)&&p.delete_at==0{s.chat.view.seen(ui.ctx(),&p.user_id,if thread{3}else{1})}
-                if ui.clip_rect().intersect(bubble).height() >= (row.inner_h * 0.5).min(42.) {
+                let visible_bubble=if rise==0. {ui.clip_rect().intersect(bubble)}
+                else {bounds.intersect(bubble.translate(vec2(0.,-rise-dy)))};
+                if visible_bubble.height() >= (row.inner_h * 0.5).min(42.) {
                     in_view.push(row.index);
                 }
                 let hit = place(left, y, right - left, row.inner_h);
@@ -2632,13 +2960,7 @@ impl App {
                         corners.nw = 5;
                     }
                 }
-                let accent = if own {
-                    outgoing()
-                } else if IS_LIGHT.get() {
-                    surface_color()
-                } else {
-                    Color32::from_rgb(34, 46, 63)
-                };
+                let accent = if own {outgoing()}else{incoming()};
                 if !row.bare && (!classic || hot) {
                     ui.painter().rect_filled(
                         bubble,
@@ -2664,7 +2986,7 @@ impl App {
                     }
                 }
                 if let Some((alpha, glow)) = highlight {
-                    let tint = if IS_LIGHT.get() { BLUE } else { acc_color() };
+                    let tint = if IS_LIGHT.get() { button_color() } else { acc_color() };
                     let radii = if classic {
                         CornerRadius::same(7)
                     } else {
@@ -2946,7 +3268,7 @@ impl App {
                     meta,
                     font(META),
                     if own {
-                        if IS_LIGHT.get() {
+                        if graphite::active(){dim_color()}else if IS_LIGHT.get() {
                             Color32::from_rgb(55, 83, 115)
                         } else {
                             Color32::from_rgb(175, 206, 239)
@@ -2956,44 +3278,11 @@ impl App {
                     },
                 );
                 if row.own && !p.id.is_empty() {
-                    use crate::controller::receipts::Mark;
-                    let mark = s.receipts.mark(&s.chat, p);
+                    let mark = s.receipts.mark(&s.chat,p);
                     let rect = place(bubble.right() - PAD - 18., meta_y - 9., 19., 18.);
-                    let col = if mark == Mark::Sent {
-                        dim_color()
-                    } else if IS_LIGHT.get() {
-                        Color32::from_rgb(14, 111, 200)
-                    } else {
-                        Color32::from_rgb(110, 200, 255)
-                    };
-                    let ink = Stroke::new(1.45_f32, col);
-                    let left = rect.center() - vec2(if mark == Mark::Sent { 5. } else { 7.5 }, 0.);
-                    let check = |at: Pos2| {
-                        ui.painter().add(Shape::line(
-                            vec![at, at + vec2(3., 3.), at + vec2(9.5, -4.)],
-                            ink,
-                        ))
-                    };
-                    check(left);
-                    if mark != Mark::Sent {
-                        check(left + vec2(5., 0.));
-                    }
-                    let hint = match mark {
-                        Mark::Sent => t("Отправлено", "Sent").to_owned(),
-                        Mark::Peer(e) => e.tooltip(!l.0).into(),
-                        Mark::Read => t("Прочитано", "Read").into(),
-                        Mark::Readers(_)
-                            if s.chat
-                                .channels
-                                .iter()
-                                .any(|ch| ch.id == p.channel_id && s.chat.peer_dialog(ch)) =>
-                        {
-                            t("Прочитано", "Read").into()
-                        }
-                        Mark::Readers(n) => format!("{} · {n}", t("Прочитали", "Read by")),
-                    };
-                    ui.interact(rect, id.with("sent"), Sense::hover())
-                        .on_hover_text(hint);
+                    checks(ui,rect.center(),&mark,false);
+                    let hint=receipt_hint(&mark,l,matches!(mark,Mark::Readers(_)) && s.chat.channels.iter().any(|ch|ch.id==p.channel_id && s.chat.peer_dialog(ch)));
+                    receipt_tip(ui.interact(rect, id.with("sent"), Sense::hover()),hint);
                 }
                 let tools = Rect::from_center_size(
                     pos2(
@@ -3063,9 +3352,10 @@ impl App {
                 }else{pick.dragging=false;}
                 if released{ui.ctx().request_repaint();}
             }
+            if page_alpha<1. {ui.set_opacity(normal_alpha);}
             if v.height() >= 42. {
                 let (mentions, missed) = s.chat.navigator.counts();
-                let origin = origin - vec2(0., inset);
+                let origin = origin - vec2(0., inset + rise);
                 let mut y = origin.y + v.max.y - 31.;
                 for (kind, count, show, hint) in [
                     (
@@ -3092,11 +3382,12 @@ impl App {
                     ),
                 ] {
                     let id = Id::new(("latest", &s.chat.dm_scope, thread, &s.chat.current, kind));
-                    let opacity = motion::level(ui.ctx(), id.with("alpha"), show, false);
-                    if opacity <= 0. || y < origin.y + v.min.y + 22. {
+                    let (gap,opacity) = layout.buttons[kind].frame(ui.ctx(), id.with(lane), show);
+                    let center = pos2(origin.x + width + 20., y);
+                    y -= gap;
+                    if opacity <= 0. || center.y < origin.y + v.min.y + 22. {
                         continue;
                     }
-                    let center = pos2(origin.x + width + 20., y);
                     let rect = Rect::from_center_size(center, Vec2::splat(38.));
                     let r =
                         ui.interact(rect, id, if show { Sense::click() } else { Sense::hover() });
@@ -3133,15 +3424,10 @@ impl App {
                     {
                         if kind == 0 {
                             latest=true;
-                            ui.scroll_to_rect(
-                                place(mid, origin.y + layout.height - 1., 1., 1.),
-                                Some(Align::Max),
-                            );
                         } else {
                             navigate = Some(kind == 2);
                         }
                     }
-                    y -= 48. * opacity;
                 }
             }
         });
@@ -3177,13 +3463,22 @@ impl App {
             );
         }
         layout.selection=span.filter(|v|v.dragging||v.start.row!=v.end.row);
-        if latest && thread{
-            if let Some(id)=root.clone(){s.chat.thread_history.remove(&id);s.thread(id);s.chat.thread_ui.edge=0;s.chat.thread_ui.unread=0;}
-            return
-        }
+        layout.travel.offset = out.state.offset.y;
         if latest {
-            if !s.chat.extra.context{s.chat.go_end=true;ui.ctx().request_repaint();return}
-            s.latest_chat();
+            if thread {
+                s.chat.thread_ui.jump = None;
+                if s.chat.thread_ui.after {
+                    s.latest_replies()
+                } else {
+                    s.chat.thread_ui.smooth_tail = true;
+                }
+            } else if s.chat.extra.context {
+                s.latest_chat();
+            } else {
+                s.chat.go_end = true;
+                s.chat.smooth_tail = true;
+            }
+            ui.ctx().request_repaint();
             return;
         }
         let ahead = !thread
@@ -3198,16 +3493,16 @@ impl App {
         // Use the viewport, not wheel events: scrollbar drags, restored positions,
         // keyboard scrolling and short pages all follow the same path.
         let near_start = out.state.offset.y <= (out.inner_rect.height() * 0.35).min(180.);
-        let prefetch = near_start
+        let prefetch = !moving && near_start
             && available
             && !failed
             && jump.is_none()
             && out.inner_rect.is_positive()
             && ui.is_visible()
             && !ui.ctx().will_discard();
-        if thread && !loading && !failed && s.chat.thread_ui.after && out.state.offset.y+out.inner_rect.height()+120.>=out.content_size.y{
+        if !moving && thread && !loading && !failed && s.chat.thread_ui.after && out.state.offset.y+out.inner_rect.height()+120.>=out.content_size.y{
             s.next_replies();
-        }else if ahead {
+        }else if !moving && ahead {
             s.newer()
         } else if !loading && !wait && (retry || prefetch) {
             if thread {
@@ -3216,9 +3511,9 @@ impl App {
                 s.page(true)
             }
         }
-        layout.bottom = out.state.offset.y + out.inner_rect.height() + 3. >= out.content_size.y;
+        layout.bottom = !moving && out.state.offset.y + out.inner_rect.height() + 3. >= out.content_size.y;
         if thread {
-            if !wait && let Some(id)=&root {
+            if !wait && !s.chat.thread_ui.fetching_tail && let Some(id)=&root {
                 if layout.bottom && !s.chat.thread_ui.after{s.chat.thread_history.remove(id);}
                 else if let Some((pid,d))=&visible && let Some(p)=s.chat.results.iter().find(|p|p.id==*pid){
                     if s.chat.thread_history.len()>64{s.chat.thread_history.clear();}
@@ -3244,11 +3539,13 @@ impl App {
             && ui.ctx().memory(|m| m.top_modal_layer().is_none())
             && self.viewer.is_none()
             && self.media.movie.is_none();
-        s.note_visible(thread, &in_view, focused);
+        // Do not consume mentions or acknowledge posts merely passing through.
+        if moving {in_view.clear();}
+        s.note_visible(thread, &in_view, focused && !moving);
         if let Some(at) = navigate {
             s.go_missed(at);
         }
-        s.visible_posts(thread, &in_view, focused, layout.bottom);
+        s.visible_posts(thread, &in_view, focused && !moving, layout.bottom);
         if let Some(a) = action {
             if let Some(root) = root {
                 thread_action(s, a, &root)
@@ -3280,6 +3577,25 @@ impl App {
         let ch = crate::controller::slot(&s.chat.current, root);
         let lane = if thread { "thread-send" } else { "send" };
         let valid = s.chat.valid_slot(&ch);
+        let id = Id::new(("compose", &s.chat.dm_scope, &ch));
+        let dock_id=id.with(("box",s.serial_session,ctx.viewport_id()));
+        let formatting=ctx.data(|d|d.get_temp::<bool>(id.with("format")).unwrap_or_default());
+        let downloading = !thread && s.running("download");
+        let saved = if !thread && !downloading {
+            s.chat.download_notice(std::time::Instant::now()).and_then(|(id,remain)|{
+                ctx.request_repaint_after(remain);
+                s.chat.downloads.get(&id).is_some().then_some(id)
+            })
+        } else {None};
+        let buttons=if downloading || saved.is_some(){156.}else{118.};
+        let overhead_key=dock_id.with("extras");
+        let previous=ctx.data(|d|d.get_temp::<f32>(overhead_key)).unwrap_or_default();
+        let field_width=(zone.width()-42.).max(60.);
+        let bar=editor::bar_height(ctx,dock_id,formatting);
+        let reserved=if formatting{32.}else{0.};
+        let goal=editor::editor_lift(ctx,s.chat.drafts.get(&ch),&s.chat.extra.emoji,field_width,buttons,self.dock.cfg.text_size,budget-previous-reserved,formatting);
+        let lift=motion::composer_lift(ctx,dock_id.with(previous.to_bits()),goal,field_width);
+        ctx.data_mut(|d|d.insert_temp(dock_id.with("collapsing"),if goal==0. && !formatting{lift}else{0.}));
         let panel = TopBottomPanel::bottom(if thread { "write-thread" } else { "write" })
             .resizable(false)
             .frame(
@@ -3287,6 +3603,7 @@ impl App {
                     .fill(surface_color())
                     .inner_margin(Margin::symmetric(14, 11)),
             );
+        let panel=panel.exact_height((70.+lift+bar+previous).min(available.max(1.)));
         let draw = |ui: &mut Ui| {
             let start_y = ui.cursor().top();
             super::inbox::schedule_bar(ui, s, lang, root);
@@ -3304,18 +3621,6 @@ impl App {
                 && ctx.memory(|m|m.top_modal_layer().is_none()) && !Popup::is_any_open(ctx){
                 super::transfer::incoming(ctx,s,&ch,zone);
             }
-            // Transfers must not change the height of the bottom panel.
-            let downloading = !thread && s.running("download");
-            let saved = if !thread && !downloading {
-                s.chat
-                    .download_notice(std::time::Instant::now())
-                    .and_then(|(id, remain)| {
-                        ctx.request_repaint_after(remain);
-                        s.chat.downloads.get(&id).is_some().then_some(id)
-                    })
-            } else {
-                None
-            };
             let mut transfer_clicked = false;
             if s.running(lane) || downloading {
                 let fraction = if downloading {
@@ -3514,7 +3819,6 @@ impl App {
                         rich::paint(ui, &r, &b, &mut self.media, &s.chat.extra.emoji);
                     });
             }
-            let id = Id::new(("compose", &s.chat.dm_scope, &ch));
             let has_focus = ui.memory(|m| m.has_focus(id));
             let overhead = (ui.cursor().top() - start_y).max(0.);
             let hint = if thread {
@@ -3528,8 +3832,11 @@ impl App {
             {
                 paste = true
             }
-            let snapshot = draft.clone();
-            let mut input = |ui: &mut Ui, draft: &mut String| {
+            if (previous-overhead).abs()>0.5 {
+                ctx.data_mut(|d|d.insert_temp(overhead_key,overhead));
+                ctx.request_discard("composer accessories");
+            }
+            let mut input = |ui: &mut Ui, draft: &mut String, action:Option<usize>| {
                 let out = editor::Field {
                     id,
                     lang,
@@ -3542,9 +3849,10 @@ impl App {
                 .with_room(
                     ui,
                     draft,
-                    budget - overhead,
+                    budget - overhead - reserved,
                     &mut self.media,
                     &s.chat.extra.emoji,
+                    action,
                 );
 
                 if s.isolated {
@@ -3568,37 +3876,53 @@ impl App {
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(2., 2.);
                     let width = ui.available_width();
-                    let expanded = width < 395.
-                        || editor::expanded(
-                            ui,
-                            id,
-                            &snapshot,
-                            width - 200.,
-                            self.dock.cfg.text_size,
+                    let action=editor::toolbar(ui,id,lang,bar);
+                    let mut result = {
+                        // One persistent TextEdit. The controls stay docked, even while
+                        // the editor crosses the single-line wrapping threshold.
+                        let origin = ui.cursor().min;
+                        let line = ui
+                            .fonts_mut(|f| f.row_height(&font(self.dock.cfg.text_size.into())))
+                            .ceil();
+                        let slide = ((lift - line - 6.) / 15.).clamp(0., 1.);
+                        let dx = 36. * (1. - slide);
+                        let right = buttons * (1. - slide);
+                        let w = (width - dx - right).max(20.);
+                        let top = origin.y + (1. - slide);
+                        let rect = place(origin.x + dx, top, w, goal.max(lift).max(38.));
+                        let mut field = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt(dock_id)
+                                .max_rect(rect)
+                                .layout(Layout::top_down(Align::Min)),
                         );
-                    let mut result = if expanded {
-                        let result = input(ui, draft);
-                        ui.separator();
+                        let bottom = if slide == 0. {
+                            top + 8. + line
+                        } else {
+                            origin.y + (lift - 5.).max(8. + line)
+                        };
+                        field.shrink_clip_rect(Rect::from_min_max(
+                            rect.min,
+                            pos2(rect.right(), bottom),
+                        ));
+                        let result = input(&mut field, draft,action);
+                        if lift > 0. {
+                            ui.add_space(lift);
+                        }
+                        if slide > 0. && lift > line + 11. {
+                            ui.painter().hline(
+                                origin.x..=origin.x + width,
+                                origin.y + lift - 3.,
+                                Stroke::new(1_f32, line_color().gamma_multiply(slide * 0.8)),
+                            );
+                        }
                         Some(result)
-                    } else {
-                        None
                     };
                     ui.allocate_ui_with_layout(
                         vec2(width, 38.),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             editor::toggle(ui, id, lang);
-                            if !expanded {
-                                let w = (ui.available_width() - if downloading || saved.is_some(){156.}else{118.}).max(60.);
-                                result = Some(
-                                    ui.allocate_ui_with_layout(
-                                        vec2(w, 36.),
-                                        Layout::top_down(Align::Min),
-                                        |ui| input(ui, draft),
-                                    )
-                                    .inner,
-                                );
-                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let out = result.take().unwrap();
                                 let enter = out.submit;
@@ -3612,9 +3936,9 @@ impl App {
                                     11,
                                     if can {
                                         if r.hovered() {
-                                            BLUE.gamma_multiply(0.82)
+                                            button_color().gamma_multiply(0.82)
                                         } else {
-                                            BLUE
+                                            button_color()
                                         }
                                     } else {
                                         line_color()
@@ -4056,6 +4380,139 @@ mod tests {
         assert_eq!(s.chat.extra.jump.as_deref(), Some("p3"));
     }
     #[test]
+    fn formatting22_expansion_keeps_controls_and_selection() {
+        for (width, scale, text) in [
+            (640., 1., "пример"),
+            (335., 1.25, "пример\nдругая строка"),
+            (260., 1.5, "пример"),
+            (770., 2., "пример"),
+        ] {
+            let ctx = Context::default();
+            let mut a = App::new(&ctx, false);
+            a.state.chat.current = "a".into();
+            *a.state.chat.drafts.text("a") = text.into();
+            let id = Id::new(("compose", &a.state.chat.dm_scope, "a"));
+            let rect = |key| ctx.data(|d| d.get_temp::<Rect>(key)).unwrap();
+            let mut panel = Vec::new();
+            let mut buttons = Vec::new();
+            for frame in 0..44 {
+                let mut raw = RawInput {
+                    screen_rect: Some(place(0., 0., width, 580.)),
+                    time: Some(frame as f64 / 60.),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                if frame == 2 {
+                    let mut state = TextEdit::load_state(&ctx, id).unwrap();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(6),
+                        )));
+                    state.store(&ctx, id);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                }
+                if matches!(frame, 4 | 5 | 18 | 19 | 23 | 24 | 38 | 39) {
+                    let pos = rect(if matches!(frame, 18 | 19) {
+                        id.with(("qa-tool", 0usize))
+                    } else {
+                        id.with("qa-aa")
+                    })
+                    .center();
+                    raw.events = vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: matches!(frame, 4 | 18 | 23 | 38),
+                            modifiers: Default::default(),
+                        },
+                    ];
+                }
+                let _ = ctx.run(raw, |ctx| {
+                    ctx.style_mut(|v| v.animation_time = if frame < 37 { 0.125 } else { 0. });
+                    a.composer(ctx);
+                    panel.push(ctx.available_rect().bottom());
+                });
+                buttons.push(rect(Id::new("qa_send_room")).center());
+                if frame == 15 {
+                    assert_eq!(
+                        TextEdit::load_state(&ctx, id)
+                            .unwrap()
+                            .cursor
+                            .char_range()
+                            .unwrap()
+                            .as_sorted_char_range(),
+                        0..6
+                    );
+                    assert!(
+                        rect(id.with(("qa-tool", 0usize))).bottom()
+                            < rect(Id::new("qa_composer")).top() + 0.5
+                    );
+                }
+                if frame == 21 {
+                    assert!(
+                        a.state.chat.drafts.get("a").starts_with("**пример**"),
+                        "width {width}"
+                    );
+                }
+            }
+            assert!(
+                buttons.iter().all(|p| p.distance(buttons[2]) < 1.1),
+                "{width}: {buttons:?}"
+            );
+            assert!(
+                panel[3..17].windows(2).all(|p| p[1] <= p[0] + 1.)
+                    && panel[3] > panel[8]
+                    && panel[8] > panel[16],
+                "{width}: {panel:?}"
+            );
+            assert!(
+                panel[23..36].windows(2).all(|p| p[1] + 1. >= p[0])
+                    && panel[23] < panel[27]
+                    && panel[27] < panel[35],
+                "{width}: {panel:?}"
+            );
+            assert!((panel[40] - panel[42]).abs() < 1.1);
+        }
+    }
+    #[test]
+    fn motion22_height_and_controls_track_typing_without_drift() {
+        for (width,scale) in [(640.,1.),(830.,1.5),(365.,1.25)]{
+            let ctx=Context::default();
+            let mut app=App::new(&ctx,false);
+            app.state.chat.current="a".into();
+            let mut ys=Vec::new();
+            let mut buttons=Vec::new();
+            for frame in 0..=32{
+                let mut raw=RawInput{
+                    time:Some(frame as f64/60.),
+                    screen_rect:Some(place(0.,0.,width,610.)),
+                    ..Default::default()
+                };
+                raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(scale);
+                *app.state.chat.drafts.text("a")=if (3..=15).contains(&frame)||frame==31 {
+                    "Текст на нескольких строках\nВторая строка\nПроверка".into()
+                }else{"OK".into()};
+                let _=ctx.run(raw,|ctx|{
+                    ctx.style_mut(|v|v.animation_time=if frame<30 {0.125}else{0.});
+                    app.composer(ctx);
+                });
+                ys.push(ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_composer")).unwrap().top()));
+                buttons.push(ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_send_room")).unwrap().center()));
+            }
+            assert!(buttons.iter().all(|p|p.distance(buttons[2])<1.1),"{buttons:?}");
+            assert!(ys[2..=15].windows(2).all(|p|p[0]>=p[1]),"{ys:?}");
+            assert!(ys[16..=29].windows(2).all(|p|p[0]<=p[1]),"{ys:?}");
+            assert!(ys[2]>ys[5]&&ys[5]>ys[15]&&ys[16]<ys[19]&&ys[19]<ys[29],"{ys:?}");
+            assert!((ys[31]-ys[15]).abs()<1.&&(ys[32]-ys[2]).abs()<1.,"{ys:?}");
+        }
+    }
+    #[test]
     fn short_window_keeps_history_above_long_reply() {
         for dpi in [1., 1.25, 1.5, 2.] {
             let ctx = Context::default();
@@ -4138,7 +4595,16 @@ mod tests {
         );
         assert_eq!(event_text(&p, &c, Lang(true)), p.message);
         c.extra.cfg = serde_json::json!({"EnableJoinLeaveMessageByDefault":"false"});
-        assert!(hide_membership(&c, false));
+        assert!(membership(&p.kind));
+        p.kind="system_remove_from_channel".into();
+        p.message.clear();
+        p.props=serde_json::json!({"removedUsername":"guest-test"});
+        assert!(event_text(&p,&c,Lang(false)).contains("@guest-test"));
+        p.kind="system_header_change".into();
+        p.props=serde_json::json!({"new_header":"Объявления"});
+        assert!(event_text(&p,&c,Lang(false)).contains("Объявления"));
+        p.kind="system_leave_team".into();
+        assert!(event_text(&p,&c,Lang(false)).contains("команду"));
         assert!(!membership("system_displayname_change"));
         assert!(!grouped(Some(&p), &post(4), false));
         assert!(grouped(Some(&post(1)), &post(2), false));
@@ -4170,6 +4636,11 @@ mod tests {
             } else {
                 Color32::from_rgb(34, 46, 63)
             };
+            for fg in [sidebar_ink(true),sidebar_ink(false)] {
+                for bg in [selected_color(),field_color(),surface_color(),bg_color()] {
+                    check(fg,bg)
+                }
+            }
             for fg in [txt_color(), dim_color(), acc_color()] {
                 for bg in [surface_color(), bg_color(), received, field_color()] {
                     check(fg, bg)
@@ -4183,7 +4654,15 @@ mod tests {
                 check(author_color(&i.to_string()), received);
             }
         }
-        IS_LIGHT.set(false)
+        IS_LIGHT.set(false);
+        for i in 0..7{
+            graphite::replace(Some(i));
+            for base in [bg_color(),surface_color(),field_color(),selected_color(),incoming(),outgoing()]{
+                for ink in [dim_color(),acc_color(),txt_color()]{check(ink,base);}
+            }
+            check(Color32::WHITE,button_color());
+        }
+        graphite::replace(None);
     }
     #[test]
     fn post_selection_edge_scroll_across_virtualized_posts() {
@@ -4340,6 +4819,13 @@ mod tests {
             );
             if matches!(i, 5..=9) {
                 let fill = ctx.style().visuals.selection.bg_fill;
+                if text.contains('\n') {
+                    let ink=ctx.style().visuals.selection.stroke.color;
+                    let g=out.shapes.iter().find_map(|s|match &s.shape{Shape::Text(t) if t.galley.text()==text=>Some(&t.galley),_=>None}).unwrap();
+                    let row=&g.rows[0];
+                    let last=row.glyphs.last().unwrap().first_vertex as usize;
+                    assert!(row.visuals.mesh.vertices[last..row.visuals.glyph_vertex_range.end].iter().all(|v|v.color==ink),"missing selected row end at frame {i}");
+                }
                 assert!(out.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text()==text &&
                     t.galley.rows.iter().any(|row|row.visuals.mesh.vertices.iter().any(|v|v.color==fill)))),"missing highlight at frame {i}");
             }
@@ -4430,6 +4916,67 @@ mod tests {
         assert!(app.state.chat.outbox.is_empty());
     }
     #[test]
+    fn events22_click_member_opens_profile(){
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        let c=&mut a.state.chat;
+        c.current="a".into();
+        c.me.id="self".into();
+        c.channels.push(Channel{id:"a".into(),kind:"O".into(),..Default::default()});
+        let mut p=post(1);p.kind="system_join_channel".into();
+        p.props=serde_json::json!({"username":"demo"});
+        c.feed.page(vec![p]);
+        let mut frame=|events|{
+            let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,600.,450.)),events,..Default::default()},|ctx|{
+                CentralPanel::default().show(ctx,|ui|a.feed_view(ui,false));
+            });
+        };
+        for _ in 0..3{frame(vec![])}
+        let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_event_user"))).unwrap().center();
+        for pressed in [true,false]{frame(vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}])}
+        assert!(matches!(a.state.chat.panel,Panel::Profile(ref u) if u=="ivan"));
+    }
+    #[test]
+    fn events22_profile_uses_target_and_never_guesses(){
+        let mut p=post(1);p.user_id="actor".into();p.kind="system_join_channel".into();
+        assert!(matches!(event_profile(&p),Some(Action::Profile(id)) if id=="actor"));
+        p.kind="system_add_to_channel".into();p.props=serde_json::json!({"addedUserId":"other"});
+        assert!(matches!(event_profile(&p),Some(Action::Profile(id)) if id=="other"));
+        p.kind="system_remove_from_channel".into();
+        assert!(event_profile(&p).is_none());
+        p.props=serde_json::json!({"removedUsername":"@other.test"});
+        assert!(matches!(event_profile(&p),Some(Action::Mention(login,false)) if login=="other.test"));
+        p.delete_at=1;
+        assert!(event_profile(&p).is_none());
+    }
+    #[test]
+    fn team22_system_events_visible_with_server_default_off() {
+        let ctx=Context::default();
+        let mut app=App::new(&ctx,false);
+        let c=&mut app.state.chat;c.current="a".into();c.me.id="self".into();
+        c.channels.push(Channel{id:"a".into(),kind:"O".into(),..Default::default()});
+        c.extra.cfg=serde_json::json!({"EnableJoinLeaveMessageByDefault":"false"});
+        let mut events=vec![];
+        for (i,key) in ["system_join_channel","system_leave_channel","system_header_change"].iter().enumerate(){
+            let mut p=post(i as i64+1);
+            p.kind=key.to_string();p.message.clear();
+            p.props=serde_json::json!({"username":"demo","new_header":"Объявления"});
+            events.push(p);
+        }
+        c.feed.page(events);
+        for (hide,all) in [(false,false),(true,false),(false,true),(false,false)] {
+            app.dock.cfg.hide_events=all;
+            app.dock.cfg.hide_joins=hide;
+            let frame=ctx.run(RawInput{screen_rect:Some(place(0.,0.,600.,450.)),..Default::default()},|ctx|{
+                CentralPanel::default().show(ctx,|ui|app.feed_view(ui,false));
+            });
+            let has=|value:&str|frame.shapes.iter().any(|s|matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(value)));
+            assert_eq!(has("Объявления"),!all);
+            assert_eq!(has("@demo теперь в канале"),!hide&&!all);
+            assert_eq!(has("@demo покинул канал"),!hide&&!all);
+        }
+    }
+    #[test]
     fn beta21_short_chat_aligns_bottom(){
         fn label_y(s:&Shape)->Option<f32>{
             match s{
@@ -4450,6 +4997,451 @@ mod tests {
             });
             let y=frame.shapes.iter().find_map(|s|label_y(&s.shape)).unwrap();
             assert!(y>h-125. && y<h-26.,"{h} {y}");
+        }
+    }
+    #[test]
+    fn loading22_slow_initial_cache_and_interruption() {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.chat.current = "a".into();
+        a.state.chat.me.id = "me".into();
+        a.state.chat.just_opened = true;
+        a.state.chat.loading = true;
+        let draw = |a: &mut App, time: f64, events| {
+            let out = ctx.run(
+                RawInput {
+                    time: Some(time),
+                    screen_rect: Some(place(0., 0., 600., 420.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| a.feed_view(ui, false));
+                },
+            );
+            let mut loading = false;
+            let mut line = None;
+            for s in &out.shapes {
+                if let Shape::Text(t) = &s.shape {
+                    if t.galley.text().contains("Загружаем") {
+                        loading = true;
+                    }
+                    if t.galley.text() == "Добрый день!" {
+                        line = Some(t.pos);
+                    }
+                }
+            }
+            (loading, line)
+        };
+        assert_eq!(draw(&mut a, 0., vec![]), (false, None));
+        assert_eq!(draw(&mut a, 0.12, vec![]), (false, None));
+        assert_eq!(draw(&mut a, 0.4, vec![]), (true, None));
+        assert_eq!(draw(&mut a, 5., vec![]), (true, None));
+        assert!(a.state.chat.just_opened && a.state.chat.last_visible.is_none());
+        a.state.chat.loading = false;
+        a.state.chat.feed.page(vec![post(1)]);
+        let (busy, first) = draw(&mut a, 5.1, vec![]);
+        assert!(!busy && a.layout.bottom);
+        let middle = draw(&mut a, 5.16, vec![]).1.unwrap();
+        let last = draw(&mut a, 5.32, vec![]).1.unwrap();
+        let first = first.unwrap();
+        assert_eq!(first.x, last.x);
+        assert!(first.y > middle.y && middle.y >= last.y && (first.y - last.y - 8.).abs() < 1.1);
+        a.state.chat.loading = true;
+        assert_eq!(draw(&mut a, 6., vec![]), (false, Some(last)));
+        a.state.chat.feed = Default::default();
+        a.state.chat.epoch += 1;
+        a.state.chat.current = "b".into();
+        draw(&mut a, 6.1, vec![]);
+        assert!(draw(&mut a, 6.5, vec![]).0);
+        a.state.chat.current = "a".into();
+        a.state.chat.epoch += 1;
+        assert_eq!(draw(&mut a, 6.51, vec![]), (false, None));
+        a.state.chat.loading = false;
+        a.state.chat.feed.page(vec![post(1)]);
+        let (busy, quick) = draw(&mut a, 6.54, vec![]);
+        assert!(!busy && quick.unwrap().y == last.y);
+        assert_eq!(
+            draw(
+                &mut a,
+                6.56,
+                vec![
+                    Event::PointerMoved(pos2(80., 160.)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., 10.),
+                        modifiers: Default::default()
+                    }
+                ]
+            ),
+            (false, Some(last))
+        );
+    }
+    #[test]
+    fn scroll22_room_switch_frames_are_stable() {
+        for (w, h, dpi, light, classic) in [
+            (720., 480., 1., true, false),
+            (844., 542., 1.25, false, true),
+            (1056., 690., 1.5, true, false),
+            (1320., 745., 2., false, false),
+        ] {
+            let ctx = Context::default();
+            let mut a = App::new(&ctx, false);
+            a.light = light;
+            palette(&ctx, light);
+            a.dock.cfg.classic = classic;
+            a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+            let c = &mut a.state.chat;
+            c.me.id = "m".repeat(26);
+            c.team = "z".repeat(26);
+            c.dm_scope = "fixture".into();
+            let mut rooms = Vec::new();
+            for (i, key) in ["a", "b", "c"].into_iter().enumerate() {
+                let id = key.repeat(26);
+                c.channels.push(Channel {
+                    id: id.clone(),
+                    team_id: c.team.clone(),
+                    name: key.into(),
+                    kind: ["O", "G", "P"][i].into(),
+                    display_name: format!("Канал {key}"),
+                    last_post_at: 6000 - i as i64,
+                    ..Default::default()
+                });
+                c.members.insert(
+                    id.clone(),
+                    Membership {
+                        channel_id: id.clone(),
+                        ..Default::default()
+                    },
+                );
+                rooms.push(id);
+            }
+            c.current = rooms[0].clone();
+            let page = |n: usize| {
+                (1..=if n == 2 { 80 } else { 3 })
+                    .map(|i| Post {
+                        id: format!("room{n}p{i}"),
+                        channel_id: rooms[n].clone(),
+                        message: format!("Body-{n}-{i}"),
+                        ..post(i)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            c.feed.page(page(0));
+            c.extra
+                .cache
+                .entry(rooms[1].clone())
+                .or_default()
+                .page(page(1));
+            ctx.data_mut(|d| d.insert_temp(Id::new("qa_name"), "b".to_string()));
+            let mut baseline = None;
+            let mut shift = vec![];
+            for frame in 0..66 {
+                let mut raw = RawInput {
+                    screen_rect: Some(place(0., 0., w, h)),
+                    time: Some(frame as f64 / 60.),
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                if frame == 6 || frame == 7 {
+                    let pos = ctx
+                        .data(|d| d.get_temp::<Rect>(Id::new("qa_channel")))
+                        .unwrap()
+                        .center();
+                    raw.events = vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: frame == 6,
+                            modifiers: Default::default(),
+                        },
+                    ];
+                }
+                if frame == 23 {
+                    a.state.open(rooms[2].clone())
+                }
+                if frame == 33 {
+                    a.state.chat.feed.page(page(2));
+                }
+                if matches!(frame, 8 | 33 | 47 | 49 | 51) {
+                    a.state.chat.loading = false;
+                }
+                if frame == 47 || frame == 49 || frame == 51 {
+                    let i = if frame == 49 { 1 } else { 0 };
+                    a.state.open(rooms[i].clone());
+                    a.state.chat.loading = false;
+                    if a.state.chat.feed.posts.is_empty() {
+                        a.state.chat.feed.page(page(i));
+                    }
+                }
+                let output = ctx.run(raw, |ctx| a.workspace(ctx));
+                if frame < 3 {
+                    continue;
+                }
+                let get = |key| ctx.data(|d| d.get_temp::<Rect>(Id::new(key))).unwrap();
+                let editor = get("qa_composer");
+                let feed = get("qa_main_scroll");
+                assert!(
+                    feed.bottom() <= editor.top() + 1.
+                        && editor.bottom() <= h + 1.
+                        && feed.right() <= w + 1.
+                        && feed.height() > 80.
+                );
+                let (old_edit, old_feed) = *baseline.get_or_insert((editor, feed));
+                assert!(
+                    (old_edit.top() - editor.top()).abs() <= 1.
+                        && (old_feed.top() - feed.top()).abs() <= 1.,
+                    "{frame}: editor {editor:?}, feed {feed:?}"
+                );
+                let room = match frame {
+                    0..=6 | 47..=48 | 51.. => 0,
+                    7..=22 | 49..=50 => 1,
+                    _ => 2,
+                };
+                assert_eq!(
+                    a.state.chat.current, rooms[room],
+                    "frame {frame}, width {w}"
+                );
+                let mut bodies = 0;
+                for item in &output.shapes {
+                    if let Shape::Text(t) = &item.shape
+                        && t.galley.text().starts_with("Body-")
+                        && t.pos.x >= feed.left()
+                    {
+                        bodies += 1;
+                        assert!(
+                            t.galley.text().starts_with(&format!("Body-{room}-")),
+                            "old chat painted at {frame}"
+                        );
+                        assert!(
+                            item.clip_rect.top() >= feed.top() - 1.
+                                && item.clip_rect.bottom() <= feed.bottom() + 1.
+                        );
+                        if (7..=21).contains(&frame) && t.galley.text() == "Body-1-2" {
+                            shift.push(t.pos);
+                        }
+                    }
+                }
+                if (23..33).contains(&frame) {
+                    assert_eq!(bodies, 0)
+                } else {
+                    assert!(bodies > 0, "{w} {frame}");
+                }
+            }
+            assert_eq!(shift.len(), 15);
+            assert!(
+                shift[0].x - shift[14].x > 5. && shift[0].x - shift[14].x < 10.,
+                "{shift:?}"
+            );
+            for pair in shift.windows(2) {
+                assert!(
+                    pair[0].x + 0.5 >= pair[1].x && (pair[0].y - pair[1].y).abs() <= 1.,
+                    "{shift:?}"
+                );
+            }
+            assert!(a.layout.bottom);
+        }
+    }
+    #[test]
+    fn scroll22_buttons_and_sends_in_real_scroll_area() {
+        for thread in [false, true] {
+            let ctx = Context::default();
+            let mut a = App::new(&ctx, false);
+            let c = &mut a.state.chat;
+            c.current = "a".into();
+            c.me.id = "self".into();
+            c.channels.push(Channel {
+                id: "a".into(),
+                kind: "O".into(),
+                ..Default::default()
+            });
+            let rows = (1..=100)
+                .map(|i| {
+                    let mut p = post(i);
+                    if thread && i > 1 {
+                        p.root_id = "p1".into();
+                    }
+                    p
+                })
+                .collect::<Vec<_>>();
+            if thread {
+                c.panel = Panel::Thread("p1".into());
+                c.results = rows;
+                c.thread_ui.jump = Some("p5".into());
+            } else {
+                c.feed.page(rows);
+                c.extra.jump = Some("p5".into());
+                c.navigator.qa_targets(&post(28), &post(70));
+            }
+            let mut time = 0.;
+            let mut draw = |a: &mut App, events: Vec<Event>| {
+                time += 1. / 60.;
+                let _ = ctx.run(
+                    RawInput {
+                        time: Some(time),
+                        screen_rect: Some(place(0., 0., 620., 360.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| a.feed_view(ui, thread));
+                    },
+                );
+                let lane = if thread { &a.thread_layout } else { &a.layout };
+                (lane.travel.offset, lane.travel.active(), lane.bottom)
+            };
+            let click = |key: &str, pressed: bool| {
+                let pos = ctx
+                    .data(|d| d.get_temp::<Rect>(Id::new(key)))
+                    .expect(key)
+                    .center();
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]
+            };
+            for _ in 0..15 {
+                draw(&mut a, vec![]);
+            }
+            for (key, goal) in [
+                ("qa_latest", ""),
+                ("qa_missed", "p28"),
+                ("qa_mention", "p70"),
+            ] {
+                if thread && key != "qa_latest" {
+                    break;
+                }
+                let (start, _, _) = draw(&mut a, click(key, true));
+                draw(&mut a, click(key, false));
+                let mut last = start;
+                let mut progress = 0;
+                for i in 0..20 {
+                    let (y, moving, bottom) = draw(&mut a, vec![]);
+                    if moving {
+                        progress += 1;
+                        assert!(!bottom, "{key} thread={thread} frame={i}");
+                        if !goal.is_empty() {
+                            assert!(
+                                !a.state
+                                    .chat
+                                    .quotes
+                                    .highlight
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == goal)
+                            );
+                        }
+                    }
+                    assert!(
+                        if key == "qa_missed" {
+                            y <= last + 0.6
+                        } else {
+                            y >= last - 0.6
+                        },
+                        "{key} {thread} step {i}: {last} -> {y}"
+                    );
+                    last = y;
+                }
+                assert!(
+                    progress >= 6 && (last - start).abs() > 100.,
+                    "{key} {thread} frames={progress} {start}..{last}"
+                );
+                let (_, active, bottom) = draw(&mut a, vec![]);
+                assert!(!active);
+                if goal.is_empty() {
+                    assert!(bottom)
+                } else {
+                    assert_eq!(a.state.chat.quotes.highlight.as_ref().unwrap().0, goal);
+                    let row = a
+                        .layout
+                        .rows
+                        .iter()
+                        .find(|r| r.signature.0 == goal)
+                        .unwrap();
+                    assert!(
+                        (row.y + row.h
+                            - row.footer_h
+                            - row.inner_h * 0.5
+                            - last
+                            - a.layout.viewport * 0.5)
+                            .abs()
+                            < 2.
+                    );
+                }
+            }
+            if thread {
+                a.state.chat.thread_ui.jump = Some("p12".into())
+            } else {
+                a.state.chat.extra.jump = Some("p12".into())
+            }
+            for _ in 0..20 {
+                draw(&mut a, vec![]);
+            }
+            let mut p = post(101);
+            p.user_id = "self".into();
+            p.pending_post_id = "send1".into();
+            if thread {
+                p.root_id = "p1".into();
+            }
+            let slot = crate::controller::slot("a", &p.root_id);
+            a.state.chat.outbox.insert(
+                slot,
+                crate::controller::Pending {
+                    key: p.pending_post_id.clone(),
+                    started: std::time::Instant::now(),
+                    file: None,
+                    quote: None,
+                    wire: p.message.clone(),
+                    text: p.message.clone(),
+                    root: p.root_id.clone(),
+                    state: crate::controller::Delivery::Sending,
+                },
+            );
+            a.state.qa_post(&p, !thread);
+            assert!(draw(&mut a, vec![]).1);
+            for i in 0..20 {
+                if i == 4 {
+                    a.state.qa_post(&p, thread);
+                }
+                if i == 7 && !thread {
+                    a.state.chat.feed.upsert(post(102));
+                }
+                draw(&mut a, vec![]);
+            }
+            assert!(draw(&mut a, vec![]).2);
+            if thread {
+                continue;
+            }
+            a.state.chat.extra.jump = Some("p13".into());
+            assert!(draw(&mut a, vec![]).1);
+            let (_, active, _) = draw(
+                &mut a,
+                vec![
+                    Event::PointerMoved(pos2(200., 120.)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Point,
+                        delta: vec2(0., 43.),
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+            assert!(!active);
+            for _ in 0..30 {
+                draw(&mut a, vec![]);
+            }
+            assert!(a.layout.travel.offset > a.layout.height * 0.8);
+            ctx.style_mut(|s| s.animation_time = 0.);
+            a.state.chat.extra.jump = Some("p13".into());
+            assert!(!draw(&mut a, vec![]).1);
+            assert!(a.layout.travel.offset < a.layout.height * 0.2);
         }
     }
     #[test]

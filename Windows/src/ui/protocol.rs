@@ -33,11 +33,49 @@ thread_local! {static PIPE:RefCell<Channel>=RefCell::default();}
 
 /// The lock and the random rendezvous key live under this Windows user's profile.
 /// The URI is only transferred in memory. An unauthenticated message is ignored.
+pub(super) fn confirm_startup(ctx: &Context) {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    if STATE.load(Ordering::Relaxed) == 2 {
+        return;
+    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [flag, pid] = args.as_slice() else {
+        STATE.store(2, Ordering::Relaxed);
+        return;
+    };
+    if flag != "--updated" {
+        STATE.store(2, Ordering::Relaxed);
+        return;
+    }
+    if STATE.swap(1, Ordering::Relaxed) == 0 {
+        ctx.request_repaint_after(Duration::from_millis(100));
+        return;
+    }
+    STATE.store(2, Ordering::Relaxed);
+    let Some(pid) = pid.to_str().and_then(|v| v.parse::<u32>().ok()) else {
+        return;
+    };
+    use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let name = w(&format!(r"Local\MatterFlow.Update.{pid}"));
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if !event.is_null() {
+            SetEvent(event);
+            CloseHandle(event);
+        }
+    }
+}
 pub fn launch() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let uri = match args.as_slice() {
         [] => String::new(),
-        [flag] if flag == "--autostart" => String::new(),
+        [flag] if flag == "--autostart" || flag == "--update-failed" => String::new(),
+        [flag, pid]
+            if flag == "--updated" && pid.to_str().is_some_and(|s| s.parse::<u32>().is_ok()) =>
+        {
+            String::new()
+        }
         [flag, text] if flag == "--open-uri" => match text.to_str().filter(|v| valid_uri(v)) {
             Some(v) => v.to_string(),
             None => return false,
@@ -214,10 +252,17 @@ pub(super) fn pump(app: &mut App, ctx: &Context) {
     let mut busy = false;
     for page in all {
         if let Some(s) = app.dock.controller(&app.state, page) {
-            if s.paused {
+            // A background-disabled account can be paused while another tab is open.
+            // select() resumes it. Never re-enable an explicitly disabled account.
+            if !match page {
+                Page::Mattermost => app.dock.cfg.mm,
+                Page::Native(i) => app.dock.cfg.native.get(&i).is_some_and(|v| v.enabled),
+                _ => false,
+            } {
                 continue;
             }
-            busy |= s.form.busy || s.api.is_some() && (s.chat.teams.is_empty() || s.chat.listing);
+            busy |= !s.paused
+                && (s.form.busy || s.api.is_some() && (s.chat.teams.is_empty() || s.chat.listing));
             if s.accepts_uri(&uri) {
                 matches.push(page)
             }
@@ -345,8 +390,15 @@ fn command(path: &str) -> String {
     format!("\"{path}\" --open-uri \"%1\"")
 }
 fn owned(key: &str, path: &str) -> bool {
-    value(HKEY_CURRENT_USER, key, "MatterFlowOwner").as_deref() == Some(path)
-        && value(HKEY_CURRENT_USER, &format!(r"{key}\{CMD}"), "").as_deref() == Some(&command(path))
+    value(HKEY_CURRENT_USER, key, "MatterFlowOwner").is_some_and(|p| p.eq_ignore_ascii_case(path))
+        && value(HKEY_CURRENT_USER, &format!(r"{key}\{CMD}"), "")
+            .is_some_and(|v| v.eq_ignore_ascii_case(&command(path)))
+        && value(
+            HKEY_CURRENT_USER,
+            &format!(r"{key}\{CMD}"),
+            "DelegateExecute",
+        )
+        .is_none()
 }
 fn remove(key: &str) {
     unsafe {
@@ -382,10 +434,19 @@ fn configure(path: &str, on: bool) -> bool {
         return false;
     }
     for key in [PROG, SCHEME] {
-        if key == SCHEME && exists(HKEY_CLASSES_ROOT, "mattermost") && !owned(key, path) {
+        if key == SCHEME
+            && exists(HKEY_CLASSES_ROOT, "mattermost")
+            && !owned(key, path)
+            && !repairable(path, effective(path))
+        {
             continue;
         }
-        if !set(key, "", "URL:Mattermost")
+        if !set(key, "", "URL:MatterFlow")
+            || !set(
+                &format!(r"{key}\Application"),
+                "ApplicationName",
+                "MatterFlow",
+            )
             || !set(key, "MatterFlowOwner", path)
             || !set(key, "URL Protocol", "")
             || !set(&format!(r"{key}\DefaultIcon"), "", &format!("\"{path}\",0"))
@@ -397,6 +458,7 @@ fn configure(path: &str, on: bool) -> bool {
     set(CAP, "MatterFlowOwner", path)
         && set(CAP, "ApplicationName", "MatterFlow")
         && set(CAP, "ApplicationDescription", "Mattermost")
+        && set(CAP, "ApplicationIcon", &format!("\"{path}\",0"))
         && set(
             &format!(r"{CAP}\URLAssociations"),
             "mattermost",
@@ -405,17 +467,16 @@ fn configure(path: &str, on: bool) -> bool {
         && set(REG, "MatterFlow", CAP)
 }
 const INSTALL: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MatterFlow";
-// Query the effective executable via the Shell, including Windows user choices.
-fn effective(path: &str) -> bool {
-    use windows_sys::Win32::UI::Shell::{
-        ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW,
-    };
+// Check the command as well as the EXE. An older "%1"-only registration
+// starts the right process but loses the link at argument validation.
+fn association(kind: i32) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, AssocQueryStringW};
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     let hr = unsafe {
         AssocQueryStringW(
             ASSOCF_IS_PROTOCOL,
-            ASSOCSTR_EXECUTABLE,
+            kind,
             w("mattermost").as_ptr(),
             w("open").as_ptr(),
             buf.as_mut_ptr(),
@@ -423,96 +484,232 @@ fn effective(path: &str) -> bool {
         )
     };
     if hr != 0 || len < 2 || len as usize > buf.len() {
-        return false;
+        return None;
     }
-    let exe = String::from_utf16_lossy(&buf[..len as usize - 1]);
-    exe.eq_ignore_ascii_case(path)
-        || fs::canonicalize(&exe).is_ok_and(|v| fs::canonicalize(path).ok() == Some(v))
+    String::from_utf16(&buf[..len as usize - 1]).ok()
 }
-pub(super) fn settings(ui: &mut Ui, l: Lang) {
+fn effective(path: &str) -> bool {
+    use windows_sys::Win32::UI::Shell::{ASSOCSTR_COMMAND, ASSOCSTR_EXECUTABLE};
+    association(ASSOCSTR_EXECUTABLE).is_some_and(|s| s.eq_ignore_ascii_case(path))
+        && association(ASSOCSTR_COMMAND).is_some_and(|s| s.eq_ignore_ascii_case(&command(path)))
+}
+fn can_repair(
+    path: &str,
+    chosen: bool,
+    owner: Option<&str>,
+    icon: Option<&str>,
+    delegated: bool,
+) -> bool {
+    chosen
+        && !delegated
+        && owner.is_some_and(|v| v.eq_ignore_ascii_case(path))
+        && icon.is_some_and(|v| v.eq_ignore_ascii_case(&format!("\"{path}\",0")))
+}
+fn repairable(path: &str, chosen: bool) -> bool {
+    can_repair(
+        path,
+        chosen,
+        value(HKEY_CURRENT_USER, SCHEME, "MatterFlowOwner").as_deref(),
+        value(HKEY_CURRENT_USER, &format!(r"{SCHEME}\DefaultIcon"), "").as_deref(),
+        value(
+            HKEY_CURRENT_USER,
+            &format!(r"{SCHEME}\{CMD}"),
+            "DelegateExecute",
+        )
+        .is_some(),
+    )
+}
+fn launch_url(uri: &str) -> bool {
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w("open").as_ptr(),
+            w(uri).as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        ) as usize
+            > 32
+    }
+}
+fn notify() {
+    use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+pub(super) fn settings(ui: &mut Ui, l: Lang, account: Option<&Controller>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let Some(path) = exe.to_str() else { return };
-    let was = owned(PROG, path);
+    let t = |ru, en| l.t(ru, en);
+    let err = ui.id().with("protocol-err");
+    let status = err.with("status");
+    let (at, was, chosen, repair) = ui
+        .ctx()
+        .data(|d| d.get_temp::<(Instant, bool, bool, bool)>(status))
+        .filter(|(at, ..)| at.elapsed().as_secs() < 2)
+        .unwrap_or_else(|| {
+            let chosen = effective(path);
+            (
+                Instant::now(),
+                owned(PROG, path),
+                chosen,
+                !owned(SCHEME, path) && repairable(path, chosen),
+            )
+        });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(status, (at, was, chosen, repair)));
     let mut on = was;
     kit::toggle(
         ui,
         &mut on,
-        l.t(
-            "Открывать ссылки Mattermost в MatterFlow",
-            "Open Mattermost links in MatterFlow",
+        t(
+            "Открывать ссылки mattermost:// в MatterFlow",
+            "Open mattermost:// links in MatterFlow",
         ),
     );
-    let err = ui.id().with("protocol-err");
-    if was != on {
-        let mut ok = configure(path, on);
-        if ok {
-            if value(HKEY_CURRENT_USER, INSTALL, "InstallLocation")
-                .is_some_and(|v| format!(r"{v}\MatterFlow.exe").eq_ignore_ascii_case(path))
-            {
-                ok = set(INSTALL, "MattermostLinks", if on { "1" } else { "0" });
+    let mut apply = on != was;
+    if on && was {
+        if chosen {
+            ui.label(small(t(
+                "В Windows выбран MatterFlow",
+                "MatterFlow is the Windows default",
+            )));
+            if repair {
+                ui.label(t("Другая программа изменила команду открытия ссылок. Восстановите её для этой копии MatterFlow.","Another program changed the protocol command for this copy of MatterFlow."));
+                apply = ui
+                    .button(t("Восстановить открытие ссылок", "Repair link handling"))
+                    .clicked();
             }
-            use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
-            unsafe {
-                SHChangeNotify(
-                    SHCNE_ASSOCCHANGED as i32,
-                    SHCNF_IDLIST,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
+            if let Some(s) = account
+                && let Some(api) = s.api.as_ref()
+                && let Some((uri, landing)) = crate::controller::links::handoff_urls(&api.base)
+            {
+                if ui
+                    .button(t("Проверить открытие", "Test link"))
+                    .on_hover_text(t(
+                        "Windows откроет этот аккаунт через mattermost://",
+                        "Open this account via mattermost:// in Windows",
+                    ))
+                    .clicked()
+                {
+                    let ok = effective(path) && launch_url(&uri);
+                    ui.ctx().data_mut(|d| d.insert_temp(err, !ok));
+                }
+                let flag = &s.chat.extra.cfg["EnableDesktopLandingPage"];
+                if flag == "false" || flag == false {
+                    ui.label(small(t("Сервер отключил переход из браузера в приложение. Ссылки HTTPS откроются в браузере.","This server disables browser handoff. HTTPS links open in your browser.")));
+                } else {
+                    ui.label(small(t("Для ссылок HTTPS выберите в браузере «Открыть в приложении» и запомните выбор, если сервер это позволяет.","For HTTPS links choose Open in app and remember your choice if supported by your server.")));
+                    if ui
+                        .button(t(
+                            "Открыть страницу выбора в браузере",
+                            "Open browser preferences for this server",
+                        ))
+                        .clicked()
+                    {
+                        ui.ctx().open_url(OpenUrl::new_tab(landing));
+                    }
+                }
+            } else {
+                ui.label(small(t("Ссылки HTTPS сначала открывает браузер. Переход в приложение зависит от настроек сервера.","Your browser handles HTTPS links first. Handoff depends on server settings.")));
+            }
+        } else {
+            ui.label(small(t(
+                "В Windows выберите MatterFlow для протокола MATTERMOST.",
+                "Choose MatterFlow for the MATTERMOST protocol in Windows.",
+            )));
+            if ui
+                .button(t("Выбрать в Windows", "Choose in Windows"))
+                .clicked()
+            {
+                let ok = launch_url("ms-settings:defaultapps?registeredAppUser=MatterFlow")
+                    || launch_url("ms-settings:defaultapps");
+                ui.ctx().data_mut(|d| d.insert_temp(err, !ok));
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(err, !ok));
+        if ui
+            .small_button(t("Обновить статус", "Refresh status"))
+            .clicked()
+        {
+            ui.ctx()
+                .data_mut(|d| d.remove::<(Instant, bool, bool, bool)>(status));
+            ui.ctx().request_repaint();
+        }
+    }
+    if apply {
+        let mut ok = configure(path, on);
+        if ok
+            && value(HKEY_CURRENT_USER, INSTALL, "InstallLocation")
+                .is_some_and(|v| format!(r"{v}\MatterFlow.exe").eq_ignore_ascii_case(path))
+        {
+            ok = set(INSTALL, "MattermostLinks", if on { "1" } else { "0" });
+        }
+        notify();
+        ui.ctx().data_mut(|d| {
+            d.remove::<(Instant, bool, bool, bool)>(status);
+            d.insert_temp(err, !ok);
+        });
+        ui.ctx().request_repaint();
     }
     if ui.ctx().data(|d| d.get_temp::<bool>(err)) == Some(true) {
         ui.colored_label(
             bad_color(),
-            l.t(
-                "Проверьте права или регистрацию другой копии.",
-                "Check permissions or registration of another copy.",
+            t(
+                "Не удалось настроить открытие. Проверьте права и выбор приложения в Windows.",
+                "Check permissions and your default app in Windows.",
             ),
         );
     }
-    if owned(PROG, path) {
-        let id = err.with("effective");
-        let (when, chosen) = ui
-            .ctx()
-            .data(|d| d.get_temp::<(Instant, bool)>(id))
-            .filter(|(at, _)| was == on && at.elapsed().as_secs() < 2)
-            .unwrap_or_else(|| (Instant::now(), effective(path)));
-        ui.ctx().data_mut(|d| d.insert_temp(id, (when, chosen)));
-        ui.label(small(if chosen {
-            l.t(
-                "mattermost:// · MatterFlow выбран в Windows",
-                "mattermost:// · Default in Windows",
-            )
-        } else {
-            l.t(
-                "mattermost:// · Зарегистрирован, выбор Windows не подтверждён",
-                "mattermost:// · Registered, Windows default not confirmed",
-            )
-        }));
-        if chosen {
-            return;
-        }
-        if ui
-            .button(l.t(
-                "Выбрать MatterFlow в Windows",
-                "Select MatterFlow in Windows",
-            ))
-            .clicked()
-        {
-            unsafe {
-                ShellExecuteW(
-                    std::ptr::null_mut(),
-                    w("open").as_ptr(),
-                    w("ms-settings:defaultapps?registeredAppUser=MatterFlow").as_ptr(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    SW_SHOW,
-                );
-            }
-        }
+}
+
+#[test]
+fn links22_repair_only_the_selected_installation() {
+    let path = r"C:\Example Folder\MatterFlow.exe";
+    let icon = format!("\"{path}\",0");
+    assert!(can_repair(path, true, Some(path), Some(&icon), false));
+    for (chosen, owner, ico, delegate) in [
+        (false, Some(path), Some(icon.as_str()), false),
+        (true, None, Some(&icon), false),
+        (true, Some("Other.exe"), Some(&icon), false),
+        (true, Some(path), Some("Other.exe"), false),
+        (true, Some(path), Some(&icon), true),
+    ] {
+        assert!(!can_repair(path, chosen, owner, ico, delegate))
     }
+}
+
+#[test]
+fn links22_portal_packet() {
+    let key = "a".repeat(32);
+    let mut pipe = Channel {
+        key: key.clone(),
+        ..Default::default()
+    };
+    for link in [
+        "mattermost://chat.test/",
+        "mattermost://chat.test/team/messages/@test.user",
+        "mattermost://chat.test/_redirect/user/test.user",
+    ] {
+        assert!(accept(&mut pipe, MAGIC, format!("{key}{link}").as_bytes()));
+        assert_eq!(pipe.queue.pop_front().unwrap().1, link);
+    }
+    assert!(!accept(
+        &mut pipe,
+        MAGIC,
+        format!("{key}https://chat.test/").as_bytes()
+    ));
+    assert!(!accept(
+        &mut pipe,
+        MAGIC,
+        format!("{key}mattermost://chat.test/?token=bad").as_bytes()
+    ));
+    assert!(pipe.queue.is_empty());
 }

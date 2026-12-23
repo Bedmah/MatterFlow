@@ -150,6 +150,8 @@ pub fn slot(ch: &str, root: &str) -> String {
 }
 #[derive(Default)]
 pub struct ThreadUi {
+    pub smooth_tail:bool,
+    pub fetching_tail:bool,
     pub edge:i64,
     pub opening:bool,
     pub after:bool,
@@ -244,8 +246,10 @@ pub struct Chat {
     pub browsing:bool,
     pub thread_history:HashMap<String,(String,f32,i64)>,
     pub confirmed: Option<Instant>,
+    pub arrival_motion: [Option<(String,Instant)>;2],
     pub last_visible: Option<(String, f32)>,
     pub go_end: bool,
+    pub smooth_tail: bool,
 }
 impl Chat {
     pub fn unread_count(&self, ch: &Channel) -> i64 {
@@ -368,10 +372,12 @@ impl Chat {
         self.anchor = None;
         self.last_visible = None;
         self.go_end = false;
+        self.smooth_tail = false;
         self.close();
         self.edit = None;
         self.delete = None;
         self.confirmed = None;
+        self.arrival_motion = Default::default();
     }
     fn remove(&mut self, id: &str) {
         self.removals.forget(id);
@@ -435,12 +441,35 @@ impl Chat {
             }
         }
     }
+    // Only animate live, visible sends. An edit, a history page or a
+    // confirmation from another device must never replay a transition.
+    fn arriving_motion(&mut self, p:&Post, local:Option<&str>) {
+        if p.channel_id!=self.current || p.id.is_empty() || p.delete_at!=0 || p.system_notice() || p.message.trim().is_empty(){return}
+        let thread=!p.root_id.is_empty()&&!self.inline(&p.channel_id);
+        if thread && !matches!(&self.panel,Panel::Thread(id) if id==&p.root_id){return}
+        let posts=if thread{&self.results}else{&self.feed.posts};
+        if posts.iter().rev().take(8).any(|o|o.id==p.id){return}
+        if let Some(token)=local {
+            let ch=slot(&p.channel_id,&p.root_id);
+            if !self.outbox.get(&ch).is_some_and(|o|o.key==token){return}
+        }else if !self.extra.typing.get(&p.user_id).is_some_and(|(t,r)|r==&p.root_id&&t.elapsed()<Duration::from_secs(6))
+            || self.extra.seen.contains(&p.id){return}
+        self.arrival_motion[usize::from(thread)]=Some((p.id.clone(),Instant::now()));
+    }
     fn confirm(&mut self, ch: &str, key: &str) {
         if self.outbox.get(ch).is_some_and(|p| p.key == key) {
             self.outbox.remove(ch);
             if ch == self.current {
                 self.confirmed = Some(Instant::now());
                 self.go_end = true;
+                self.smooth_tail = true;
+            } else if let Panel::Thread(root) = &self.panel
+                && ch == slot(&self.current,root) {
+                self.thread_ui.smooth_tail = true;
+            } else if self.inline(&self.current)
+                && ch.strip_prefix(&self.current).is_some_and(|s|s.starts_with(':')) {
+                self.go_end = true;
+                self.smooth_tail = true;
             }
         }
     }
@@ -1026,6 +1055,18 @@ impl Controller {
         }
     }
     pub fn team(&mut self, id: String) {
+        self.close_invite();
+        for key in ["restorepoint", "room-stats", "photo", "callstate", "older-unread", "removed-since"] {
+            self.cancel(key);
+        }
+        self.chat.order_ack=None;
+        self.chat.pending_profiles.clear();
+        self.chat.room_stats.clear();
+        self.chat.list_focus=false;
+        self.chat.parked_chat=false;
+        self.chat.just_opened=false;
+        self.chat.reminder=None;
+        self.chat.pending_edit=None;
         self.chat.pending_link = None;
         self.cancel("link");
         self.close_lookup();
@@ -1101,7 +1142,8 @@ impl Controller {
             .chain(chat.extra.tracked.iter().filter_map(|t| t.post.as_ref()))
             .flat_map(|p| {
                 std::iter::once(p.user_id.as_str())
-                    .chain(p.reactions().iter().map(|r| r.user_id.as_str()))
+                .chain(p.event_target().map(|(id,_)|id).filter(|id| id.len()==26 && id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit())))
+                .chain(p.reactions().iter().map(|r| r.user_id.as_str()))
             })
             .chain(chat.channels.iter().filter_map(|c| c.peer(&chat.me.id)))
             .chain(chat.extra.alerts.iter().map(|(_, _, a)| a.user.as_str()))
@@ -1152,6 +1194,7 @@ impl Controller {
         self.chat.go_end=true;
         self.open(id);
         self.chat.go_end=true;
+        self.chat.smooth_tail=true;
     }
     fn activate_channel(&mut self, id: String, context: bool) {
         let force_tail=self.chat.go_end && self.chat.current==id && !context;
@@ -1593,6 +1636,21 @@ impl Controller {
         self.thread(id.clone());
         self.chat.desk.page = Shelf::Discussion;
     }
+    pub fn latest_replies(&mut self) {
+        let Panel::Thread(root) = &self.chat.panel else {
+            return;
+        };
+        if self.chat.thread_ui.fetching_tail || self.api.is_none() {
+            return;
+        }
+        self.chat.thread_history.remove(root);
+        self.chat.thread_ui.fetching_tail = true;
+        self.chat.thread_ui.smooth_tail = false;
+        self.chat.thread_ui.opening = false;
+        self.chat.thread_ui.resume = None;
+        self.chat.navigator.pending = None;
+        self.thread_page(false);
+    }
     pub fn thread(&mut self, id: String) {
         if self.chat.inline(&self.chat.current) {
             self.jump(id);
@@ -1837,6 +1895,7 @@ impl Controller {
         self.chat.desk.search_at = None;
     }
     fn error(&mut self, key: &str, e: Error) {
+        if key == "panel" { self.chat.thread_ui.fetching_tail=false; }
         if key=="directory-people"||key=="panel"&&matches!(self.chat.panel,Panel::People){self.chat.found_partial=true;}
         if key == "command" && (e.uncertain() || matches!(e, Error::Missing | Error::Rejected(409)))
         {
@@ -1921,6 +1980,14 @@ impl Controller {
             self.cancel("panel");
         }
         self.error = Some(e)
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture_team(&mut self, team: String, n:usize) {
+        let list=(0..n).map(|i|Channel {
+            id:format!("{}{:022}",&team[..4],i),team_id:team.clone(),
+            kind:"O".into(),display_name:format!("Секция {i}"),..Default::default()
+        }).collect();
+        self.apply(Reply::Channels(team,list,Some(vec![])));
     }
     fn apply(&mut self, reply: Reply) {
         match reply {
@@ -2309,6 +2376,7 @@ impl Controller {
                         }
                         return;
                     }
+                    self.chat.arriving_motion(&p,Some(&key));
                     self.chat.confirm(&ch, &key);
                     if self.chat.removals.contains(&p.id){return}
 
@@ -2324,10 +2392,11 @@ impl Controller {
                     }
                     if self.chat.current == p.channel_id {
                         if !p.root_id.is_empty()
+                            && !self.chat.thread_ui.after
                             && matches!(&self.chat.panel,Panel::Thread(root) if root==&p.root_id)
                             && !self.chat.results.iter().any(|v| v.id == p.id)
                         {
-                            self.chat.thread_ui.jump = Some(p.id.clone());
+                            if !self.chat.thread_ui.smooth_tail {self.chat.thread_ui.jump = Some(p.id.clone());}
                             self.chat.results.push(p.clone())
                         }
                         self.merge(p)
@@ -2578,6 +2647,7 @@ impl Controller {
                         .wake(new && p.user_id == self.chat.me.id && p.root_id.is_empty())
                 }
                 self.chat.quotes.changed(&p);
+                if new {self.chat.arriving_motion(&p,(p.user_id==self.chat.me.id).then_some(p.pending_post_id.as_str()));}
                 self.received(&p, new);
                 if new {
                     self.arriving(&p);
@@ -2669,7 +2739,7 @@ impl Controller {
                     {
                         self.chat.results.push((*p).clone())
                     }
-                    let unknown = !self.chat.users.contains_key(&p.user_id);
+                    let unknown = !self.chat.users.contains_key(&p.user_id) || p.event_target().is_some_and(|(id,_)|!id.is_empty()&&!self.chat.users.contains_key(id));
                     self.merge(*p);
                     if unknown {
                         self.profiles()
@@ -3025,6 +3095,71 @@ mod tests {
     use super::*;
     fn create() -> Controller {
         Controller::new(egui::Context::default(), false)
+    }
+    #[test]
+    fn team22_stale_results_and_live_events(){
+        let mut s=create();
+        let a="a".repeat(26);let b="b".repeat(26);
+        s.chat.team=a.clone();
+        s.chat.me.id="m".repeat(26);
+        s.fixture_team(a.clone(),2);
+        s.chat.parked_chat=true;
+        s.chat.list_focus=true;
+        s.chat.order_ack=Some(vec!["old".into()]);
+        *s.chat.drafts.text("draft")="still here".into();
+        for key in ["restorepoint","room-stats","invite-search","removed-since"] {
+            s.run(key,std::future::pending());
+        }
+        s.team(b.clone());
+        s.fixture_team(a.clone(),25);
+        assert!(s.chat.channels.is_empty() && s.chat.current.is_empty());
+        assert!(!s.chat.parked_chat&&!s.chat.list_focus && s.chat.order_ack.is_none());
+        assert!(!s.running("restorepoint")&&!s.running("room-stats")&&!s.running("invite-search")&&!s.running("removed-since"));
+        s.fixture_team(b.clone(),1);
+        assert_eq!(s.chat.active().unwrap().team_id,b);
+        let post = Post{id:"p".repeat(26),user_id:"u".repeat(26),kind:"system_join_channel".into(),
+            channel_id:s.chat.current.clone(),create_at:1_765_800_000_000,..Default::default()};
+        for _ in 0..2 {s.live_event(Event::Post(Box::new(post.clone()),true));}
+        assert_eq!(s.chat.feed.posts.len(),1);
+        assert_eq!(s.chat.feed.posts[0].kind,"system_join_channel");
+        assert_eq!(s.chat.active().unwrap().total_msg_count,0);
+        assert_eq!(s.chat.drafts.get("draft"),"still here");
+    }
+    #[test]
+    fn scroll22_partial_thread_tail_keeps_draft_and_root() {
+        let mut s = create();
+        let c = &mut s.chat;
+        c.current = "room".into();
+        c.panel = Panel::Thread("root".into());
+        let reply = |id: &str, at| Post {
+            id: id.into(),
+            channel_id: "room".into(),
+            create_at: at,
+            root_id: if id == "root" {
+                String::new()
+            } else {
+                "root".into()
+            },
+            ..Default::default()
+        };
+        c.results = vec![reply("root", 1), reply("old", 2)];
+        c.thread_ui.after = true;
+        c.thread_ui.fetching_tail = true;
+        c.thread_ui.detached = true;
+        *c.drafts.text("room:root") = "draft".into();
+        s.update_extra(actions::Update::Thread(
+            "root".into(),
+            false,
+            vec![reply("latest", 570)],
+        ));
+        let c = &s.chat;
+        assert!(c.thread_ui.smooth_tail && !c.thread_ui.after && !c.thread_ui.fetching_tail);
+        assert!(c.thread_ui.detached);
+        assert_eq!(c.drafts.get("room:root"), "draft");
+        assert_eq!(
+            c.results.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["root", "latest"]
+        );
     }
     #[test]
     fn position_open_server_window_and_deletion(){
@@ -3732,6 +3867,39 @@ mod tests {
         assert!(matches!(c.chat.outbox["room"].state, Delivery::Unknown));
         c.recover("room".into());
         assert_eq!(c.chat.drafts.text("room"), "first\nsecond");
+    }
+    #[test]
+    fn motion22_requires_same_typing_lane_and_own_confirmation() {
+        let mut c = create();
+        c.chat.me.id = "self".into();
+        c.chat.current = "room".into();
+        let mut p = Post {
+            id: "p1".into(),
+            user_id: "peer".into(),
+            channel_id: "room".into(),
+            message: "Привет".into(),
+            ..Default::default()
+        };
+        c.chat.arriving_motion(&p, None);
+        assert!(c.chat.arrival_motion[0].is_none());
+        c.chat
+            .extra
+            .typing
+            .insert("peer".into(), (Instant::now(), "root".into()));
+        c.chat.arriving_motion(&p, None);
+        assert!(c.chat.arrival_motion[0].is_none());
+        p.root_id = "root".into();
+        c.chat.panel = Panel::Thread("root".into());
+        c.chat.arriving_motion(&p, None);
+        assert_eq!(c.chat.arrival_motion[1].as_ref().unwrap().0, "p1");
+        c.chat.arrival_motion[1] = None;
+        c.chat.results.push(p.clone());
+        c.chat.arriving_motion(&p, None);
+        assert!(c.chat.arrival_motion[1].is_none());
+        p.root_id.clear();
+        p.user_id = "self".into();
+        c.chat.arriving_motion(&p, Some("another-device"));
+        assert!(c.chat.arrival_motion[0].is_none());
     }
     #[test]
     fn delivery_uses_identity_and_preserves_a_later_draft() {

@@ -11,6 +11,8 @@ fn main() -> std::process::ExitCode {
     std::panic::set_hook(Box::new(|_| {}));
     if run().is_ok() {
         std::process::ExitCode::SUCCESS
+    } else if std::env::args_os().nth(1).is_some_and(|s|s=="--updated"){
+        std::process::ExitCode::FAILURE
     } else {
         #[cfg(windows)]
         unsafe {

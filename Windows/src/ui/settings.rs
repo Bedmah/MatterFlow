@@ -1,5 +1,34 @@
 use super::*;
 
+fn event_labels(l:Lang)->[&'static str;3]{
+    [l.t("Показывать все","Show all"),l.t("Скрыть изменения состава","Hide membership changes"),l.t("Скрыть все","Hide all")]
+}
+fn event_options(ui:&mut Ui, joins:&mut bool, all:&mut bool,l:Lang){
+    ui.set_width(234.);
+    ui.label(small(l.t("Во всех чатах","Across all chats")));
+    for (i,label) in event_labels(l).into_iter().enumerate(){
+        let selected=if *all{2}else{usize::from(*joins)};
+        if kit::choice(ui,i==selected,label).clicked(){
+            *all=i==2;
+            *joins=i==1;
+            ui.ctx().request_repaint();
+            ui.close();
+        }
+    }
+}
+pub(super) fn event_menu(ui:&mut Ui, joins:&mut bool, all:&mut bool,l:Lang){
+    kit::submenu(ui,"eye-off",l.t("Служебные сообщения","Service messages"),|ui|event_options(ui,joins,all,l));
+}
+fn event_setting(ui:&mut Ui, joins:&mut bool, all:&mut bool,l:Lang){
+    ui.horizontal_wrapped(|ui|{
+        ui.label(l.t("Служебные сообщения","Service messages"));
+        let i=if *all{2}else{usize::from(*joins)};
+        ComboBox::from_id_salt("notice_visibility").selected_text(event_labels(l)[i])
+            .show_ui(ui,|ui|event_options(ui,joins,all,l));
+    });
+}
+
+
 fn deferred_zoom(ui:&mut Ui, current:&mut i32)->Response{
     let id=ui.id().with(("zoom-draft",ui.ctx().viewport_id()));
     let frame=ui.ctx().cumulative_frame_nr();
@@ -36,7 +65,7 @@ fn sample(ui: &mut Ui, l: Lang, classic: bool, flat: bool, quotes: bool) {
                 sw: 3,
                 ..CornerRadius::same(12)
             },
-            field_color(),
+            feed::incoming(),
         );
     }
     text(
@@ -169,6 +198,7 @@ struct Guide {
     animations:bool,
     wheel:bool,
     joins:bool,
+    hide_events:bool,
     ctrl:bool,
     spell:spell::Options,
     quick:bool,
@@ -180,6 +210,7 @@ struct Guide {
     step: usize,
     folders_only: bool,
     light: bool,
+    graphite:bool,graphite_tone:u8,
     compact: bool,
     classic: bool,
     flat: bool,
@@ -191,6 +222,7 @@ struct Guide {
     manual: bool,
 }
 impl Setup {
+    pub(super) fn integration(&self,id:usize)->bool{self.draft.as_ref().is_some_and(|g|g.step==3 && g.integration==id)}
     pub(super) fn load(restore: bool) -> Self {
         let defer = std::env::args_os()
             .skip(1)
@@ -232,7 +264,7 @@ impl App {
             .unwrap_or_default();
         Guide {
             intro:Intro::Full,skipped:[false;5],integration:0,dismissed:[false;2],
-            animations:cfg.animations,wheel:cfg.wheel_zoom,joins:cfg.hide_joins,ctrl:cfg.ctrl_enter,
+            animations:cfg.animations,wheel:cfg.wheel_zoom,joins:cfg.hide_joins,hide_events:cfg.hide_events,ctrl:cfg.ctrl_enter,
             spell:cfg.spell,quick:!cfg.hide_quick,recent:pref.mode("all")=="recent",standard:false,
             page,
             identity,
@@ -240,7 +272,7 @@ impl App {
             manual,
             step: if folders_only{2}else{0},
             folders_only,
-            light: self.light,
+            light: self.light,graphite:cfg.graphite,graphite_tone:cfg.graphite_tone,
             compact: cfg.strip == 2,
             classic: cfg.classic,
             flat: v.filter(|v|!v.chat.dm_scope.is_empty()).map_or(cfg.flat_default,|v|cfg.inline_for(&v.chat.dm_scope)),
@@ -443,17 +475,17 @@ impl App {
                 if g.recent{pref.use_recent();}
             }
             if step(0)&&g.standard && let Some(s)=self.dock.controller(&self.state,g.page){
-                let key=wallpaper::scope(s,g.light);
-                self.dock.cfg.wallpapers.remove(&key);self.dock.cfg.local_overlays.remove(&key);
+                for key in [false,true].map(|light|wallpaper::scope(s,light)){
+                self.dock.cfg.wallpapers.remove(&key);self.dock.cfg.local_overlays.remove(&key);}
             }
         }else if step(1)&&!web{self.dock.cfg.flat_default=g.flat;}
         let cfg=&mut self.dock.cfg;
         if step(0){
-            self.light=g.light;cfg.animations=g.animations;
+            self.light=g.light;cfg.graphite=g.graphite;cfg.graphite_tone=g.graphite_tone;cfg.animations=g.animations;
             if g.compact!=(cfg.strip==2){cfg.strip=if g.compact{2}else{0};}
             if !web{cfg.classic=g.classic;}
         }
-        if !web && step(1){cfg.link_cards=g.quotes;cfg.wheel_zoom=g.wheel;cfg.hide_joins=g.joins;cfg.ctrl_enter=g.ctrl;}
+        if !web && step(1){cfg.link_cards=g.quotes;cfg.wheel_zoom=g.wheel;cfg.hide_joins=g.joins;cfg.hide_events=g.hide_events;cfg.ctrl_enter=g.ctrl;}
         if !web && step(2) && g.level!=cfg.level(false){cfg.preview_mode=Some(g.level);cfg.private=g.level>=2;}
         if !web && step(4){cfg.spell=g.spell;cfg.hide_quick=!g.quick;}
         let sound=if !web && step(2){g.sound}else{self.desktop.setup_audio()};
@@ -577,8 +609,7 @@ if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){s.profile(&me.id.clone(
    13=>{if self.wall.settings(ui,s,cfg,self.light,l){self.settings_page=2;}}
    2=>{
     kit::section(ui,t("Тема","Theme"));
-    let b=kit::toggle(ui,&mut self.light,t("Светлая тема","Light theme"));
-    qa_rect(ui,s,"qa_light",b.rect);
+    graphite::picker(ui,s,l,&mut self.light,&mut cfg.graphite,&mut cfg.graphite_tone);
 let wall=kit::row(ui,"image",t("Фон чата","Chat background"),"");
 qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();self.settings_page=13;}
     kit::toggle(ui,&mut cfg.compact_rows,t("Компактный список чатов","Compact chat list"));
@@ -616,7 +647,7 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
    4=>{
     if kit::row(ui,"messages-square",t("Удобства","Convenience"),t("Ответы и вид чата","Replies and layout")).clicked(){self.settings_page=5;}
     ui.separator();
-    kit::toggle(ui,&mut cfg.hide_joins,t("Скрывать вход и выход участников","Hide channel joins and leaves"));
+    event_setting(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
     kit::toggle(ui,&mut cfg.ctrl_enter,t("Отправлять по Ctrl+Enter","Send with Ctrl+Enter"));
     kit::section(ui,t("Отображение имён","Display names"));
     for (i,v) in [t("Согласно Mattermost","Mattermost default"),t("Имя и фамилия","Full name"),t("Никнейм","Nickname"),t("Логин","Username")].iter().enumerate(){
@@ -683,12 +714,13 @@ if jira_link&&!cfg.classic_nav{
    16=>{
  if kit::row(ui,"panels-top-left","Jira",jira_status).clicked(){section=Some(6)}
  if kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
+ if !cfg.jira.base.is_empty(){kit::setting(ui,"panels-top-left","Синхронизация Jira","Выключение приостановит обмен, сохранив подключение.",&mut cfg.jira.enabled);}
  super::jira::preferences(ui,cfg);
  if jira_link&&kit::row(ui,"folder-open","Настроить папку Jira","").clicked(){self.settings_page=14;}
    }
    17=>{
 chat_choices(ui,s,cfg,l);
-kit::toggle(ui,&mut cfg.hide_joins,t("Скрывать вход и выход участников","Hide channel joins and leaves"));
+event_setting(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
 kit::toggle(ui,&mut cfg.ctrl_enter,t("Отправлять по Ctrl+Enter","Send with Ctrl+Enter"));
    }
    18=>{

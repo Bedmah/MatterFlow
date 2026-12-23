@@ -96,20 +96,219 @@ fn edit(s: &str, a: usize, b: usize, k: usize) -> (String, CCursorRange) {
         range(a + shift, b + shift),
     )
 }
-pub(super) fn expanded(ui: &Ui, id: Id, body: &str, width: f32, size: u8) -> bool {
-    ui.data(|d| d.get_temp::<bool>(id.with("format")).unwrap_or_default())
-        || body.contains('\n')
-        || ui.fonts_mut(|f| {
-            f.layout(
-                body.into(),
-                font(size.into()),
-                txt_color(),
-                (width - 14.).max(20.),
-            )
+// egui 0.33 stops the selection foreground at the *start* of the last
+// glyph on continued rows. Keep its cursor, copy range and background.
+// Only repair the affected glyph vertices in this widget's painted copy.
+pub(super) fn finish_selection(
+    ui: &Ui,
+    original: &std::sync::Arc<Galley>,
+    first_shape: Option<usize>,
+) {
+    use std::sync::Arc;
+    if original.rows.len() < 2 {
+        return;
+    }
+    let ink = ui.visuals().selection.stroke.color;
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|layers| {
+        let Some(list) = layers.get_mut(layer) else {
+            return;
+        };
+        let end = list.next_idx().0;
+        for i in (first_shape.unwrap_or(end.saturating_sub(1))..end).rev() {
+            let mut found = false;
+            list.mutate_shape(egui::layers::ShapeIdx(i), |shape| {
+                let Shape::Text(t) = &mut shape.shape else {
+                    return;
+                };
+                if !Arc::ptr_eq(&original.job, &t.galley.job)
+                    || Arc::ptr_eq(original, &t.galley)
+                    || original.rows.len() != t.galley.rows.len()
+                {
+                    return;
+                }
+                found = true;
+                // The selection painter adds one quad to each selected row.
+                // Requiring it on the next row excludes the actual end of the range.
+                let selected = |n: usize| {
+                    t.galley.rows[n].visuals.mesh.vertices.len()
+                        == original.rows[n].visuals.mesh.vertices.len() + 4
+                };
+                let Some(first) = (0..original.rows.len()).find(|&n| selected(n)) else {
+                    return;
+                };
+                let last = (first + 1..original.rows.len())
+                    .take_while(|&n| selected(n))
+                    .last()
+                    .unwrap_or(first);
+                if first == last {
+                    return;
+                }
+                let text = Arc::make_mut(&mut t.galley);
+                for n in first..last {
+                    let source = &original.rows[n];
+                    let Some(tail) = source.glyphs.last() else {
+                        continue;
+                    };
+                    let row = Arc::make_mut(&mut text.rows[n].row);
+                    let glyphs = &source.visuals.glyph_vertex_range;
+                    let vertices = &mut row.visuals.mesh.vertices;
+                    // Selecting just the newline must not color the preceding word.
+                    let left = vertices[source.visuals.mesh.vertices.len()].pos.x;
+                    if left >= source.size.x && source.size.x > 0. {
+                        vertices[glyphs.clone()]
+                            .copy_from_slice(&source.visuals.mesh.vertices[glyphs.clone()]);
+                    } else if let Some(slice) =
+                        vertices.get_mut((tail.first_vertex as usize).max(glyphs.start)..glyphs.end)
+                    {
+                        for v in slice {
+                            v.color = ink
+                        }
+                    }
+                }
+            });
+            if found {
+                break;
+            }
+        }
+    })
+}
+pub(super) fn editor_lift(
+    ctx: &Context,
+    body: &str,
+    list: &[Emoji],
+    width: f32,
+    buttons: f32,
+    size: u8,
+    room: f32,
+    formatting:bool,
+) -> f32 {
+    let f = font(size.into());
+    let line = ctx.fonts_mut(|fonts| fonts.row_height(&f)).ceil();
+    let icons = inline_icons(body, list);
+    let single = !formatting && width >= 395.
+        && !body.contains('\n')
+        && shape(ctx, body, &icons, &f, (width - buttons - 48.).max(8.))
             .rows
             .len()
-                > 1
-        })
+            <= 1;
+    if single {
+        return 0.;
+    }
+    let measured = shape(ctx, body, &icons, &f, (width - 12.).max(8.));
+    let limit = (ctx.content_rect().height() * 0.5 - 40.)
+        .min(room)
+        .floor()
+        .max(line);
+    let rows = measured
+        .rows
+        .partition_point(|r| r.rect().bottom() <= limit);
+    let height = measured
+        .rows
+        .get(rows.saturating_sub(1))
+        .map_or(line, |r| r.rect().bottom().ceil())
+        .max(line);
+    height + 22.
+}
+pub(super) fn bar_height(ctx: &Context, id: Id, open: bool) -> f32 {
+    motion::composer_lift(ctx, id.with("bar-height"), if open { 32. } else { 0. }, 0.)
+}
+
+// The action row is a separate child. Its width and animation never affect
+// the TextEdit ID, selection, wrapping or the pinned send controls.
+pub(super) fn toolbar(ui: &mut Ui, id: Id, l: Lang, height: f32) -> Option<usize> {
+    if height <= 0. {
+        return None;
+    }
+    let start = ui.cursor().min;
+    let width = ui.available_width();
+    let clip = place(start.x, start.y, width, height);
+    ui.add_space(height);
+    let alpha = ((height - 16.) / 16.).clamp(0., 1.);
+    if alpha <= 0. || width < 24. {
+        return None;
+    }
+    let mut bar = ui.new_child(UiBuilder::new().id_salt(id.with("tools")).max_rect(clip));
+    bar.shrink_clip_rect(clip);
+    bar.multiply_opacity(alpha);
+    let ui = &mut bar;
+    let step = ((width - 6.) / 10.).clamp(26., 32.);
+    let capacity = (((width - 6.) / step + 0.001).floor() as usize).clamp(1, FORMATS.len());
+    let direct = if capacity < FORMATS.len() {
+        capacity - 1
+    } else {
+        capacity
+    };
+    let mut cmd = None;
+    let icon = [
+        "bold", "italic", "", "", "link", "code", "", "quote", "list", "",
+    ];
+    let mid = clip.center().y;
+    for i in 0..capacity {
+        let at = pos2(start.x + 3. + step * (i as f32 + 0.5), mid);
+        let rect = Rect::from_center_size(at, vec2(step - 2., 26.));
+        let more = i >= direct;
+        let (label, ru, en) = FORMATS[i];
+        let r = ui
+            .interact(rect, id.with(("format-tool", i, more)), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let tip = if more {
+            l.t("Другие действия", "More formatting")
+        } else {
+            l.t(ru, en)
+        };
+        r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip));
+        if r.hovered() || r.has_focus() {
+            ui.painter().rect_filled(rect, 7, selected_color());
+        }
+        let color = if r.hovered() {
+            acc_color()
+        } else {
+            txt_color()
+        };
+        if more {
+            mark(ui, at, "ellipsis", 17., color);
+            Popup::menu(&r).show(|ui| {
+                for (j, (_, ru, en)) in FORMATS.iter().enumerate().skip(direct) {
+                    if ui.button(l.t(ru, en)).clicked() {
+                        cmd = Some(j);
+                        ui.close();
+                    }
+                }
+            });
+        } else {
+            if icon[i].is_empty() {
+                ui.painter()
+                    .text(at, Align2::CENTER_CENTER, label, semibold(14.), color);
+                if i == 2 {
+                    ui.painter()
+                        .hline(at.x - 6.0..=at.x + 6., at.y, Stroke::new(1.3_f32, color));
+                }
+            } else {
+                mark(ui, at, icon[i], 16., color);
+            }
+            if r.clicked() {
+                cmd = Some(i)
+            }
+        }
+        if i == 3 || i == 6 {
+            ui.painter().vline(
+                at.x + step * 0.5,
+                mid - 6.0..=mid + 6.,
+                Stroke::new(1_f32, line_color()),
+            );
+        }
+        #[cfg(test)]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(id.with(("qa-tool", i)), rect));
+        r.on_hover_text(tip);
+    }
+    ui.painter().hline(
+        clip.left()..=clip.right(),
+        clip.bottom() - 1.,
+        Stroke::new(1_f32, line_color()),
+    );
+    cmd
 }
 pub(super) fn toggle(ui: &mut Ui, id: Id, l: Lang) {
     let key = id.with("format");
@@ -117,8 +316,11 @@ pub(super) fn toggle(ui: &mut Ui, id: Id, l: Lang) {
     let b = ui
         .add(Button::selectable(open, "Aa").min_size(vec2(32., 29.)))
         .on_hover_text(l.t("Форматирование", "Formatting"));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d|d.insert_temp(id.with("qa-aa"),b.rect));
     if b.clicked() {
         open = !open;
+        ui.ctx().request_repaint();
         ui.data_mut(|d| d.insert_temp(key, open));
         ui.memory_mut(|m| m.request_focus(id))
     }
@@ -295,7 +497,13 @@ fn inline_icons(body: &str, list: &[Emoji]) -> Vec<Glyph> {
     }
     result
 }
-fn shape(ui: &Ui, raw: &str, icons: &[Glyph], f: &FontId, width: f32) -> std::sync::Arc<Galley> {
+fn shape(
+    ctx: &Context,
+    raw: &str,
+    icons: &[Glyph],
+    f: &FontId,
+    width: f32,
+) -> std::sync::Arc<Galley> {
     let plain = TextFormat::simple(f.clone(), txt_color());
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
@@ -317,7 +525,7 @@ fn shape(ui: &Ui, raw: &str, icons: &[Glyph], f: &FontId, width: f32) -> std::sy
         last = v.bytes.end;
     }
     job.append(&raw[last..], 0., plain);
-    ui.fonts_mut(|fonts| fonts.layout_job(job))
+    ctx.fonts_mut(|fonts| fonts.layout_job(job))
 }
 fn snap_icons(c: &mut CCursorRange, icons: &[Glyph], left: bool) {
     for edge in [&mut c.primary, &mut c.secondary] {
@@ -355,7 +563,10 @@ impl Field<'_> {
         m: &mut media::Media,
         list: &[Emoji],
     ) -> Outcome {
-        self.with_room(ui, body, ui.ctx().content_rect().height() - 198., m, list)
+        let open=ui.data(|d|d.get_temp::<bool>(self.id.with("format")).unwrap_or_default());
+        let bar=bar_height(ui.ctx(),self.id,open);
+        let action=toolbar(ui,self.id,self.lang,bar);
+        self.with_room(ui, body, ui.ctx().content_rect().height() - 198. - bar, m, list,action)
     }
     pub fn with_room(
         &self,
@@ -364,8 +575,8 @@ impl Field<'_> {
         room: f32,
         m: &mut media::Media,
         list: &[Emoji],
+        action:Option<usize>,
     ) -> Outcome {
-        let start = ui.cursor().top();
         let Self {
             id,
             hint,
@@ -375,7 +586,7 @@ impl Field<'_> {
             submit,
             images,
         } = *self;
-        let mut cmd = None;
+        let mut cmd = action.map(Op::Format);
         let focused = ui.memory(|m| m.has_focus(id));
         let mut enter = false;
         let ime = id.with("preedit");
@@ -423,35 +634,19 @@ impl Field<'_> {
                 }
             });
         }
-        let bar = ui
-            .data(|d| d.get_temp::<bool>(id.with("format")))
-            .unwrap_or_default();
-        if bar {
-            ui.horizontal_wrapped(|ui| {
-                for (i, (label, ru, en)) in FORMATS.iter().enumerate() {
-                    let b = ui
-                        .add(Button::new(RichText::new(*label).size(14.)).min_size(vec2(25., 26.)))
-                        .on_hover_text(l.t(ru, en));
-                    if b.clicked() {
-                        cmd = Some(Op::Format(i))
-                    }
-                }
-            });
-        }
         let f = font(size.into());
         let width = ui.available_width().max(20.);
         let line = ui.fonts_mut(|fnt| fnt.row_height(&f));
         // Use the active viewport. The panel still has the previous frame's height.
         let window = ui.ctx().content_rect().height();
-        let toolbar = (ui.cursor().top() - start).max(0.);
         let limit = (window * 0.5 - 40.)
-            .min(room - toolbar)
+            .min(room)
             .floor()
             .max(line.ceil());
         // Round once at a real row boundary. Rounding each row independently
         // accumulates several spare pixels at fractional Windows scale factors.
         let mut icons = inline_icons(body, list);
-        let measured = shape(ui, body, &icons, &f, (width - 12.).max(8.));
+        let measured = shape(ui.ctx(), body, &icons, &f, (width - 12.).max(8.));
         if focused
             && !composing
             && !icons.is_empty()
@@ -527,6 +722,7 @@ impl Field<'_> {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.;
             let mut first = true;
+            let mut original=measured.clone();
             let mut layouter = |ui: &Ui, txt: &dyn TextBuffer, w: f32| {
                 if first && (w - (width - 12.).max(8.)).abs() < 0.1 && !overflow {
                     first = false;
@@ -534,12 +730,15 @@ impl Field<'_> {
                 }
                 first = false;
                 icons = inline_icons(txt.as_str(), list);
-                shape(ui, txt.as_str(), &icons, &f, w)
+                original=shape(ui.ctx(), txt.as_str(), &icons, &f, w);
+                original.clone()
             };
             // TextEdit can move its cursor on the secondary press, before the popup opens.
             let keep = ui.input(|i|i.pointer.secondary_down() || i.pointer.secondary_released())
                 .then(||TextEdit::load_state(ui.ctx(),id)?.cursor.char_range()).flatten()
                 .filter(|v|!v.is_empty());
+            let layer=ui.layer_id();
+            let begin=ui.ctx().graphics(|g|g.get(layer).map_or(0,|p|p.next_idx().0));
             let mut out = TextEdit::multiline(body)
                 .layouter(&mut layouter)
                 .id(id)
@@ -551,6 +750,9 @@ impl Field<'_> {
                 .margin(Margin::symmetric(6, 0))
                 .char_limit(65535)
                 .show(ui);
+            if out.cursor_range.is_some_and(|r|!r.is_empty()) {
+                finish_selection(ui,&original,Some(begin));
+            }
             if let Some(range)=keep && out.response.contains_pointer() && !out.response.changed() {
                 out.state.cursor.set_char_range(Some(range));
                 out.cursor_range=Some(range);
@@ -763,6 +965,72 @@ fn format_toggles_preserve_unicode() {
     assert_eq!(edit("а\nб", 0, 3, 9).0, "1. а\n2. б")
 }
 
+#[test]
+fn formatting22_full_selection_in_editor() {
+    for source in ["Русский\nEnglish\n12345", "ш".repeat(75).as_str()] {
+        let ctx = Context::default();
+        let _app = App::new(&ctx, false);
+        let id = Id::new("test-colors");
+        let mut body = source.to_owned();
+        for frame in 0..3 {
+            let mut raw = RawInput {
+                screen_rect: Some(place(0., 0., 248., 600.)),
+                ..Default::default()
+            };
+            if frame > 0 {
+                ctx.memory_mut(|m| m.request_focus(id));
+                let mut state = TextEdit::load_state(&ctx, id).unwrap();
+                let n = source.chars().count();
+                state.cursor.set_char_range(Some(if frame == 1 {
+                    range(0, n)
+                } else {
+                    range(n, 0)
+                }));
+                state.store(&ctx, id);
+                raw.events.push(Event::Copy);
+            }
+            let out = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    Field {
+                        id,
+                        hint: "",
+                        size: 16,
+                        lang: Lang(false),
+                        focus: false,
+                        images: false,
+                        submit: None,
+                    }
+                    .show(ui, &mut body, &mut media::Media::default(), &[]);
+                });
+            });
+            if frame > 0 {
+                let ink = ctx.style().visuals.selection.stroke.color;
+                let g = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == source => Some(&t.galley),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(g.rows.len() > 1);
+                for (n, row) in g.rows.iter().enumerate() {
+                    let glyphs = &row.visuals.mesh.vertices[row.visuals.glyph_vertex_range.clone()];
+                    assert!(
+                        !glyphs.is_empty() && glyphs.iter().all(|v| v.color == ink),
+                        "line {n} of {source}"
+                    );
+                }
+                assert!(
+                    out.platform_output
+                        .commands
+                        .iter()
+                        .any(|op| matches!(op,OutputCommand::CopyText(t) if t==source))
+                );
+            }
+        }
+    }
+}
 #[test]
 fn beta21_right_click_selection(){
     let ctx=Context::default();

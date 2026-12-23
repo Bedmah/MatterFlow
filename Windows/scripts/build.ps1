@@ -1,5 +1,5 @@
 #Requires -Version 7.3
-param([Parameter(Mandatory)][string]$OutDir)
+param([Parameter(Mandatory)][string]$OutDir, [switch]$SignUpdate, [switch]$ManualUpdate, [string]$MinimumClient="0.2.2", [uint32]$MinimumBuild=17763)
 $ErrorActionPreference='Stop'
 function Convert-WslPath([string]$path){
  $p=[IO.Path]::GetFullPath($path)
@@ -23,7 +23,7 @@ function New-Installer([string]$binary,[string]$setup,[string]$version){
 
 Push-Location (Split-Path $PSScriptRoot)
 try{
- # version.txt selects update offers independently of the manually distributed build.
+ # The windows entry in versionall.txt controls update offers independently of the local build.
  $meta=cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
  if($LASTEXITCODE){throw 'Cannot determine package version'}
  $package=@($meta.packages | Where-Object { $_.name -eq 'matterflow' })
@@ -63,5 +63,9 @@ try{
  & "$PSScriptRoot/sbom.ps1" -OutputFile "$assets/SBOM.json" -NsisVersion $nsisVersion.TrimStart('v')
  $names="MatterFlow-$version-Setup-x64.exe","SBOM.json"
  New-Installer $bin (Join-Path $assets $names[0]) $version
+ if($SignUpdate){
+  & "$PSScriptRoot/sign-update.ps1" -Folder $assets -Version $version -Manual:$ManualUpdate -MinimumClient $MinimumClient -MinimumBuild $MinimumBuild
+  $names+="MatterFlow-Windows.json"
+ }
  $names|ForEach-Object{"$((Get-FileHash -LiteralPath (Join-Path $assets $_)).Hash.ToLowerInvariant())  $_"}|Set-Content "$assets/SHA256SUMS.txt" -Encoding ascii
 }finally{Pop-Location}

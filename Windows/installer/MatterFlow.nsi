@@ -25,6 +25,8 @@ Var cDesk
 Var cAuto
 Var protocol
 Var cProtocol
+Var inApp
+Var trialOK
 Var priorVersion
 Var failedFile
 !define PROG "Software\Classes\MatterFlow.Mattermost"
@@ -46,7 +48,8 @@ Var failedFile
  ${EndIf}
 !macroend
 !macro AddProtocol key
- WriteRegStr HKCU "${key}" "" "URL:Mattermost"
+ WriteRegStr HKCU "${key}" "" "URL:MatterFlow"
+ WriteRegStr HKCU "${key}\Application" "ApplicationName" "MatterFlow"
  WriteRegStr HKCU "${key}" "URL Protocol" ""
  WriteRegStr HKCU "${key}" "MatterFlowOwner" "$INSTDIR\MatterFlow.exe"
  WriteRegStr HKCU "${key}\DefaultIcon" "" '"$INSTDIR\MatterFlow.exe",0'
@@ -212,6 +215,71 @@ FunctionEnd
 !insertmacro CloseClient ""
 !insertmacro CloseClient "un."
 
+; A silent in-app update is a transaction. Keep the four old files until the
+; new client has drawn the UI and is still alive after the startup grace period.
+Function TrialLaunch
+ StrCpy $trialOK 0
+ System::Call 'kernel32::GetCurrentProcessId()i.r7'
+ System::Call 'kernel32::CreateEventW(p 0,i 1,i 0,w "Local\MatterFlow.Update.$7")p.r0 ?e'
+ Pop $9
+ ${If} $0 == 0
+    Return
+ ${EndIf}
+ ${If} $9 == 183
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Return
+ ${EndIf}
+ ; The NSIS stub and its STARTUPINFO / PROCESS_INFORMATION structures are x86.
+ System::Alloc 68
+ Pop $1
+ System::Call '*$1(i 68)'
+ System::Alloc 16
+ Pop $2
+ StrCpy $8 '"$INSTDIR\MatterFlow.exe" --updated $7'
+ System::Call 'kernel32::CreateProcessW(w "$INSTDIR\MatterFlow.exe", w r8, p 0, p 0, i 0, i 0, p 0, w "$INSTDIR", p r1, p r2)i.r3'
+ ${If} $3 != 0
+   System::Call '*$2(p .r4,p .r5)'
+   System::Call 'kernel32::CloseHandle(p r5)'
+   System::Call '*(p r4,p r0)p.r6'
+   System::Call 'kernel32::WaitForMultipleObjects(i 2,p r6,i 0,i 45000)i.r3'
+   System::Free $6
+   ${If} $3 == 1
+     System::Call 'kernel32::WaitForSingleObject(p r4,i 1500)i.r3'
+     ${If} $3 == 258
+       StrCpy $trialOK 1
+     ${EndIf}
+   ${ElseIf} $3 != 0
+     ; Only the child created above. Never terminate an existing user process.
+     System::Call 'kernel32::TerminateProcess(p r4,i 1603)'
+     System::Call 'kernel32::WaitForSingleObject(p r4,i 5000)'
+   ${EndIf}
+   System::Call 'kernel32::CloseHandle(p r4)'
+ ${EndIf}
+ System::Free $1
+ System::Free $2
+ System::Call 'kernel32::CloseHandle(p r0)'
+FunctionEnd
+!macro SaveSetting name
+ ${If} ${FileExists} "$LOCALAPPDATA\MatterFlow\${name}"
+    System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\MatterFlow\${name}")i.r0'
+    IntOp $0 $0 & 0x410
+    ${If} $0 != 0
+      Goto failed
+    ${EndIf}
+    System::Call 'kernel32::CopyFileW(w "$LOCALAPPDATA\MatterFlow\${name}",w "$PLUGINSDIR\${name}",i 1)i.r0'
+    ${If} $0 == 0
+      Goto failed
+    ${EndIf}
+ ${EndIf}
+!macroend
+!macro RestoreSetting name
+ ${If} ${FileExists} "$PLUGINSDIR\${name}"
+   System::Call 'kernel32::MoveFileExW(w "$PLUGINSDIR\${name}",w "$LOCALAPPDATA\MatterFlow\${name}",i 3)i.r0'
+   ${If} $0 == 0
+     StrCpy $failedFile "восстановление настроек"
+   ${EndIf}
+ ${EndIf}
+!macroend
 Function .onInit
  SetShellVarContext current
  SetRegView 64
@@ -231,6 +299,39 @@ Function .onInit
  ${AndIfNot} ${FileExists} "$INSTDIR\Uninstall-MatterFlow.exe"
    !insertmacro StopWith 87 "Не удалось подтвердить предыдущую установку."
  ${EndIf}
+ StrCpy $inApp ""
+ StrCpy $trialOK 0
+ ${GetParameters} $0
+ ClearErrors
+ ${GetOptions} $0 "/InApp=" $inApp
+ ${IfNot} ${Errors}
+    ${IfNot} ${Silent}
+       !insertmacro StopWith 87 "Требуется тихий режим обновления."
+    ${EndIf}
+    ${VersionCompare} "$priorVersion" "${VERSION}" $2
+    ${If} $inApp == ""
+    ${OrIf} $inApp != $priorVersion
+    ${OrIf} $2 != 2
+    ${OrIfNot} ${FileExists} "$INSTDIR\MatterFlow.exe"
+       !insertmacro StopWith 1638 "Требуется ручная установка."
+    ${EndIf}
+    ReadRegDWORD $1 HKLM "Software\Policies\MatterFlow" "AllowUpdates"
+    ${If} $1 == "0"
+       !insertmacro StopWith 1625 "Обновление запрещено."
+    ${EndIf}
+    ReadRegDWORD $1 HKLM "Software\Policies\MatterFlow" "AllowInAppUpdates"
+    ${If} $1 == "0"
+       !insertmacro StopWith 1625 "Встроенное обновление запрещено."
+    ${EndIf}
+    ReadRegDWORD $2 HKLM "Software\Policies\MatterFlow" "Managed"
+    ${If} $2 == 1
+    ${AndIf} $1 != 1
+       !insertmacro StopWith 1625 "Обновления предоставляет организация."
+    ${EndIf}
+ ${Else}
+    StrCpy $inApp ""
+ ${EndIf}
+ ClearErrors
  StrCpy $menu 1
  StrCpy $desk 0
  StrCpy $auto 0
@@ -279,10 +380,12 @@ Function OptionsPage
  ${NSD_CreateCheckbox} 0 72u 100% 12u "Включить автозапуск при входе в Windows"
  Pop $cAuto
  ${NSD_SetState} $cAuto $auto
- ${NSD_CreateCheckbox} 0 88u 100% 12u "Открывать ссылки Mattermost в MatterFlow"
+ ${NSD_CreateCheckbox} 0 88u 100% 12u "Открывать ссылки mattermost:// в MatterFlow"
  Pop $cProtocol
  ${NSD_SetState} $cProtocol $protocol
- ${NSD_CreateLabel} 0 106u 100% 24u "Установщик автоматически закроет MatterFlow перед обновлением. Действующий автозапуск сохранится."
+ ${NSD_CreateLabel} 0 103u 100% 21u "Ссылки HTTPS сначала открывает браузер. На странице Mattermost выберите открытие в приложении, если доступно."
+ Pop $0
+ ${NSD_CreateLabel} 0 124u 100% 12u "Перед обновлением MatterFlow закроется автоматически."
  Pop $0
  nsDialogs::Show
 FunctionEnd
@@ -449,6 +552,12 @@ Section
  !insertmacro WaitForClient ""
  !insertmacro CheckPath "" 1
  !insertmacro CheckProgramFiles
+ ${If} $inApp != ""
+    InitPluginsDir
+    StrCpy $failedFile "резервная копия настроек"
+    !insertmacro SaveSetting window.json
+    !insertmacro SaveSetting updates.json
+ ${EndIf}
  !insertmacro PrepareSlot MatterFlow.exe
  !insertmacro PrepareSlot LICENSE
  !insertmacro PrepareSlot THIRD_PARTY_NOTICES.txt
@@ -475,6 +584,17 @@ Section
  !insertmacro MoveSlot NOTICES.new THIRD_PARTY_NOTICES.txt rollback
  !insertmacro MoveSlot uninstall.new Uninstall-MatterFlow.exe rollback
  ClearErrors
+ ${If} $inApp != ""
+    StrCpy $failedFile "регистрация обновления"
+    WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
+    IfErrors rollback
+    StrCpy $failedFile "проверка запуска"
+    Call TrialLaunch
+    ${If} $trialOK != 1
+      Goto rollback
+    ${EndIf}
+    Goto commit
+ ${EndIf}
  StrCpy $failedFile "регистрация приложения и создание ярлыков"
  WriteRegStr HKCU "${ARP}" "DisplayName" "MatterFlow"
  WriteRegStr HKCU "${ARP}" "DisplayVersion" "${VERSION}"
@@ -518,6 +638,7 @@ Section
    !insertmacro RequireFreeOrOwned "${CAP}"
    !insertmacro AddProtocol "${PROG}"
    WriteRegStr HKCU "${CAP}" "ApplicationName" "MatterFlow"
+   WriteRegStr HKCU "${CAP}" "ApplicationIcon" '"$INSTDIR\MatterFlow.exe",0'
    WriteRegStr HKCU "${CAP}" "ApplicationDescription" "Mattermost"
    WriteRegStr HKCU "${CAP}" "MatterFlowOwner" "$INSTDIR\MatterFlow.exe"
    WriteRegStr HKCU "${CAP}\URLAssociations" "mattermost" "MatterFlow.Mattermost"
@@ -528,15 +649,35 @@ Section
    ${If} $2 == 0
      System::Call 'advapi32::RegCloseKey(p r3)'
    ${EndIf}
+   ; Query the choice that Explorer actually resolves, not UserChoice internals.
+   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+   StrCpy $4 ""
+   System::Call 'shlwapi::AssocQueryStringW(i 0x1000, i 1, w "mattermost", w "open", w .r4, *i 1024) i.r5'
    ${If} $2 == 2
      !insertmacro AddProtocol "${SCHEME}"
    ${ElseIf} $0 == "$INSTDIR\MatterFlow.exe"
-   ${AndIf} $1 == '"$INSTDIR\MatterFlow.exe" --open-uri "%1"'
-     !insertmacro AddProtocol "${SCHEME}"
-   ${Else}
-     keepProtocol:
-     ${IfNot} ${Silent}
-       MessageBox MB_YESNO|MB_DEFBUTTON2 "Обработчик уже назначен. Открыть выбор приложения по умолчанию в Windows?" IDNO +2
+     ReadRegStr $6 HKCU "${SCHEME}\DefaultIcon" ""
+     ClearErrors
+     ReadRegStr $7 HKCU "${SCHEME}\${URI_CMD}" "DelegateExecute"
+     ${If} ${Errors}
+       ${If} $1 == '"$INSTDIR\MatterFlow.exe" --open-uri "%1"'
+         !insertmacro AddProtocol "${SCHEME}"
+       ${ElseIf} $6 == '"$INSTDIR\MatterFlow.exe",0'
+       ${AndIf} $5 == 0
+       ${AndIf} $4 == '"$INSTDIR\MatterFlow.exe" --open-uri "%1"'
+         ; Repair a split registration only when the user chose this very copy.
+         !insertmacro AddProtocol "${SCHEME}"
+       ${EndIf}
+     ${EndIf}
+   ${EndIf}
+   keepProtocol:
+   System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+   ${IfNot} ${Silent}
+     StrCpy $4 ""
+     System::Call 'shlwapi::AssocQueryStringW(i 0x1000, i 1, w "mattermost", w "open", w .r4, *i 1024) i.r5'
+     ${If} $5 != 0
+     ${OrIf} $4 != '"$INSTDIR\MatterFlow.exe" --open-uri "%1"'
+       MessageBox MB_YESNO "Чтобы открывать ссылки mattermost:// в MatterFlow, выберите его для протокола MATTERMOST. Открыть параметры Windows?" IDNO +2
        ExecShell "open" "ms-settings:defaultapps?registeredAppUser=MatterFlow"
      ${EndIf}
    ${EndIf}
@@ -544,11 +685,16 @@ Section
    !insertmacro DropProtocols
  ${EndIf}
  System::Call 'shell32::SHChangeNotify(i 0x8000000, i 0, p 0, p 0)'
+ commit:
  ClearErrors
  Delete "$INSTDIR\MatterFlow.exe.old"
  Delete "$INSTDIR\LICENSE.old"
  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt.old"
  Delete "$INSTDIR\Uninstall-MatterFlow.exe.old"
+ ${If} $inApp != ""
+    SetErrorLevel 0
+    Goto done
+ ${EndIf}
  System::Call 'kernel32::GetSystemTimeAsFileTime(*l .r0)'
  ${If} $priorVersion == ""
    ${If} ${FileExists} "$LOCALAPPDATA\MatterFlow\window.json"
@@ -564,6 +710,11 @@ Section
  SetErrorLevel 0
  Goto done
  rollback:
+ ${If} $inApp != ""
+    WriteRegStr HKCU "${ARP}" "DisplayVersion" "$priorVersion"
+    !insertmacro RestoreSetting window.json
+    !insertmacro RestoreSetting updates.json
+ ${EndIf}
  Delete "$INSTDIR\MatterFlow.exe"
  Delete "$INSTDIR\LICENSE"
  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt"
@@ -577,6 +728,9 @@ Section
  Delete "$INSTDIR\LICENSE.new"
  Delete "$INSTDIR\NOTICES.new"
  Delete "$INSTDIR\uninstall.new"
+ ${If} $inApp != ""
+   Exec '"$INSTDIR\MatterFlow.exe" --update-failed'
+ ${EndIf}
  !insertmacro StopWith 1603 "Не удалось завершить установку. Этап — $failedFile. Проверьте доступ к папке установки и повторите попытку."
  done:
 SectionEnd

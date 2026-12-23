@@ -30,7 +30,8 @@ pub(super) fn accounts(d: &Services, s: &Controller) -> Vec<Owner> {
             })
         })
         .collect();
-    out.sort_by_key(|x| x.0);
+    let selected = d.controller(s,d.mm_settings).map(|a| a.slot);
+    out.sort_by_key(|x| (Some(x.0)!=selected,x.0));
     out
 }
 pub(super) fn owner(s: &Controller, c: &Config) -> Page {
@@ -56,6 +57,7 @@ fn matches(s: &Controller, c: &Config) -> bool {
 }
 #[derive(Default)]
 struct Draft {
+    owner_session:Option<u64>,
     cfg: Config,
     pat: Zeroizing<String>,
     fields: Vec<Field>,
@@ -79,7 +81,8 @@ enum Action {
 enum Answer {
     Test(Person, Vec<Field>, [usize; 9]),
     Picture(image::RgbaImage),
-    List(Arc<Board>, usize, usize, Option<Secret>),
+    Connected(Secret),
+    List(Arc<Board>, usize, usize),
     Read(Detail),
 }
 struct Job {
@@ -250,7 +253,7 @@ impl View {
         }
     }
 }
-pub(super) fn tick(ctx: &Context, d: &mut Services, s: &mut Controller) {
+pub(super) fn tick(ctx: &Context, d: &mut Services, s: &mut Controller, wizard:bool) {
     d.jira.no_badges=d.cfg.hide_jira_badges;d.jira.no_cards=d.cfg.hide_jira_cards;
     if let Some(active) = d.controller(s, d.page)
         && let Some((name, at)) = &active.chat.jira_people.issue
@@ -285,15 +288,20 @@ pub(super) fn tick(ctx: &Context, d: &mut Services, s: &mut Controller) {
             && d.controller(s, owner(s, &j.cfg))
                 .is_some_and(|v| matches(v, &j.cfg) && v.serial_session == j.serial)
     });
-    let editing = d.page == Page::Settings && d.settings_section == 6;
+    let editing = wizard || d.page == Page::Settings;
+    let stale = d.jira.draft.as_ref().is_some_and(|form|form.owner_session.is_some_and(|serial|{
+        !available(d,s.slot,form.cfg.slot) || !d.controller(s,owner(s,&form.cfg))
+            .is_some_and(|a|matches(a,&form.cfg)&&a.serial_session==serial)
+    }));
     let m = &mut d.jira;
+    if stale {m.draft=None;}
     if d.page!=Page::Jira || !c.enabled {m.gallery=None;}
     if !c.enabled && m.job.as_ref().is_some_and(|j|!matches!(j.op,Action::Check|Action::Save)){m.job=None}
     if !editing {
         m.draft = None;
         if m.job
             .as_ref()
-            .is_some_and(|j| matches!(j.op, Action::Check | Action::Save))
+            .is_some_and(|j| matches!(j.op, Action::Check))
         {
             m.job = None;
         }
@@ -363,6 +371,7 @@ pub(super) fn tick(ctx: &Context, d: &mut Services, s: &mut Controller) {
 impl Manager {
     pub(super) fn jump_issue(&self,key:&str){self.goto.replace(Some(key.to_owned()));}
     pub(super) fn summary(&self)->&'static str{if self.error.is_some(){"Проверьте подключение"}else if self.job.is_some(){"Синхронизация…"}else if self.visible(){"Подключено"}else{"Не подключено"}}
+    pub(super) fn problem(&self)->bool{self.error.is_some()}
     pub(super) fn visible(&self) -> bool {
         !self.last.is_empty()
     }
@@ -391,7 +400,12 @@ impl Manager {
         op: Action,
         input: Option<Secret>,
     ) {
-        if self.job.is_some() || !self.delay().is_zero() {
+        if !self.delay().is_zero() {return}
+        if matches!(op,Action::Check|Action::Save) && self.job.as_ref().is_some_and(|j|!matches!(j.op,Action::Check|Action::Save)){
+            self.job=None;
+            self.sync_at=Some(Instant::now()+Duration::from_secs(60));
+        }
+        if self.job.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -422,6 +436,10 @@ impl Manager {
                 if let Some(file) = picture {
                     return client.preview(&file).await.map(Answer::Picture);
                 }
+                if save {
+                    client.validate_connection(&c).await?;
+                    return Ok(Answer::Connected(sec));
+                }
                 if check {
                     let (who, fields, denied) = client.verify(&c).await?;
                     return Ok(Answer::Test(who, fields, denied));
@@ -434,7 +452,6 @@ impl Manager {
                     Arc::new(b),
                     a.len(),
                     n.len(),
-                    save.then_some(sec),
                 ))
             };
             let r = tokio::time::timeout(Duration::from_secs(180), run)
@@ -484,24 +501,25 @@ impl Manager {
                 if let Action::Preview(key,file)=&j.op && key==&self.view.key{self.view.preview.insert(file.id.clone(),None);}
                 self.view.picture_failed = true
             }
-            Ok(Answer::List(b, a, n, save)) => {
-                if save.is_none() && !b.complete_after(&self.board){
+            // Commit only after verifying the selected account. Paging the entire
+            // backlog is a separate, retryable job and never locks the form.
+            Ok(Answer::Connected(sec)) => {
+                if let Err(e) = sec.save() {
+                    if let Some(d) = &mut self.draft { d.error = Some(e) } else {self.error=Some(e)}
+                    return;
+                }
+                let new_link = c.base.is_empty() || !c.same(&j.cfg);
+                self.clear();
+                self.suggest_folder = new_link;
+                *c = j.cfg.clone();
+                self.identity = Some((c.clone(), j.serial));
+                self.sync_at=Some(now);
+            }
+            Ok(Answer::List(b, a, n)) => {
+                if !b.complete_after(&self.board){
                     self.error=Some(Fault::Format);
                     self.sync_at=Some(now+Duration::from_secs(60*c.minutes.clamp(1,1440) as u64));
                     return
-                }
-                if let Some(sec) = save {
-                    if let Err(e) = sec.save() {
-                        if let Some(d) = &mut self.draft {
-                            d.error = Some(e)
-                        }
-                        return;
-                    }
-                    let new_link = c.base.is_empty() || !c.same(&j.cfg);
-                    self.clear();
-                    self.suggest_folder = new_link;
-                    *c = j.cfg.clone();
-                    self.identity = Some((c.clone(), j.serial));
                 }
                 if a + n > 0 {
                     self.notice = Some((self.revision, a, n))
@@ -568,7 +586,7 @@ impl Manager {
             Err(e) if matches!(j.op, Action::Check | Action::Save) => {
                 if let Some(d) = &mut self.draft {
                     d.error = Some(e)
-                }
+                } else {self.error=Some(e)}
             }
             Err(e)
                 if matches!(j.op, Action::Open(..))
@@ -672,18 +690,22 @@ impl Manager {
         l: Lang,
     ) {
         let t = |a, b| l.t(a, b);
-        let locked = self.job.is_some() || !self.delay().is_zero();
+        let connecting=self.job.as_ref().is_some_and(|j|matches!(j.op,Action::Check|Action::Save));
+        let locked = connecting || !self.delay().is_zero();
         if let Some(slot) = self.preferred.take() {
             opts.sort_by_key(|x| x.0 != slot);
             self.draft = None;
         }
+        ui.set_width(ui.available_width());
         let active = opts.iter().any(|o| o.0 == c.slot && o.1 == c.scope);
         ui.horizontal_wrapped(|ui| {
             badge(ui, ui.cursor().min + vec2(12., 13.), 20.);
             ui.add_space(28.);
             ui.label(title("Jira", 20.));
-            ui.label(small("Data Center / Server   ·   REST v2"));
+            ui.add_space(5.);
+            ui.label(small(t("Только чтение · Data Center / Server","Read only · Data Center / Server")));
         });
+        if opts.is_empty(){ui.label(small(t("Сначала войдите в Mattermost. Здесь можно будет подключить Jira к выбранному аккаунту.","Sign in to Mattermost first, then link Jira here.")));if c.base.is_empty(){return}}
         if !c.base.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 let state = if !c.enabled {
@@ -693,7 +715,7 @@ impl Manager {
                 } else if self.visible() {
                     t("Подключено", "Connected")
                 } else {
-                    t("Нет данных", "No data")
+                    if self.job.is_some(){t("Получаем заявки…","Loading issues…")}else{t("Нет данных", "No data")}
                 };
                 ui.colored_label(
                     if self.visible() {
@@ -721,7 +743,7 @@ impl Manager {
         if let Some(e) = self.error {
             hint(ui, e, l)
         }
-        if self.job.is_some() {
+        if connecting {
             ui.horizontal_wrapped(|ui| {
                 ui.label(small(t("Подключение к Jira…", "Connecting to Jira…")));
                 if ui.button(t("Отмена", "Cancel")).clicked() {
@@ -753,7 +775,7 @@ impl Manager {
             d.cfg.scope = o.1.clone();
         }
         let (mut apply, mut check, mut clear, mut disable) = (false, false, false, false);
-        ui.add_enabled_ui(self.job.is_none(), |ui| {
+        ui.add_enabled_ui(!connecting, |ui| {
             ui.label(small(t(
                 "Связанный аккаунт Mattermost",
                 "Linked Mattermost account",
@@ -765,7 +787,7 @@ impl Manager {
                 .unwrap_or(t("Войдите в Mattermost", "Sign in to Mattermost"));
             let mut reset = false;
             ComboBox::from_id_salt("mm-jira")
-                .width(ui.available_width())
+                .width(ui.available_width().min(540.))
                 .truncate()
                 .selected_text(name)
                 .show_ui(ui, |ui| {
@@ -778,14 +800,17 @@ impl Manager {
                         }
                     }
                 });
-            ui.label(small(t("Адрес Jira", "Jira address")));
-            reset |= ui
+            ui.add_space(5.);ui.label(small(t("Адрес Jira", "Jira address")));
+            let url_field = ui
                 .add(
                     TextEdit::singleline(&mut d.cfg.base)
-                        .desired_width(f32::INFINITY)
+                        .id_salt(("jira-host", d.cfg.slot, &d.cfg.scope))
+                        .margin(Margin::symmetric(10,8))
+                        .desired_width(ui.available_width().min(520.))
                         .hint_text("https://jira.example.org"),
-                )
-                .changed();
+                );
+            qa_rect(ui,s,"qa_jira_host",url_field.rect);
+            reset |= url_field.changed();
             if reset {
                 d.pat = Default::default();
                 d.cfg.map.clear();
@@ -801,15 +826,17 @@ impl Manager {
                 d.left.clear();
                 d.right.clear();
             }
-            ui.label(small(t(
+            ui.add_space(5.);ui.label(small(t(
                 "Персональный токен доступа (PAT)",
                 "Personal access token (PAT)",
             )));
             let saved = d.cfg.same(c) && !c.base.is_empty();
             let token = ui.add(
                 TextEdit::singleline(&mut *d.pat)
+                    .id_salt(("jira-secret", d.cfg.slot, &d.cfg.scope))
+                    .margin(Margin::symmetric(10,8))
                     .password(true)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(ui.available_width().min(520.))
                     .hint_text(if saved {
                         t(
                             "Сохранён в Windows • введите для замены",
@@ -819,6 +846,7 @@ impl Manager {
                         t("Вставьте токен", "Paste token")
                     }),
             );
+            qa_rect(ui,s,"qa_jira_pat",token.rect);
             if token.changed() {
                 d.tested = None;
                 d.report = None;
@@ -839,28 +867,51 @@ impl Manager {
                     }
                 }
                 ui.label(small(t(
-                    "В профиле создайте PAT, скопируйте и вставьте его сюда. Только чтение.",
-                    "Create a PAT in your profile and paste it here. Read only.",
+                    "Вставьте персональный токен из профиля Jira.",
+                    "Paste the personal token from your Jira profile.",
                 )));
             });
             let serial = opts
                 .iter()
                 .find(|o| o.0 == d.cfg.slot && o.1 == d.cfg.scope)
                 .map(|o| o.2);
-            let can = serial.is_some() && !locked && (saved || !d.pat.is_empty());
+            d.owner_session=serial;
+            ui.add_space(5.);let can = serial.is_some() && !locked && !d.cfg.base.trim().is_empty() && (saved || !d.pat.trim().is_empty());
+            if !c.base.is_empty() && !d.cfg.same(c) {
+                ui.label(small(t(
+                    "Подключение заменит прежнюю связь и токен.",
+                    "Connecting replaces the previous link and token.",
+                )));
+            }
             ui.horizontal_wrapped(|ui| {
+                let connect = ui
+                    .add_enabled(
+                        can,
+                        primary(if c.enabled {
+                            t("Сохранить", "Save")
+                        } else {
+                            t("Подключить Jira", "Connect Jira")
+                        }),
+                    );
+                qa_rect(ui,s,"qa_jira_connect",connect.rect);
+                #[cfg(test)] if s.isolated{ui.ctx().data_mut(|x|x.insert_temp(Id::new("jira_can_connect"),connect.enabled()));}
+                apply=connect.clicked();
                 check = ui
                     .add_enabled(can, button(t("Проверить подключение", "Test connection")))
                     .clicked();
+                if c.enabled {disable=ui.add(button(t("Отключить","Disable"))).clicked();}
                 if let Some(w) = &d.tested {
                     ui.colored_label(ok_color(), format!("✓  {w}"));
                 }
             });
             if let Some(e) = d.error {
                 hint(ui, e, l)
+            } else if !can && !locked && serial.is_some(){
+                ui.label(small(if d.cfg.base.trim().is_empty(){t("Для подключения укажите адрес Jira и вставьте токен.","Enter your Jira URL and paste a token to connect.")}else{t("Вставьте персональный токен доступа Jira.","Paste your Jira personal access token.")}));
             }
             ui.add_space(8.);
             ui.separator();
+            egui::CollapsingHeader::new(t("Синхронизация, поля User и сопоставление","Sync, User fields and mapping")).id_salt("jira-more").show(ui,|ui|{
             ui.horizontal_wrapped(|ui| {
                 ui.label(t("Обновлять каждые", "Refresh every"));
                 ui.add(
@@ -949,32 +1000,14 @@ impl Manager {
                 },
             );
             ui.add_space(8.);
-            if !c.base.is_empty() && !d.cfg.same(c) {
-                ui.label(small(t(
-                    "Подключение заменит прежнюю связь и токен.",
-                    "Connecting replaces the previous link and token.",
-                )));
-            }
-            ui.horizontal_wrapped(|ui| {
-                apply = ui
-                    .add_enabled(
-                        can,
-                        primary(if c.enabled {
-                            t("Сохранить", "Save")
-                        } else {
-                            t("Подключить", "Connect")
-                        }),
-                    )
-                    .clicked();
-                if c.enabled {
-                    disable = ui.add(button(t("Отключить", "Disable"))).clicked()
-                }
-                if !c.base.is_empty()
-                    && ui.add(button(t("Удалить данные", "Delete data"))).clicked()
+            });
+            if !c.base.is_empty(){ui.horizontal_wrapped(|ui|{
+                if ui.add(button(t("Удалить данные", "Delete data"))).clicked()
                 {
                     d.confirm = true
                 }
             });
+            }
             if d.confirm {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(t(
@@ -1155,13 +1188,82 @@ mod tests {
         s.serial_session += 1;
         assert!(d.jira.linked(s, "alice").is_empty());
         s.chat.dm_scope = "other".into();
-        tick(&ctx, d, s);
+        tick(&ctx, d, s, false);
         assert!(
             !d.jira.visible()
                 && d.jira.notice.is_none()
                 && d.jira.job.is_none()
                 && d.jira.board.index.is_empty()
         );
+    }
+    #[test]
+    fn jira_button_requires_owner_url_and_token(){
+        let ctx=Context::default();let mut a=App::new(&ctx,false);
+        a.state.api=Some(Api::new("http://127.0.0.1:1").unwrap());
+        a.state.chat.dm_scope="fixture".into();
+        a.state.chat.me.id="self".into();
+        let d=&mut a.dock;
+        d.cfg.mm=true;
+        let s=&mut a.state;
+        let opts=accounts(d,s);
+        assert_eq!(opts.len(),1);
+        for (addr,pat,enabled) in [("","",false),("https://jira.example.invalid","",false),("https://jira.example.invalid","sample-only",true)]{
+            let draft=d.jira.draft.get_or_insert_with(Default::default);
+            draft.cfg.base=addr.into();*draft.pat=pat.into();
+            let _=ctx.run(RawInput::default(),|ctx|{
+                CentralPanel::default().show(ctx,|ui|{
+                    d.jira.settings(ui,s,&mut d.cfg.jira,opts.clone(),Lang(false));
+                });
+            });
+            assert_eq!(ctx.data(|v|v.get_temp::<bool>(Id::new("jira_can_connect"))),Some(enabled));
+        }
+    }
+    #[test]
+    fn wizard_keeps_jira_input_until_closed(){
+        let ctx=Context::default();let mut a=App::new(&ctx,false);let d=&mut a.dock;
+        d.page=Page::Mattermost;d.jira.draft=Some(Default::default());
+        d.jira.draft.as_mut().unwrap().cfg.base="https://example.invalid".into();
+        tick(&ctx,d,&mut a.state,true);
+        assert_eq!(d.jira.draft.as_ref().unwrap().cfg.base,"https://example.invalid");
+        tick(&ctx,d,&mut a.state,false);assert!(d.jira.draft.is_none());
+    }
+    #[test]
+    fn connections_owner_session_reset(){
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        let s=&mut a.state;
+        s.api=Some(Api::new("http://127.0.0.1:1").unwrap());
+        s.chat.dm_scope="fixture".into();
+        s.chat.me.id="m".repeat(26);
+        let d=&mut a.dock;
+        d.cfg.mm=true;
+        d.page=Page::Settings;
+        let draft=d.jira.draft.get_or_insert_with(Default::default);
+        draft.cfg.slot=s.slot;
+        draft.cfg.scope=s.chat.dm_scope.clone();
+        draft.owner_session=Some(s.serial_session);
+        tick(&ctx,d,s,false);
+        assert!(d.jira.draft.is_some());
+        s.serial_session+=1;
+        tick(&ctx,d,s,false);
+        assert!(d.jira.draft.is_none());
+    }
+    #[test]
+    fn connections_change_section_preserves_only_pending_form() {
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        let d=&mut a.dock;
+        d.page=Page::Settings;
+        d.jira.draft=Some(Default::default());
+        *d.jira.draft.as_mut().unwrap().pat="synthetic".into();
+        for section in [6,7,0,6] {
+            d.settings_section=section;
+            tick(&ctx,d,&mut a.state,false);
+            assert_eq!(d.jira.draft.as_ref().unwrap().pat.as_str(),"synthetic");
+        }
+        d.page=Page::Mattermost;
+        tick(&ctx,d,&mut a.state,false);
+        assert!(d.jira.draft.is_none());
     }
     #[test]
     fn twenty_thousand_jira_rows() {
@@ -1288,10 +1390,8 @@ mod tests {
 }
 
 pub(super) fn preferences(ui:&mut Ui,cfg:&mut services::Prefs){
-    kit::section(ui,"Jira");
-    ui.add_enabled_ui(!cfg.jira.base.is_empty(),|ui|{
-        kit::setting(ui,"panels-top-left","Использовать интеграцию Jira","Выключение останавливает синхронизацию, сохраняя подключение.",&mut cfg.jira.enabled);
-    });
+    if cfg.jira.base.is_empty(){return;}
+    kit::section(ui,"Отображение Jira");
     let mut tab=!cfg.hide_jira_tab;
     let mut badges=!cfg.hide_jira_badges;
     let mut cards=!cfg.hide_jira_cards;

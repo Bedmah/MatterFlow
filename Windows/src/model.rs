@@ -268,6 +268,14 @@ pub struct Post {
 impl Post {
     /// Mattermost reserves system_ for generated events. Custom/integration
     /// types, file-only messages and /me are still conversation activity.
+    pub fn event_target(&self) -> Option<(&str,&str)> {
+        let (id,login) = match self.kind.as_str() {
+            "system_add_to_channel" | "system_add_guest_to_chan" | "system_add_to_team" | "system_team_abac_addition" => ("addedUserId","addedUsername"),
+            "system_remove_from_channel" | "system_remove_from_team" | "system_team_abac_removal" => ("removedUserId","removedUsername"),
+            _ => return None,
+        };
+        Some((self.props[id].as_str().unwrap_or_default(), self.props[login].as_str().unwrap_or_default()))
+    }
     pub fn system_notice(&self) -> bool {
         self.kind.starts_with("system_") || self.kind == "add_bot_teams_channels"
     }
@@ -288,6 +296,8 @@ pub struct Metadata {
 }
 #[derive(Deserialize, Clone, Default)]
 pub struct FileInfo {
+    #[serde(default)]
+    pub has_preview_image: bool,
     #[serde(default)]
     pub create_at: i64,
     #[serde(default)]

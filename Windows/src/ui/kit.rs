@@ -235,12 +235,12 @@ pub fn person(ui: &mut Ui, name: &str, sub: &str, key: &str, selected: bool) -> 
 }
 fn track(ui: &Ui, id: Id, at: Pos2, on: bool) {
     let k = motion::level(ui.ctx(), id.with("knob"), on, false);
-    let off = if IS_LIGHT.get() {
+    let off = if graphite::active(){Color32::from_gray(88)}else if IS_LIGHT.get() {
         Color32::from_gray(138)
     } else {
         Color32::from_rgb(83, 101, 122)
     };
-    let color = motion::mix(off, BLUE, k);
+    let color = motion::mix(off, button_color(), k);
     ui.painter()
         .rect_filled(Rect::from_center_size(at, vec2(36., 21.)), 11, color);
     ui.painter()
@@ -276,7 +276,7 @@ pub fn switch(ui: &mut Ui, on: bool) -> Response {
 pub fn check(ui: &Ui, at: Pos2, v: bool) {
     let r = Rect::from_center_size(at, Vec2::splat(19.));
     if v {
-        ui.painter().rect_filled(r, 6, BLUE);
+        ui.painter().rect_filled(r, 6, button_color());
         mark(ui, at, "check", 16., Color32::WHITE);
     } else {
         ui.painter()

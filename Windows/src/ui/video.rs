@@ -1,10 +1,6 @@
-use super::playback::{Clip, Command, Shared};
+use super::playback::{Command, Shared};
 use super::*;
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-    mpsc,
-};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
 pub(super) struct Movie {
@@ -14,10 +10,14 @@ pub(super) struct Movie {
     pub preview: bool,
     pub failed: bool,
     started: Instant,
+    last_frame: Instant,
+    retry: bool,
+    scrub: Option<f64>,
     job: tokio::task::JoinHandle<()>,
     tx: mpsc::Sender<Command>,
     output: Shared,
-    progress: Arc<AtomicU64>,
+    buffer: Arc<video_stream::Buffer>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     texture: Option<TextureHandle>,
     position: f64,
     duration: f64,
@@ -27,16 +27,15 @@ pub(super) struct Movie {
 }
 impl Drop for Movie {
     fn drop(&mut self) {
+        self.buffer.cancel();
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
         self.job.abort();
     }
 }
-fn valid_container(path: &std::path::Path, ext: &str) -> bool {
-    use std::io::Read;
-    let mut b = [0; 12];
-    if std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut b))
-        .is_err()
-    {
+pub(super) fn valid_container(b: &[u8], ext: &str) -> bool {
+    if b.len() < 12 {
         return false;
     }
     match ext {
@@ -70,44 +69,60 @@ impl Movie {
         preview: bool,
     ) -> Option<Self> {
         let (ext, mime) = f.video_format()?;
-        let clip = Clip(
-            std::env::temp_dir().join(format!("MatterFlow-{:032x}.{ext}", rand::random::<u128>())),
-        );
+        if !(12..=512 << 20).contains(&f.size) {
+            return None;
+        }
         let (tx, rx) = mpsc::channel();
+        let (ready, wait) = tokio::sync::oneshot::channel();
+        let (stop, cancel) = tokio::sync::oneshot::channel();
         let output = Shared::default();
+        let buffer = video_stream::Buffer::new(f.size as u64, preview);
+        let source = buffer.clone();
         let state = output.clone();
-        let progress = Arc::new(AtomicU64::new(0));
-        let p = progress.clone();
-        let ctx = ctx.clone();
-        let info = f.clone();
+        let wake = ctx.clone();
+        let id = f.id.clone();
+        let handle = rt.clone();
+        rt.spawn_blocking(move || {
+            let result = handle.block_on(async {
+                tokio::select! {
+                    biased;
+                    _=cancel=>Ok(()),
+                    res=source.fill(api,id,ext,ready,&wake)=>res
+                }
+            });
+            if let Err(err) = result {
+                let mut out = state.lock().unwrap();
+                out.failed = true;
+                out.issue = Some(err);
+                drop(out);
+                source.cancel();
+                wake.request_repaint();
+            }
+        });
+        let source = buffer.clone();
+        let state = output.clone();
+        let wake = ctx.clone();
         let job = rt.spawn(async move {
-            let result = api
-                .download_path(&info, &clip.0, |n, total| {
-                    let now = 100 * n / total.max(1);
-                    if p.swap(now, Ordering::Relaxed) != now {
-                        ctx.request_repaint();
-                    }
-                })
-                .await;
-            if result.is_err() || !valid_container(&clip.0, ext) {
-                state.lock().unwrap().failed = true;
-                ctx.request_repaint();
+            if wait.await.is_err() {
                 return;
             }
-            let err = state.clone();
-            let wake = ctx.clone();
+            let fallback = state.clone();
+            let redraw = wake.clone();
             if std::thread::Builder::new()
                 .name("video".into())
                 .spawn(move || {
-                    if playback::play(clip, mime, preview, rx, state.clone(), &ctx).is_err() {
+                    if playback::play(source.clone(), mime, preview, rx, state.clone(), &wake)
+                        .is_err()
+                    {
                         state.lock().unwrap().failed = true;
-                        ctx.request_repaint();
+                        wake.request_repaint();
                     }
+                    source.cancel();
                 })
                 .is_err()
             {
-                err.lock().unwrap().failed = true;
-                wake.request_repaint();
+                fallback.lock().unwrap().failed = true;
+                redraw.request_repaint();
             }
         });
         Some(Self {
@@ -117,10 +132,14 @@ impl Movie {
             preview,
             failed: false,
             started: Instant::now(),
+            last_frame: Instant::now(),
+            retry: false,
+            scrub: None,
             job,
             tx,
             output,
-            progress,
+            buffer,
+            stop: Some(stop),
             texture: None,
             position: 0.,
             duration: 0.,
@@ -129,11 +148,27 @@ impl Movie {
             ended: false,
         })
     }
+    pub fn cover(&self) -> Option<Option<ColorImage>> {
+        let mut out = self.output.lock().unwrap();
+        if let Some(frame) = out.frame.take() {
+            return Some(Some(frame));
+        }
+        (out.failed || self.started.elapsed() >= Duration::from_secs(8)).then_some(None)
+    }
+    pub fn play_cover(&mut self) -> bool {
+        if self.output.lock().unwrap().failed {
+            return false;
+        }
+        self.toggle();
+        self.seen = true;
+        true
+    }
     fn toggle(&mut self) {
         if self.ended {
             self.seek(0.)
         }
         self.playing = !self.playing;
+        self.buffer.promote();
         self.preview = false;
         let _ = self.tx.send(Command::Play(self.playing));
     }
@@ -147,12 +182,14 @@ impl Movie {
         let mut state = self.output.lock().unwrap();
         let frame = state.frame.take();
         self.failed = state.failed;
+        let issue = state.issue;
         if std::mem::take(&mut state.ended) {
             self.playing = false;
             self.ended = true;
         }
         if frame.is_some() {
-            self.position = state.position;
+            self.position = self.scrub.unwrap_or(state.position);
+            self.last_frame = Instant::now();
             self.duration = state.duration.max(0.);
         }
         drop(state);
@@ -178,27 +215,58 @@ impl Movie {
                 .paint_at(ui, Rect::from_center_size(r.center(), size * scale));
         }
         if self.failed {
+            painter.rect_filled(r, 9, Color32::from_black_alpha(180));
             truncated(
                 ui,
                 r.left_center() + vec2(12., 0.),
-                t("Не удалось открыть видео", "Cannot play video"),
+                {
+                    use matterflow::api::Error::*;
+                    match issue {
+                        Some(Unauthorized | Expired | Forbidden | Missing) => {
+                            t("Видео недоступно · Повторить", "Video unavailable · Retry")
+                        }
+                        Some(Network | Timeout | Server(_)) => {
+                            t("Связь прервана · Повторить", "Connection lost · Retry")
+                        }
+                        Some(LocalFile) => t("Ошибка буфера · Повторить", "Buffer error · Retry"),
+                        Some(Rate(_)) => t("Повторите позже", "Retry later"),
+                        _ => t("Ошибка видео · Повторить", "Video error · Retry"),
+                    }
+                },
                 font(13.),
                 Color32::WHITE,
                 r.width() - 24.,
             );
         } else if self.texture.is_none() {
-            let n = self.progress.load(Ordering::Relaxed);
+            let n = (100. * self.buffer.metrics().0) as u64;
             painter.text(
                 r.center(),
                 Align2::CENTER_CENTER,
                 if n < 100 {
-                    format!("{}  {n}%", t("Загрузка", "Loading"))
+                    format!("{}  {n}%", t("Буферизация", "Buffering"))
                 } else {
                     t("Открываем…", "Opening…").into()
                 },
                 font(14.),
                 Color32::WHITE,
             );
+        }
+        if self.texture.is_some() && self.playing && !self.failed && self.buffer.metrics().1 {
+            let delay = Duration::from_millis(350);
+            if self.last_frame.elapsed() >= delay {
+                let badge = Rect::from_center_size(r.center(), vec2(128., 30.));
+                painter.rect_filled(badge, 14, Color32::from_black_alpha(188));
+                painter.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    t("Буферизация…", "Buffering…"),
+                    font(13.),
+                    Color32::WHITE,
+                );
+            } else {
+                ui.ctx()
+                    .request_repaint_after(delay.saturating_sub(self.last_frame.elapsed()));
+            }
         }
         let click = |rect: Rect, key: &str| {
             ui.interact(rect, ui.id().with(("movie", key)), Sense::click())
@@ -216,7 +284,11 @@ impl Movie {
             painter.circle_filled(r.center(), 21., Color32::from_black_alpha(170));
             triangle(ui, r.center(), 10.);
         }
-        if ready && body.clicked() {
+        if self.failed && body.clicked() {
+            self.retry = true;
+            self.expanded = false;
+            ui.ctx().request_repaint();
+        } else if (ready || self.preview) && body.clicked() {
             self.toggle()
         }
         if ready && bar > 0. {
@@ -255,7 +327,15 @@ impl Movie {
                 white,
             );
             let line = place(x + 20., y - 2., (end - 49. - tw - x - 20.).max(8.), 4.);
-            painter.rect_filled(line, 2, Color32::from_white_alpha(95));
+            painter.rect_filled(line, 2, Color32::from_white_alpha(65));
+            for (lo, hi) in self.buffer.ranges() {
+                let x = |a: u64| line.left() + line.width() * (a as f32 / self.buffer.size as f32);
+                painter.rect_filled(
+                    place(x(lo), line.top(), x(hi) - x(lo), line.height()),
+                    2,
+                    Color32::from_white_alpha(116),
+                );
+            }
             let mut active = line;
             active.max.x = active.min.x
                 + active.width() * (self.position / self.duration.max(0.01)).clamp(0., 1.) as f32;
@@ -268,10 +348,18 @@ impl Movie {
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand);
-            if (seek.dragged() || seek.clicked())
+            if (seek.dragged() || seek.drag_stopped() || seek.clicked())
                 && let Some(at) = seek.interact_pointer_pos()
             {
-                self.seek(((at.x - line.left()) / line.width()) as f64 * self.duration)
+                let target =
+                    ((at.x - line.left()) / line.width()).clamp(0., 1.) as f64 * self.duration;
+                self.scrub = Some(target);
+                self.position = target;
+            }
+            if (seek.drag_stopped() || seek.clicked() || !ui.input(|i| i.pointer.primary_down()))
+                && let Some(target) = self.scrub.take()
+            {
+                self.seek(target)
             }
             let vol = pos2(end - 29., y);
             mark(ui, vol, "volume-2", 17., white);
@@ -319,7 +407,14 @@ impl Movie {
     }
 }
 
-pub(super) fn card(ui: &Ui, m: &mut media::Media, f: &FileInfo, r: Rect, l: Lang) {
+pub(super) fn card(
+    ui: &Ui,
+    m: &mut media::Media,
+    f: &FileInfo,
+    r: Rect,
+    l: Lang,
+    allow_cover: bool,
+) {
     let t = |a, b| l.t(a, b);
     let allowed = f.video_format().is_some() && (1..=512 << 20).contains(&f.size);
     if let Some(player) = m.movie.as_mut().filter(|v| v.id == f.id) {
@@ -327,6 +422,8 @@ pub(super) fn card(ui: &Ui, m: &mut media::Media, f: &FileInfo, r: Rect, l: Lang
         if !player.expanded {
             if player.draw(ui, r, l) {
                 m.movie = None;
+            } else if player.retry {
+                m.start_clip(ui.ctx(), f, false);
             }
             return;
         }
@@ -343,65 +440,38 @@ pub(super) fn card(ui: &Ui, m: &mut media::Media, f: &FileInfo, r: Rect, l: Lang
     );
     let p = ui.painter();
     p.rect_filled(r, 9, Color32::from_rgb(25, 40, 61));
-    for n in 1..=3 {
-        p.circle_stroke(
-            r.center(),
-            22. + n as f32 * 8.,
-            Stroke::new(1_f32, Color32::from_white_alpha(26 - n * 6)),
-        );
+    let shown = ui.clip_rect().intersect(r);
+    let cover = if allowed && allow_cover {
+        m.video_cover(
+            ui,
+            f,
+            shown.height() >= r.height().min(64.) && shown.width() > 24.,
+        )
+    } else {
+        None
+    };
+    if let Some((texture, size)) = cover {
+        let scale = (r.width() / size.x).min(r.height() / size.y);
+        Image::new((texture, size))
+            .corner_radius(9)
+            .paint_at(ui, Rect::from_center_size(r.center(), size * scale));
     }
     if allowed {
         p.circle_filled(
             r.center(),
             22.,
             if b.hovered() {
-                BLUE
+                button_color()
             } else {
-                Color32::from_rgb(48, 85, 125)
+                Color32::from_black_alpha(155)
             },
         );
         triangle(ui, r.center(), 10.);
-        let hover = b.hovered()
-            && ui.input(|i| {
-                i.pointer
-                    .hover_pos()
-                    .is_some_and(|p| p.distance(r.center()) <= 44.)
-            })
-            && m.movie.as_ref().is_none_or(|v| v.preview)
-            && f.size <= 8 << 20;
-        let inside = ui.rect_contains_pointer(r);
-        let poster = ui.ctx().data_mut(|d| {
-            if !inside {
-                d.remove::<bool>(id.with("played"));
-            }
-            if !hover || d.get_temp::<bool>(id.with("played")).unwrap_or_default() {
-                d.remove::<Instant>(id);
-                return false;
-            }
-            d.get_temp_mut_or_insert_with(id, Instant::now).elapsed() >= Duration::from_millis(650)
-        });
-        if hover
-            && !poster
-            && !ui
-                .ctx()
-                .data(|d| d.get_temp::<bool>(id.with("played")).unwrap_or_default())
-        {
-            ui.ctx().request_repaint_after(Duration::from_millis(150))
-        }
-        if b.clicked() || poster {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(id.with("played"), true));
-            m.start_clip(ui.ctx(), f, !b.clicked());
+        if b.clicked() {
+            m.start_clip(ui.ctx(), f, false);
         }
         b.on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if f.size <= 8 << 20 {
-                t(
-                    "Наведите на кнопку для предпросмотра · нажмите для просмотра",
-                    "Hover over play for a preview · click to watch",
-                )
-            } else {
-                t("Загрузить для просмотра в чате", "Load and play in chat")
-            });
+            .on_hover_text(t("Воспроизвести видео", "Play video"));
     } else {
         truncated(
             ui,
@@ -453,17 +523,161 @@ mod tests {
         };
         assert!(f.video() && !f.picture());
         let (ext, _) = f.video_format().unwrap();
-        let path = std::env::temp_dir().join(format!("mf-{:032x}.test", rand::random::<u128>()));
-        let tmp = Clip(path.clone());
-        std::fs::write(&path, b"#EXTM3U\ninvalid playlist").unwrap();
-        assert!(!valid_container(&path, ext));
-        std::fs::write(&path, b"\0\0\0\x18ftypisom").unwrap();
-        assert!(valid_container(&path, ext));
-        assert!(!valid_container(&path, "webm"));
-        drop(tmp);
-        assert!(!path.exists());
+        assert!(!valid_container(b"#EXTM3U\ninvalid playlist", ext));
+        assert!(valid_container(b"\0\0\0\x18ftypisom", ext));
+        assert!(!valid_container(b"\0\0\0\x18ftypisom", "webm"));
         f.name = "movie.mp4.exe".into();
         assert!(!f.video());
         assert_eq!(clock(123.4), "2:03");
+    }
+}
+
+#[cfg(test)]
+mod stream_qa {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    fn run(name: &str, ranged: bool, poster: bool) {
+        let dir = std::env::var_os("MF_VIDEO_QA").unwrap();
+        let data = Arc::new(std::fs::read(std::path::Path::new(&dir).join(name)).unwrap());
+        let size = data.len();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = matterflow::api::Api::new(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let sent = Arc::new(AtomicU64::default());
+        let count = sent.clone();
+        let _server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            while start.elapsed().as_secs() < 30 && Arc::strong_count(&count) > 1 {
+                let Ok((mut client, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let data = data.clone();
+                let count = count.clone();
+                std::thread::spawn(move || {
+                    let mut range = None;
+                    let mut input = BufReader::new(&client);
+                    loop {
+                        let mut line = String::new();
+                        if input.read_line(&mut line).unwrap_or_default() == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(raw) = line
+                            .trim()
+                            .to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                        {
+                            let (a, b) = raw.split_once('-').unwrap();
+                            range = Some((
+                                a.parse::<usize>().unwrap(),
+                                b.parse::<usize>().unwrap_or(size - 1).min(size - 1),
+                            ));
+                        }
+                    }
+                    let (a, b) = if let Some((a, b)) = range.filter(|_| ranged) {
+                        let _ = write!(
+                            client,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{size}\r\n"
+                        );
+                        (a, b)
+                    } else {
+                        let _ = write!(client, "HTTP/1.1 200 OK\r\n");
+                        (0, size - 1)
+                    };
+                    let _ = write!(
+                        client,
+                        "Content-Length: {}\r\nConnection: close\r\nContent-Type: video/mp4\r\n\r\n",
+                        b - a + 1
+                    );
+                    for bytes in data[a..=b].chunks(65536) {
+                        std::thread::sleep(Duration::from_millis(65));
+                        if client.write_all(bytes).is_err() {
+                            break;
+                        }
+                        count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let info = FileInfo {
+            id: "x".repeat(26),
+            size: size as i64,
+            name: "test.mp4".into(),
+            mime_type: "video/mp4".into(),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut movie = Movie::open(&Context::default(), api, rt.handle(), &info, poster).unwrap();
+        let frame = |min: f64, max: f64| {
+            let wait = Instant::now();
+            loop {
+                let mut out = movie.output.lock().unwrap();
+                assert!(
+                    !out.failed,
+                    "{name} decode failed after {:?} at {} bytes",
+                    start.elapsed(),
+                    sent.load(Ordering::Relaxed)
+                );
+                if out.frame.is_some() && out.position >= min && out.position < max {
+                    let image = out.frame.take().unwrap();
+                    assert!(image.pixels.iter().any(|c| c.r() > 100));
+                    if poster && min == 0. {
+                        assert!(image.size[0] <= 640);
+                    }
+                    return (out.position, out.duration);
+                }
+                drop(out);
+                assert!(wait.elapsed().as_secs() < 14, "no frame {name}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (p, d) = frame(0., 1.);
+        let first = sent.load(Ordering::Relaxed);
+        let first_ms = start.elapsed().as_millis();
+        if poster {
+            assert!(sent.load(Ordering::Relaxed) <= 2 << 20);
+            movie.buffer.promote();
+            movie.tx.send(Command::Play(true)).unwrap();
+            frame(0.15, 1.);
+        }
+        println!(
+            "{name} ranged={ranged} first={}ms, {first}/{size}, position={p} duration={d}",
+            first_ms
+        );
+        assert!(d > 15.0 && first < size as u64);
+        let _ = movie.tx.send(Command::Seek(15.));
+        let (p, _) = frame(15.15, 19.);
+        println!("seek position={p} at {}ms", start.elapsed().as_millis());
+        movie.tx.send(Command::Seek(0.)).unwrap();
+        frame(0.15, 1.);
+        movie.playing = false;
+        drop(movie);
+    }
+    #[test]
+    #[ignore = "requires local synthetic MP4 fixtures and Windows MediaPlayer"]
+    fn native_video_stream() {
+        run("front.mp4", true, false);
+        run("tail.mp4", true, false);
+        run("front.mp4", false, false);
+    }
+    #[test]
+    #[ignore = "requires local synthetic MP4 fixtures and Windows MediaPlayer"]
+    fn native_video_covers() {
+        run("front.mp4", true, true);
+        run("tail.mp4", true, true);
+        run("front.mp4", false, true);
     }
 }

@@ -48,6 +48,19 @@ pub(crate) fn valid_uri(raw: &str) -> bool {
     let Some(last) = parts.last() else {
         return false;
     };
+    if u.query().is_none()
+        && (parts.len() == 1 || u.path().ends_with('/'))
+        && parts.iter().all(|v| {
+            v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    {
+        return true;
+    }
+    if matches!(parts.as_slice(), [..,"channels"|"messages",_,id] if id.len()==26 && id.bytes().all(|c|c.is_ascii_alphanumeric()))
+    {
+        return true;
+    }
     if last.is_empty() {
         return false;
     }
@@ -101,6 +114,10 @@ fn parse(site: &str, url: &str) -> Option<(String, Destination)> {
         ["pl", p] if id(p) => ("", Post(p.to_string())),
         [t, "pl", p] if id(p) => (*t, Post(p.to_string())),
         [t, "threads" | "thread", p] if id(p) => (*t, Thread(p.to_string())),
+        [t, "messages" | "channels", ch, p] if id(p) && user(ch).is_some() => {
+            (*t, Post(p.to_string()))
+        }
+        ["messages", v] if v.starts_with('@') || v.starts_with("%40") => ("", Direct(user(v)?)),
         [t, "channels", ch] if name(ch) => (
             *t,
             u.query_pairs()
@@ -118,6 +135,54 @@ fn parse(site: &str, url: &str) -> Option<(String, Destination)> {
     };
     (team.is_empty() || name(team)).then(|| (team.to_owned(), action))
 }
+// A browser may hand off the server home or a team root. Never interpret a
+// generic HTTPS URL as an account switch, even when it shares the origin.
+fn home_team<'a>(site: &str, target: &'a url::Url) -> Option<&'a str> {
+    let base = url::Url::parse(site).ok()?;
+    if base.origin() != target.origin()
+        || target.query().is_some()
+        || !target.username().is_empty()
+        || target.password().is_some()
+    {
+        return None;
+    }
+    let path = target.path().trim_end_matches('/');
+    let suffix = path.strip_prefix(base.path().trim_end_matches('/'))?;
+    if suffix.is_empty() {
+        return Some("");
+    }
+    let team = suffix.strip_prefix('/')?;
+    (team.len() <= 128
+        && team
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
+    .then_some(team)
+}
+
+pub(crate) fn handoff_urls(site: &str) -> Option<(String, String)> {
+    let mut base = url::Url::parse(site).ok()?;
+    if base.scheme() != "https"
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || !base.username().is_empty()
+        || base.password().is_some()
+    {
+        return None;
+    }
+    let prefix = base.path().trim_end_matches('/').to_owned();
+    let uri = format!(
+        "mattermost://{}/",
+        base.as_str()
+            .strip_prefix("https://")?
+            .trim_end_matches('/')
+    );
+    if !valid_uri(&uri) {
+        return None;
+    }
+    base.set_path(&format!("{prefix}/landing"));
+    base.set_fragment(Some(&format!("{prefix}/")));
+    Some((uri, base.into()))
+}
 impl Controller {
     pub fn accepts_uri(&self, uri: &str) -> bool {
         let Some(api) = self.api.as_ref() else {
@@ -126,20 +191,39 @@ impl Controller {
         let Some(url) = for_site(&api.base, uri) else {
             return false;
         };
-        parse(&api.base, &url).is_some_and(|(team, _)| {
-            team.is_empty()
-                || team == "_redirect"
-                || self
-                    .chat
-                    .teams
-                    .iter()
-                    .any(|t| t.name == team || t.id == team)
-        })
+        let parsed = url::Url::parse(&url).ok();
+        parse(&api.base, &url)
+            .map(|p| p.0)
+            .or_else(|| home_team(&api.base, parsed.as_ref()?).map(str::to_owned))
+            .is_some_and(|team| {
+                team.is_empty()
+                    || team == "_redirect"
+                    || self
+                        .chat
+                        .teams
+                        .iter()
+                        .any(|t| t.name == team || t.id == team)
+            })
     }
     pub fn dispatch_uri(&mut self, uri: &str) {
         if self.accepts_uri(uri)
             && let Some(url) = self.api.as_ref().and_then(|a| for_site(&a.base, uri))
         {
+            if let Some(api) = self.api.as_ref()
+                && let Ok(u) = url::Url::parse(&url)
+                && let Some(team) = home_team(&api.base, &u)
+            {
+                if let Some(t) = self
+                    .chat
+                    .teams
+                    .iter()
+                    .find(|t| t.name == team || t.id == team)
+                    && t.id != self.chat.team
+                {
+                    self.team(t.id.clone());
+                }
+                return;
+            }
             self.open_link(url);
         }
     }
@@ -227,6 +311,66 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links22_portal_handoff() {
+        use Destination::*;
+        let site = "https://chat.test:9443/org";
+        let (native, web) = handoff_urls(site).unwrap();
+        assert_eq!(native, "mattermost://chat.test:9443/org/");
+        assert_eq!(web, "https://chat.test:9443/org/landing#/org/");
+        assert_eq!(
+            handoff_urls("https://chat.test/").unwrap().1,
+            "https://chat.test/landing#/"
+        );
+        for invalid in [
+            "http://chat.test",
+            "https://u@chat.test",
+            "https://chat.test/?key=x",
+            "https://chat.test/#token",
+        ] {
+            assert!(handoff_urls(invalid).is_none())
+        }
+        let route = |raw: &str| parse(site, &for_site(site, raw)?);
+        for login in ["@test.user", "%40test.user"] {
+            for prefix in ["team/", "_redirect/", ""] {
+                let raw = format!("{native}{prefix}messages/{login}");
+                assert_eq!(route(&raw).unwrap().1, Direct("test.user".into()));
+            }
+        }
+        assert_eq!(
+            route(&format!("{native}_redirect/user/test.user"))
+                .unwrap()
+                .1,
+            Profile("test.user".into())
+        );
+        assert_eq!(
+            route(&format!(
+                "{native}team/messages/@test.user/{}",
+                "a".repeat(26)
+            ))
+            .unwrap()
+            .1,
+            Post("a".repeat(26))
+        );
+        for raw in [
+            "mattermost://chat.test/org/team/messages/@sam",
+            "mattermost://chat.test:9443/org2/team/messages/@sam",
+            "mattermost://chat.test:9443/org/team/messages/@sam?token=bad",
+            "mattermost://chat.test:9443/org/team/messages/%40demo%2fother",
+        ] {
+            assert_eq!(route(raw), None);
+        }
+        assert_eq!(home_team(site, &url::Url::parse(site).unwrap()), Some(""));
+        assert_eq!(
+            home_team(site, &url::Url::parse(&format!("{site}/team")).unwrap()),
+            Some("team")
+        );
+        assert_eq!(
+            home_team(site, &url::Url::parse(&format!("{site}2")).unwrap()),
+            None
+        );
+    }
     #[test]
     fn uri_dispatch() {
         let base = "https://chat.test/mm";

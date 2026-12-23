@@ -371,12 +371,16 @@ impl eframe::App for Check {
             }
             13 => {
                 click(ctx, q, main, "qa_upgrade");
+                self.step(1014)
+            }
+            1014 => {
+                click(ctx, q, main, "qa_upgrade_github");
                 self.step(14)
             }
             14 => {
                 assert_eq!(
                     self.app.upgrade.captured.as_deref(),
-                    Some("https://github.com/Bedmah/MatterFlow")
+                    Some("https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3")
                 );
                 set("", 0);
                 self.step(15)

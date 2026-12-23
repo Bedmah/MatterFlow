@@ -1,7 +1,6 @@
 //! Frame server for local, authenticated videos. No browser, URLs or player shell.
 use eframe::egui::{Color32, ColorImage, Context};
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -13,20 +12,11 @@ use windows::{
     Foundation::{TimeSpan, TypedEventHandler},
     Graphics::{DirectX::DirectXPixelFormat, Imaging::BitmapPixelFormat},
     Media::{Core::MediaSource, Playback::MediaPlayer, VideoFrame},
-    Storage::{
-        StorageFile,
-        Streams::{Buffer, DataReader},
-    },
+    Storage::Streams::{Buffer, DataReader},
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, Result},
 };
 
-pub(super) struct Clip(pub PathBuf);
-impl Drop for Clip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 #[derive(Default)]
 pub(super) struct Output {
     pub frame: Option<ColorImage>,
@@ -34,6 +24,7 @@ pub(super) struct Output {
     pub duration: f64,
     pub ended: bool,
     pub failed: bool,
+    pub issue: Option<matterflow::api::Error>,
 }
 pub(super) type Shared = Arc<Mutex<Output>>;
 pub(super) enum Command {
@@ -63,8 +54,9 @@ struct Surfaces {
     size: [usize; 2],
 }
 impl Surfaces {
-    fn new(width: u32, height: u32) -> Result<Self> {
-        let ratio = (1280. / width as f64).min(720. / height as f64).min(1.);
+    fn new(width: u32, height: u32, poster: bool) -> Result<Self> {
+        let w = if poster { 640_f64 } else { 1280. };
+        let ratio = (w / width as f64).min(w * 0.5625 / height as f64).min(1.);
         let w = ((width as f64 * ratio).round() as i32).max(2);
         let h = ((height as f64 * ratio).round() as i32).max(2);
         let count = (w * h * 4) as u32;
@@ -96,7 +88,7 @@ impl Surfaces {
     }
 }
 pub(super) fn play(
-    clip: Clip,
+    source: Arc<super::video_stream::Buffer>,
     mime: &str,
     preview: bool,
     rx: mpsc::Receiver<Command>,
@@ -106,17 +98,10 @@ pub(super) fn play(
     // SAFETY: dedicated MTA, no UI work or COM object escapes the thread.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
-    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(clip.0.as_os_str()))?.join()?;
-    let stream = file.OpenReadAsync()?.join()?;
-    // The broker can reopen the stream during a seek. Keep the path valid
-    // for the player, with kernel cleanup even on abrupt process exit.
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x04000000;
-    let _delete_on_close = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(&clip.0)
-        .map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    use windows::Win32::System::WinRT::{BSOS_DEFAULT, CreateRandomAccessStreamOverStream};
+    let reader = super::transfer::video_reader(source.clone());
+    let stream: windows::Storage::Streams::IRandomAccessStream =
+        unsafe { CreateRandomAccessStreamOverStream(&reader, BSOS_DEFAULT)? };
     let src = MediaSource::CreateFromStream(&stream, &HSTRING::from(mime))?;
     let owner = Player(MediaPlayer::new()?);
     let player = &owner.0;
@@ -143,7 +128,8 @@ pub(super) fn play(
     player.SetIsMuted(preview)?;
     player.SetSource(&src)?;
     player.Play()?;
-    let opened = Instant::now();
+    let mut opened = Instant::now();
+    let mut skipped = 0;
     let mut surfaces = None;
     let mut playing = true;
     let mut last = None::<Instant>;
@@ -156,6 +142,7 @@ pub(super) fn play(
                     if poster {
                         player.SetIsMuted(false)?;
                         poster = false;
+                        surfaces = None;
                     }
                     player.Play()?;
                 } else {
@@ -170,7 +157,10 @@ pub(super) fn play(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        if failed.load(Ordering::Acquire) || (last.is_none() && opened.elapsed().as_secs() >= 12) {
+        if last.is_none() && source.metrics().1 {
+            opened = Instant::now();
+        }
+        if failed.load(Ordering::Acquire) || (last.is_none() && opened.elapsed().as_secs() >= 18) {
             output.lock().unwrap().failed = true;
             ctx.request_repaint();
             break;
@@ -190,9 +180,19 @@ pub(super) fn play(
             continue;
         }
         if surfaces.is_none() {
-            surfaces = Some(Surfaces::new(w, h)?);
+            surfaces = Some(Surfaces::new(w, h, poster)?);
         }
-        let frame = surfaces.as_mut().unwrap().image(player)?;
+        let frame = match surfaces.as_mut().unwrap().image(player) {
+            Ok(frame) => {
+                skipped = 0;
+                frame
+            }
+            Err(_) if skipped < 3 => {
+                skipped += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if poster && playing {
             player.Pause()?;
             playing = false;

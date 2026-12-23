@@ -53,6 +53,7 @@ impl Drop for Transfer {
     }
 }
 impl Transfer {
+    pub(super) fn busy_update(&self)->bool { self.0.is_some() }
     pub fn cancel(&mut self) {
         if let Some(v) = self.0.take() {
             v.cancel.store(true, Release)
@@ -192,8 +193,12 @@ struct Payload {
     contents: u16,
     cache: Vec<Mutex<Option<Arc<Backing>>>>,
 }
+enum Content{Local(Mutex<File>),Video(Arc<super::video_stream::Buffer>)}
+pub(super) fn video_reader(buffer:Arc<super::video_stream::Buffer>)->IStream{
+    let size=buffer.size;Reader(Arc::new(Backing{file:Content::Video(buffer),size}),Mutex::new(0)).into()
+}
 struct Backing {
-    file: Mutex<File>,
+    file: Content,
     size: u64,
 }
 impl Payload {
@@ -316,7 +321,7 @@ impl Payload {
  }
  })?;
         let data = Arc::new(Backing {
-            file: Mutex::new(self.rt.block_on(out.into_std())),
+            file: Content::Local(Mutex::new(self.rt.block_on(out.into_std()))),
             size: info.size as u64,
         });
         *cache = Some(data.clone());
@@ -410,20 +415,16 @@ impl ISequentialStream_Impl for Reader_Impl {
         let Ok(mut pos) = self.1.lock() else {
             return E_FAIL;
         };
-        let Ok(mut file) = self.0.file.lock() else {
-            return E_FAIL;
-        };
         let len = (cb as u64).min(self.0.size.saturating_sub(*pos)) as usize;
         if len == 0 {
             return S_FALSE;
         }
-        if file.seek(SeekFrom::Start(*pos)).is_err() {
-            return STG_E_READFAULT;
-        }
         let slice = unsafe { std::slice::from_raw_parts_mut(buf.cast::<u8>(), len) };
-        if file.read_exact(slice).is_err() {
-            return STG_E_READFAULT;
-        }
+        let ok=match &self.0.file{
+            Content::Local(f)=>f.lock().is_ok_and(|mut file|file.seek(SeekFrom::Start(*pos)).and_then(|_|file.read_exact(slice)).is_ok()),
+            Content::Video(buffer)=>buffer.read_at(*pos,slice),
+        };
+        if !ok{return STG_E_READFAULT;}
         *pos += len as u64;
         if !n.is_null() {
             unsafe { *n = len as u32 }

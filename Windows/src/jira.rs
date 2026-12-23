@@ -731,6 +731,11 @@ impl ClientV2 {
         }
         Ok(identity)
     }
+    pub async fn validate_connection(&self,cfg:&Config)->R<()> {
+        let (_,fields,_) = self.check().await?;
+        requested(cfg,&fields)?;
+        Ok(())
+    }
     pub async fn verify(&self, cfg: &Config) -> R<(Person, Vec<Field>, [usize; 9])> {
         let (who, fs, _) = self.probe().await?;
         let ids = requested(cfg, &fs)?;
@@ -1273,7 +1278,7 @@ mod tests {
     }
     #[tokio::test]
     async fn probe_requires_search_access() {
-        let (_, client, server) = fixture(vec![
+        let (cfg, client, server) = fixture(vec![
             ("/myself", 200, json!({"name":"unit"})),
             ("/field", 200, field()),
             ("maxResults=1", 403, Value::Null),
@@ -1282,8 +1287,8 @@ mod tests {
             ("maxResults=1", 200, json!({"total":0,"issues":[]})),
         ])
         .await;
-        assert_eq!(client.check().await.err(), Some(Fault::Denied));
-        assert_eq!(client.check().await.unwrap().0.login, "unit");
+        assert_eq!(client.validate_connection(&cfg).await.err(), Some(Fault::Denied));
+        client.validate_connection(&cfg).await.unwrap();
         server.await.unwrap();
     }
     #[tokio::test]

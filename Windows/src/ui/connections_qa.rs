@@ -1,0 +1,1159 @@
+use super::*;
+#[test]
+fn update22_menu() {
+    for (width, light, compact) in [(1060, false, false), (720, true, true)] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.state.chat.dm_scope = "fixture".into();
+        a.dock.cfg.mm = true;
+        a.dock.cfg.strip = if compact { 2 } else { 0 };
+        a.dock.page = Page::Mattermost;
+        a.light = light;
+        a.upgrade.fixture();
+        let rect = |id: &str| ctx.data(|d| d.get_temp::<Rect>(Id::new(id)));
+        if let Some(dir) = std::env::var_os("MF_SHOT_DIR") {
+            capture(
+                &ctx,
+                &dir,
+                format!("update-{width}.png"),
+                width,
+                light,
+                |ctx| a.surface(ctx),
+            );
+        } else {
+            for i in 0..8 {
+                let mut events = vec![];
+                if i == 2 || i == 3 {
+                    let pos = rect("qa_upgrade").unwrap().center();
+                    events.push(Event::PointerMoved(pos));
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed: i == 2,
+                        modifiers: Default::default(),
+                    });
+                }
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(place(0., 0., width as f32, 715.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        IS_LIGHT.set(light);
+                        palette(ctx, light);
+                        a.surface(ctx)
+                    },
+                );
+            }
+        }
+        let install = rect("qa_upgrade_install").expect("install button");
+        let manual = rect("qa_upgrade_github").expect("GitHub button");
+        assert!(
+            manual.top() > install.bottom()
+                && install.left() >= 0.
+                && manual.right() <= width as f32,
+            "{install:?} {manual:?}"
+        );
+    }
+}
+#[test]
+fn connections_snapshot() {
+    let Some(folder) = std::env::var_os("MF_SHOT_DIR") else {
+        return;
+    };
+    for (section, width, light) in [
+        (0, 1090, false),
+        (6, 920, false),
+        (6, 525, true),
+        (7, 880, true),
+    ] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.state.chat.dm_scope = "fixture".into();
+        a.state.chat.me.id = "x".repeat(26);
+        a.state.chat.me.username = "demo".into();
+        a.dock.cfg.mm = true;
+        a.dock.page = Page::Settings;
+        a.dock.settings_section = section;
+        capture(
+            &ctx,
+            &folder,
+            format!("connections-{section}-{width}.png"),
+            width,
+            light,
+            |ctx| a.service_settings(ctx),
+        );
+    }
+}
+
+#[test]
+fn sidebar22_preview_and_room_headers() {
+    let folder = std::env::var_os("MF_SHOT_DIR");
+    for (kind, topic, light, classic) in [
+        ("G", "", false, false),
+        (
+            "O",
+            "[План проекта](https://example.invalid) · Обсуждение задач",
+            true,
+            false,
+        ),
+        ("P", "", true, true),
+    ] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.dock.cfg.classic_nav = classic;
+        a.light = light;
+        let c = &mut a.state.chat;
+        c.dm_scope = "fixture".into();
+        c.me.id = "x".repeat(26);
+        c.me.username = "demo".into();
+        c.online = true;
+        c.team = "z".repeat(26);
+        let now = jiff::Timestamp::now().as_millisecond();
+        for (i, (label, message)) in [
+            ("Анна", "Хорошо, спасибо!"),
+            ("Никита", "Пришлю вечером"),
+            ("Мария", "Завтра в 10:00"),
+            ("Команда проекта", "Встреча в пятницу"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = char::from(b'a' + i as u8).to_string().repeat(26);
+            let uid = char::from(b'f' + i as u8).to_string().repeat(26);
+            let who = User {
+                id: uid.clone(),
+                username: format!("demo{i}"),
+                first_name: if i == 3 { "Лев" } else { label }.into(),
+                ..Default::default()
+            };
+            c.users.insert(uid.clone(), who);
+            let own = i < 2;
+            let at = now - i as i64 * 60_000;
+            let mut p = Post {
+                id: char::from(b'p' + i as u8).to_string().repeat(26),
+                channel_id: id.clone(),
+                message: message.into(),
+                user_id: if own { c.me.id.clone() } else { uid.clone() },
+                create_at: at,
+                ..Default::default()
+            };
+            if i == 0 {
+                p.metadata = Some(Metadata {
+                    acknowledgements: Some(vec![matterflow::peer_progress::Ack {
+                        user_id: uid.clone(),
+                        post_id: p.id.clone(),
+                        channel_id: id.clone(),
+                        acknowledged_at: at,
+                    }]),
+                    ..Default::default()
+                })
+            }
+            c.channels.push(Channel {
+                id: id.clone(),
+                kind: if i < 3 { "D" } else { kind }.into(),
+                name: format!("{}__{}", c.me.id, uid),
+                display_name: label.into(),
+                team_id: c.team.clone(),
+                header: if i == 3 { topic } else { "" }.into(),
+                last_post_at: at,
+                last_root_post_at: at,
+                ..Default::default()
+            });
+            c.members.insert(
+                id.clone(),
+                Membership {
+                    channel_id: id.clone(),
+                    ..Default::default()
+                },
+            );
+            c.extra.snippets.insert(id.clone(), p.clone());
+            if i == 3 {
+                c.room_stats
+                    .insert(id.clone(), (4, Some(0), std::time::Instant::now()));
+                c.current = id;
+                c.feed.page(vec![p]);
+            }
+        }
+        let mut draw = |ctx: &Context| a.workspace(ctx);
+        if let Some(dir) = &folder {
+            capture(
+                &ctx,
+                dir,
+                format!("chats-{kind}.png"),
+                1050,
+                light,
+                &mut draw,
+            );
+        }
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(place(0., 0., 1050., 715.)),
+                ..Default::default()
+            },
+            |ctx| draw(ctx),
+        );
+        let has = |value: &str| {
+            out.shapes
+                .iter()
+                .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains(value)))
+        };
+        assert!(!has("На связи") && !has("Connected"));
+        assert!(has("Команда проекта"));
+        if !topic.is_empty() {
+            assert!(has("План проекта"))
+        }
+    }
+}
+
+#[test]
+fn events22_second_express_form() {
+    for width in [520., 1090.] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.dock.page = Page::Settings;
+        a.dock.webs.get_mut(&Page::Express).unwrap().root.clear();
+        let draw = |a: &mut App, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(place(0., 0., width, 715.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| a.service_settings(ctx),
+            );
+        };
+        let click = |a: &mut App, key: &'static str| {
+            for _ in 0..3 {
+                draw(a, vec![])
+            }
+            let pos = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new(key)))
+                .unwrap_or_else(|| panic!("{key}"))
+                .center();
+            assert!(pos.y < 715. && pos.x < width, "{key} {pos:?}");
+            for pressed in [true, false] {
+                draw(
+                    a,
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                )
+            }
+        };
+        click(&mut a, "qa_add_service");
+        click(&mut a, "qa_create_web");
+        assert!(a.dock.adding);
+        assert_eq!(a.dock.edit.as_ref().unwrap().name, "eXpress 2");
+        click(&mut a, "qa_save_instance");
+        assert_eq!(a.dock.cfg.accounts.len(), 2, "{width} {:?}", a.dock.error);
+        assert_ne!(a.dock.cfg.accounts[0].id, a.dock.cfg.accounts[1].id);
+    }
+    if let Some(dir) = std::env::var_os("MF_SHOT_DIR") {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.dock.page = Page::Settings;
+        a.dock.settings_section = 1;
+        a.dock.details = true;
+        a.dock.adding = true;
+        let mut draft = Account::fresh(true);
+        draft.name = a.dock.next_express_name();
+        a.dock.edit = Some(draft);
+        capture(&ctx, &dir, "express.png".into(), 1090, false, |ctx| {
+            a.service_settings(ctx)
+        });
+    }
+}
+
+#[test]
+fn events22_selected_check_tooltip() {
+    for (light, graphite) in [(false, false), (true, false), (false, true)] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.light = light;
+        a.dock.cfg.graphite = graphite;
+        graphite::replace(graphite.then_some(5));
+        let c = &mut a.state.chat;
+        c.dm_scope = "fixture".into();
+        c.me.id = "x".repeat(26);
+        c.me.username = "demo".into();
+        c.team = "z".repeat(26);
+        c.online = true;
+        let id = "d".repeat(26);
+        let uid = "u".repeat(26);
+        let now = jiff::Timestamp::now().as_millisecond();
+        c.users.insert(
+            uid.clone(),
+            User {
+                id: uid.clone(),
+                username: "demo2".into(),
+                first_name: "Собеседник".into(),
+                ..Default::default()
+            },
+        );
+        let mut p = Post {
+            id: "p".repeat(26),
+            user_id: c.me.id.clone(),
+            channel_id: id.clone(),
+            message: "До встречи!".into(),
+            create_at: now,
+            ..Default::default()
+        };
+        p.metadata = Some(Metadata {
+            acknowledgements: Some(vec![matterflow::peer_progress::Ack {
+                user_id: uid.clone(),
+                post_id: p.id.clone(),
+                channel_id: id.clone(),
+                acknowledged_at: now,
+            }]),
+            ..Default::default()
+        });
+        c.channels.push(Channel {
+            id: id.clone(),
+            kind: "D".into(),
+            name: format!("{}__{}", c.me.id, uid),
+            team_id: c.team.clone(),
+            last_post_at: now,
+            last_root_post_at: now,
+            ..Default::default()
+        });
+        c.members.insert(
+            id.clone(),
+            Membership {
+                channel_id: id.clone(),
+                ..Default::default()
+            },
+        );
+        c.current = id;
+        c.feed.page(vec![p]);
+        if let Some(dir) = std::env::var_os("MF_SHOT_DIR") {
+            capture(
+                &ctx,
+                &dir,
+                format!(
+                    "ticks-{}.png",
+                    if graphite {
+                        "graphite"
+                    } else if light {
+                        "light"
+                    } else {
+                        "dark"
+                    }
+                ),
+                980,
+                light,
+                |ctx| a.workspace(ctx),
+            );
+        }
+        let mut found = false;
+        for i in 0..8 {
+            let at = ctx
+                .data(|d| d.get_temp::<Rect>(Id::new("qa_read_mark")))
+                .map(|r| r.center());
+            let out = ctx.run(
+                RawInput {
+                    time: Some(10. + i as f64),
+                    events: at
+                        .filter(|_| i == 1)
+                        .map_or_else(Vec::new, |p| vec![Event::PointerMoved(p)]),
+                    screen_rect: Some(place(0., 0., 980., 715.)),
+                    ..Default::default()
+                },
+                |ctx| a.workspace(ctx),
+            );
+            for shape in out.shapes {
+                if let Shape::Text(t) = shape.shape
+                    && t.galley.text() == "Прочитано"
+                {
+                    let pos = at.unwrap();
+                    assert!(
+                        (pos.x - t.pos.x).abs() < 95. && (pos.y - t.pos.y).abs() < 46.,
+                        "{pos:?} {:?}",
+                        t.pos
+                    );
+                    found = true;
+                }
+            }
+        }
+        graphite::replace(None);
+        assert!(found, "no tooltip");
+    }
+}
+#[test]
+fn graphite22_preview() {
+    let Some(dir) = std::env::var_os("MF_SHOT_DIR") else {
+        return;
+    };
+    let overlay=std::env::var_os("MF_QA_OVERLAY").is_some();
+    for (name, page, tone, classic, width) in [
+        ("graphite", 0, Some(5), false, 1100),
+        ("graphite-settings", 2, Some(5), false, 990),
+        ("graphite-wallpaper", 13, Some(2), false, 940),
+        ("wallpaper-classic", 0, None, true, 970),
+    ] {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        let base=if overlay{"https://127.0.0.1:1"}else{"http://127.0.0.1:1"};
+        a.state.api = Some(matterflow::api::Api::new(base).unwrap());
+        a.state.foreground = false;
+        a.dock.cfg.graphite = tone.is_some();
+        a.dock.cfg.graphite_tone = tone.unwrap_or(5);
+        a.dock.cfg.classic = classic;
+        let c = &mut a.state.chat;
+        c.dm_scope = "fixture".into();
+        c.me.id = "x".repeat(26);
+        if overlay {c.dm_scope=crate::controller::conversation::scope(base,&c.me.id);}
+        c.me.username = "demo".into();
+        c.me.first_name = "Демо".into();
+        c.users.insert(c.me.id.clone(), c.me.clone());
+        c.online = true;
+        c.team = "z".repeat(26);
+        let now = jiff::Timestamp::now().as_millisecond();
+        for (i, title) in ["Дизайн", "Новости", "Разработка", "Обсуждения"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = char::from(b'a' + i as u8).to_string().repeat(26);
+            let uid = char::from(b'h' + i as u8).to_string().repeat(26);
+            c.users.insert(
+                uid.clone(),
+                User {
+                    id: uid.clone(),
+                    username: format!("demo{i}"),
+                    first_name: "Вера".into(),
+                    ..Default::default()
+                },
+            );
+            let last = now - i as i64 * 600000;
+            c.channels.push(Channel {
+                id: id.clone(),
+                kind: "O".into(),
+                team_id: c.team.clone(),
+                name: format!("channel{i}"),
+                display_name: title.into(),
+                last_post_at: last,
+                last_root_post_at: last,
+                ..Default::default()
+            });
+            c.members.insert(
+                id.clone(),
+                Membership {
+                    channel_id: id.clone(),
+                    ..Default::default()
+                },
+            );
+            let mut messages = vec![];
+            for (j, text) in [
+                "Посмотрим макеты вместе?",
+                "Да, во сколько встречаемся?",
+                "Предлагаю в 11:00. [План встречи](https://example.invalid/plan)",
+                "Договорились!",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                messages.push(Post {
+                    id: char::from(b'p' + (i * 4 + j) as u8).to_string().repeat(26),
+                    user_id: if j % 2 == 0 {
+                        uid.clone()
+                    } else {
+                        c.me.id.clone()
+                    },
+                    channel_id: id.clone(),
+                    message: text.into(),
+                    create_at: last - (3 - j) as i64 * 60000,
+                    ..Default::default()
+                });
+            }
+            c.extra.snippets.insert(id.clone(), messages[3 - i].clone());
+            if i == 0 {
+                c.current = id;
+                c.feed.page(messages);
+            }
+        }
+        if page != 0 {
+            c.panel = Panel::Settings;
+            a.settings_page = page;
+        }
+        let key = wallpaper::scope(&a.state, false);
+        if !overlay {a.dock.cfg.wallpapers.insert(key,serde_json::from_value(serde_json::json!({"fill":"Gradient","pattern":4,"start":[33,26,40],"end":[30,27,48],"manual":true,"opacity":17,"scale":90,"shade":20,"photo":null})).unwrap());
+        }
+        graphite::replace(tone);
+        capture(&ctx, &dir, format!("{name}.png"), width, false, |ctx| {
+            a.workspace(ctx);
+            if overlay {std::thread::sleep(std::time::Duration::from_millis(115));}
+            if page != 0 {
+                a.preferences(ctx);
+            }
+        });
+        if overlay && page==13 {assert!(ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_local_mask"))).is_some());}
+        graphite::replace(None);
+    }
+}
+
+#[test]
+#[ignore="renders an offline sequence into MF_SHOT_DIR"]
+fn motion22_preview(){
+    use std::time::Instant;
+    let ctx=Context::default();
+    let mut a=App::new(&ctx,false);
+    let c=&mut a.state.chat;
+    c.current="a".repeat(26);
+    c.me.id="m".repeat(26);
+    c.dm_scope="fixture".into();
+    c.online=true;
+    let uid="u".repeat(26);
+    c.users.insert(uid.clone(),User{id:uid.clone(),username:"demo".into(),first_name:"Вера".into(),..Default::default()});
+    c.channels.push(Channel{id:c.current.clone(),kind:"O".into(),display_name:"Дизайн".into(),..Default::default()});
+    let now=jiff::Timestamp::now().as_millisecond();
+    let ch=c.current.clone();
+    let item=|n:i64,author:&str,msg:&str|Post{id:format!("p{n}"),channel_id:ch.clone(),user_id:author.to_owned(),message:msg.into(),create_at:now+n*1000,..Default::default()};
+    c.feed.upsert(item(1,&uid,"Когда можем посмотреть макеты?"));
+    let me=c.me.id.clone();
+    c.feed.upsert(item(2,&me,"В первой половине дня. А тебе когда удобно?"));
+    c.feed.upsert(item(3,&uid,"У меня свободно с одиннадцати до двенадцати."));
+    let long="Тогда давай в одиннадцать. Покажу обновлённый макет и расскажу, как устроена навигация.";
+    let mut frame=0u32;
+    let dir=std::env::var_os("MF_SHOT_DIR").unwrap();
+    capture(&ctx,&dir,"motion22".into(),640,false,|ctx|{
+        let i=(ctx.input(|v|v.time)*30.).round() as u32;
+        ctx.style_mut(|s|s.animation_time=0.125);
+        if i!=frame {
+            frame=i;
+            let c=&mut a.state.chat;
+            if i==3{*c.drafts.text(&ch)="Тогда давай в одиннадцать.".into();}
+            if i==16{*c.drafts.text(&ch)=long.into();}
+            if i==29{c.drafts.text(&ch).push_str("\nСсылку на встречу отправлю чуть позже.");}
+            if i==43 {
+                let text=std::mem::take(c.drafts.text(&ch));
+                let mut p=item(4,&me,&text);
+                p.pending_post_id="sent".into();
+                c.outbox.insert(ch.clone(),crate::controller::Pending{key:"sent".into(),started:Instant::now(),file:None,quote:None,wire:text.clone(),text,root:String::new(),state:crate::controller::Delivery::Sending});
+                a.state.qa_post(&p,true);
+                assert!(a.state.chat.arrival_motion[0].is_some());
+            }
+            if (59..=78).contains(&i){a.state.chat.extra.typing.insert(uid.clone(),(Instant::now()-Duration::from_secs_f32((i-59) as f32/30.),String::new()));}
+            if i==78 {
+                a.state.qa_post(&item(5,&uid,"Отлично, до встречи!"),false);
+                assert_eq!(a.state.chat.arrival_motion[0].as_ref().unwrap().0,"p5");
+            }
+        }
+        if let Some((id,t))=&mut a.state.chat.arrival_motion[0] {
+            *t=Instant::now()-Duration::from_secs_f32((i-if id=="p4"{43}else{78})as f32/30.);
+        }
+        a.composer(ctx);
+        CentralPanel::default().show(ctx,|ui|a.feed(ui));
+    });
+}
+#[test]
+#[ignore="uses an isolated Windows decoder, synthetic video and HTTP loopback"]
+fn cover22_card(){
+    use std::{io::{Read,Write},net::TcpListener};
+    let dir=std::env::var_os("MF_SHOT_DIR").unwrap();
+    let data=std::fs::read(std::path::Path::new(&std::env::var_os("MF_VIDEO_QA").unwrap()).join("poster4k.mp4")).unwrap();
+    let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+    let base=format!("http://{}",listener.local_addr().unwrap());
+    let ctx=Context::default();
+    let mut a=App::new(&ctx,false);
+    a.state.api=Some(matterflow::api::Api::new(&base).unwrap());
+    let c=&mut a.state.chat;
+    c.current="a".repeat(26);
+    c.me.id="m".repeat(26);
+    c.dm_scope="fixture".into();
+    c.channels.push(Channel{id:c.current.clone(),kind:"O".into(),..Default::default()});
+    let id="f".repeat(26);
+    let clip=FileInfo{id:id.clone(),size:data.len() as i64,name:"Цветовые полосы 4K.mp4".into(),mime_type:"video/mp4".into(),..Default::default()};
+    c.feed.upsert(Post{id:"p1".into(),channel_id:c.current.clone(),user_id:c.me.id.clone(),create_at:jiff::Timestamp::now().as_millisecond(),message:"Проверка цвета".into(),metadata:Some(Metadata{files:Some(vec![clip]),..Default::default()}),..Default::default()});
+    let job=std::thread::spawn(move||{
+        listener.set_nonblocking(true).unwrap();
+        let start=std::time::Instant::now();
+        let mut sent=false;
+        while start.elapsed()<Duration::from_secs(3){
+            let Ok((mut client,_))=listener.accept()else{std::thread::sleep(Duration::from_millis(10));continue};
+            client.set_nonblocking(false).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buf=[0;4096];let n=client.read(&mut buf).unwrap();
+            let req=String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /api/v4/files/ffff")&&!sent);
+            assert!(start.elapsed()>=Duration::from_millis(200));
+            write!(client,"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
+            client.write_all(&data).unwrap();
+            sent=true;
+        }
+        assert!(sent);
+    });
+    capture(&ctx,&dir,"cover22.png".into(),640,false,|ctx|{
+        a.media.poll(ctx,&a.state);
+        a.composer(ctx);
+        CentralPanel::default().show(ctx,|ui|a.feed(ui));
+        assert!(a.media.movie.is_none());
+        std::thread::sleep(Duration::from_millis(55));
+    });
+    job.join().unwrap();
+    assert!(a.media.has_cover(&id));
+    a.state.chat.extra.generation+=1;
+    a.media.poll(&ctx,&a.state);
+    assert!(!a.media.has_cover(&id));
+}
+#[test]
+#[ignore = "renders synthetic scroll navigation to MF_SHOT_DIR"]
+fn scroll22_preview() {
+    use std::time::Instant;
+    let ctx = Context::default();
+    let mut a = App::new(&ctx, false);
+    a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+    a.state.foreground = false;
+    let c = &mut a.state.chat;
+    c.dm_scope = "fixture".into();
+    c.me.id = "x".repeat(26);
+    c.me.username = "demo".into();
+    c.me.first_name = "Лев".into();
+    c.users.insert(c.me.id.clone(), c.me.clone());
+    c.online = true;
+    c.team = "z".repeat(26);
+    let uid = "h".repeat(26);
+    c.users.insert(
+        uid.clone(),
+        User {
+            id: uid.clone(),
+            username: "vera".into(),
+            first_name: "Вера".into(),
+            ..Default::default()
+        },
+    );
+    let now = jiff::Timestamp::now().as_millisecond();
+    for (i, (title, preview)) in [
+        ("Дизайн", "Когда покажем макеты?"),
+        ("Объявления", "В пятницу встречаемся в студии"),
+        ("Фотографии", "Выложила снимки"),
+        ("Книжный клуб", "Кто что читает?"),
+        ("Идеи", "У меня есть предложение"),
+        ("Спорт", "Сбор в девять у входа"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = char::from(b'a' + i as u8).to_string().repeat(26);
+        let at = now - i as i64 * 600000;
+        let unread = if i == 1 || i == 4 { 2 } else { 0 };
+        c.channels.push(Channel {
+            id: id.clone(),
+            kind: "O".into(),
+            team_id: c.team.clone(),
+            name: format!("room{i}"),
+            display_name: title.into(),
+            last_post_at: at,
+            last_root_post_at: at,
+            total_msg_count: unread,
+            total_msg_count_root: unread,
+            ..Default::default()
+        });
+        c.members.insert(
+            id.clone(),
+            Membership {
+                channel_id: id.clone(),
+                ..Default::default()
+            },
+        );
+        c.extra.snippets.insert(
+            id.clone(),
+            Post {
+                id: format!("demo{i}"),
+                channel_id: id.clone(),
+                user_id: uid.clone(),
+                message: preview.into(),
+                create_at: at,
+                ..Default::default()
+            },
+        );
+        if i == 0 {
+            c.current = id;
+        }
+    }
+    let ch = c.current.clone();
+    let me = c.me.id.clone();
+    let mut rows = Vec::new();
+    for (j, text) in [
+        "Доброе утро!",
+        "Привет! Как идёт работа?",
+        "Я закончила первый вариант.",
+        "Хочешь посмотреть?",
+        "Да, давай.",
+        "На первом экране будет вся коллекция.",
+        "А что дальше?",
+        "Затем откроется подборка.",
+        "Есть фотографии для обложки?",
+        "Да, прислала вчера.",
+        "Нашла, спасибо!",
+        "Как тебе вариант с морем?",
+        "Мне нравится, очень спокойно.",
+        "Можно добавить немного света.",
+        "Отличная идея.",
+        "Посмотри ещё на шрифт заголовка.",
+        "Я бы немного уменьшил его.",
+        "Попробую. А как тебе цвет?",
+        "Хорошо сочетается с фотографией.",
+        "@demo посмотри на второй разворот",
+        "Мне нравится композиция.",
+        "Добавить туда ещё один кадр?",
+        "Думаю, достаточно одного.",
+        "Хорошо, оставлю так.",
+        "Покажем команде?",
+        "Да, в первой половине дня.",
+        "Завтра все будут на месте.",
+        "Тогда договорились!",
+        "Я подготовлю презентацию.",
+        "Когда покажем макеты?",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(Post {
+            id: format!("p{j}"),
+            channel_id: ch.clone(),
+            user_id: if j % 2 == 1 || j == 28 {
+                uid.clone()
+            } else {
+                me.clone()
+            },
+            message: text.into(),
+            create_at: now - (29 - j as i64) * 60_000,
+            ..Default::default()
+        });
+    }
+    for (room, texts) in [
+        (
+            "c",
+            [
+                "Привет! Нашла кадры из поездки.",
+                "Сколько снимков получилось?",
+                "Восемь. Добавила несколько панорам.",
+                "Здорово!",
+                "Выложила снимки",
+            ],
+        ),
+        (
+            "f",
+            [
+                "Завтра на пробежку?",
+                "Обязательно!",
+                "Как насчёт парка?",
+                "Отличный маршрут.",
+                "Сбор в девять у входа",
+            ],
+        ),
+    ] {
+        let id = room.repeat(26);
+        let page = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Post {
+                id: format!("{room}{i}"),
+                channel_id: id.clone(),
+                create_at: now - (5 - i as i64) * 60_000,
+                user_id: if i % 2 == 0 { uid.clone() } else { me.clone() },
+                message: text.into(),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        c.extra.cache.entry(id).or_default().page(page);
+    }
+    c.navigator.qa_targets(&rows[10], &rows[19]);
+    c.feed.page(rows);
+    let dir = std::env::var_os("MF_SHOT_DIR").unwrap();
+    let mut prev = 0;
+    capture(&ctx, &dir, "scroll22".into(), 1000, false, |ctx| {
+        let i = (ctx.input(|v| v.time) * 30.).round() as u32;
+        ctx.style_mut(|s| s.animation_time = 0.125);
+        if i != prev {
+            prev = i;
+            let c = &mut a.state.chat;
+            if i >= 165 {
+                let name = if i < 190 {
+                    "room2"
+                } else if i < 215 {
+                    "room5"
+                } else {
+                    "room0"
+                };
+                ctx.data_mut(|d| d.insert_temp(Id::new("qa_name"), name.to_owned()));
+                c.loading = false;
+            }
+            if i == 85 {
+                *c.drafts.text(&ch) = "Давай в одиннадцать!".into();
+            }
+            if i == 98 {
+                let text = std::mem::take(c.drafts.text(&ch));
+                let p = Post {
+                    id: "p30".into(),
+                    channel_id: ch.clone(),
+                    user_id: me.clone(),
+                    message: text.clone(),
+                    create_at: now + 1000,
+                    pending_post_id: "sent".into(),
+                    ..Default::default()
+                };
+                c.outbox.insert(
+                    ch.clone(),
+                    crate::controller::Pending {
+                        key: "sent".into(),
+                        started: Instant::now(),
+                        file: None,
+                        quote: None,
+                        wire: text.clone(),
+                        text,
+                        root: String::new(),
+                        state: crate::controller::Delivery::Sending,
+                    },
+                );
+                a.state.qa_post(&p, true);
+            }
+        }
+        a.workspace(ctx);
+        if matches!(i, 180 | 205 | 230) {
+            assert_eq!(
+                a.state.chat.current,
+                match i {
+                    180 => "c",
+                    205 => "f",
+                    _ => "a",
+                }
+                .repeat(26)
+            );
+        }
+    });
+}
+#[test]
+#[ignore = "render synthetic delayed history to MF_SHOT_DIR"]
+fn loading22_preview() {
+    let dir = std::env::var_os("MF_SHOT_DIR").unwrap();
+    let ctx = Context::default();
+    let mut a = App::new(&ctx, false);
+    a.state.api = Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+    a.state.foreground = false;
+    let c = &mut a.state.chat;
+    c.dm_scope = "fixture".into();
+    c.me.id = "m".repeat(26);
+    c.me.first_name = "Лев".into();
+    c.users.insert(c.me.id.clone(), c.me.clone());
+    c.team = "z".repeat(26);
+    c.online = true;
+    let uid = "v".repeat(26);
+    c.users.insert(
+        uid.clone(),
+        User {
+            id: uid.clone(),
+            username: "demo".into(),
+            first_name: "Вера".into(),
+            ..Default::default()
+        },
+    );
+    let now = jiff::Timestamp::now().as_millisecond();
+    for (i, (title, preview)) in [
+        ("Дизайн", "Начнём в одиннадцать"),
+        ("Библиотека", "Спасибо за подборку!"),
+        ("Тренировки", "Увидимся в парке"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = char::from(b'a' + i as u8).to_string().repeat(26);
+        let at = now - i as i64 * 600000;
+        c.channels.push(Channel {
+            id: id.clone(),
+            kind: "O".into(),
+            team_id: c.team.clone(),
+            name: format!("room{i}"),
+            display_name: title.into(),
+            last_post_at: at,
+            last_root_post_at: at,
+            ..Default::default()
+        });
+        c.members.insert(
+            id.clone(),
+            Membership {
+                channel_id: id.clone(),
+                ..Default::default()
+            },
+        );
+        c.extra.snippets.insert(
+            id.clone(),
+            Post {
+                id: format!("snippet{i}"),
+                channel_id: id.clone(),
+                user_id: uid.clone(),
+                message: preview.into(),
+                create_at: at,
+                ..Default::default()
+            },
+        );
+        if i == 0 {
+            c.current = id;
+        }
+    }
+    c.loading = true;
+    c.just_opened = true;
+    capture(&ctx, &dir, "loading22".into(), 940, false, |ctx| {
+        let i = (ctx.input(|v| v.time) * 30.).round() as u32;
+        ctx.style_mut(|s| s.animation_time = 0.125);
+        let c = &mut a.state.chat;
+        if i >= 49 && c.loading {
+            c.loading = false;
+            let messages = [
+                "Доброе утро!",
+                "Привет! Макеты готовы?",
+                "Да, я выбрала обложку с морем.",
+                "Отлично, покажем команде?",
+                "Можно собраться завтра утром.",
+                "Я свободен до двенадцати.",
+                "Начнём в одиннадцать",
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Post {
+                id: format!("p{i}"),
+                channel_id: c.current.clone(),
+                user_id: if i % 2 == 0 {
+                    uid.clone()
+                } else {
+                    c.me.id.clone()
+                },
+                message: text.into(),
+                create_at: now - (6 - i as i64) * 60_000,
+                ..Default::default()
+            })
+            .collect();
+            c.feed.page(messages);
+        }
+        a.workspace(ctx);
+    });
+}
+#[test]
+#[ignore = "render synthetic formatting and selection frames"]
+fn formatting22_preview() {
+    let dir = std::env::var_os("MF_SHOT_DIR").unwrap();
+    let ctx = Context::default();
+    let mut a = App::new(&ctx, false);
+    let c = &mut a.state.chat;
+    c.dm_scope = "fixture".into();
+    c.me.id = "m".repeat(26);
+    c.me.first_name = "Лев".into();
+    c.users.insert(c.me.id.clone(), c.me.clone());
+    c.current = "a".repeat(26);
+    c.online = true;
+    c.channels.push(Channel {
+        id: c.current.clone(),
+        kind: "O".into(),
+        display_name: "Дизайн".into(),
+        ..Default::default()
+    });
+    let uid = "v".repeat(26);
+    c.users.insert(
+        uid.clone(),
+        User {
+            id: uid.clone(),
+            username: "demo".into(),
+            first_name: "Вера".into(),
+            ..Default::default()
+        },
+    );
+    let now = jiff::Timestamp::now().as_millisecond();
+    let rows = [
+        "Посмотрим макеты вместе?",
+        "Конечно. Во сколько?",
+        "В одиннадцать удобно?",
+        "Да, пришлю повестку встречи.",
+        "Здорово, спасибо!",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, text)| Post {
+        id: format!("p{i}"),
+        channel_id: c.current.clone(),
+        user_id: if i % 2 == 0 {
+            uid.clone()
+        } else {
+            c.me.id.clone()
+        },
+        message: text.into(),
+        create_at: now - (5 - i as i64) * 60_000,
+        ..Default::default()
+    })
+    .collect();
+    c.feed.page(rows);
+    let ch = c.current.clone();
+    let id = Id::new(("compose", &c.dm_scope, &ch));
+    *c.drafts.text(&ch) = "План встречи".into();
+    capture(&ctx, &dir, "aa22".into(), 610, false, |ctx| {
+        let i = (ctx.input(|v| v.time) * 30.).round() as u32;
+        ctx.style_mut(|s| s.animation_time = 0.125);
+        if matches!(i, 10 | 32 | 63) {
+            ctx.data_mut(|d| d.insert_temp(id.with("format"), i != 32));
+        }
+        if i == 42 {
+            *a.state.chat.drafts.text(&ch) =
+                "План встречи\nОбсуждение макетов\nВопросы команды".into();
+        }
+        if i == 51 {
+            let mut state = TextEdit::load_state(ctx, id).unwrap();
+            let n = a.state.chat.drafts.get(&ch).chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(n),
+                )));
+            state.store(ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        a.composer(ctx);
+        CentralPanel::default().show(ctx, |ui| a.feed(ui));
+    });
+}
+fn capture(
+    ctx: &Context,
+    folder: &std::ffi::OsStr,
+    filename: String,
+    width: u32,
+    light: bool,
+    mut draw: impl FnMut(&Context),
+) {
+    use eframe::egui::{ImageData, epaint::Primitive};
+    let mut tex = std::collections::HashMap::<TextureId, ColorImage>::new();
+    let mut repeat = std::collections::HashSet::new();
+    let menu = filename.starts_with("update-");
+    let scroll=filename=="scroll22";
+    let loading=filename=="loading22";
+    let aa=filename=="aa22";
+    let motion=filename=="motion22" || scroll || loading || aa;
+    let frames = if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
+    for i in 0..frames {
+        let hover = filename.starts_with("ticks-");
+        let at = ctx.data(|d| d.get_temp::<Rect>(Id::new("qa_read_mark")));
+        let out = ctx.run(
+            RawInput {
+                time: (hover || menu || motion).then_some(i as f64 * if motion {1./30.} else if menu {0.05} else {1.0}),
+                events: if scroll {
+                [(12,"qa_missed"),(40,"qa_latest"),(68,"qa_mention"),(125,"qa_unread"),(148,"qa_all"),(171,"qa_channel"),(196,"qa_channel"),(221,"qa_channel")].into_iter().find(|(n,_)|i==*n||i==n+1).map(|(n,key)|{
+                    let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new(key))).expect(key).center();
+                    vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,pressed:i==n,modifiers:Default::default()}]
+                }).unwrap_or_else(||vec![Event::PointerGone])
+            } else if menu && (i == 2 || i == 3) {
+                    let pos = ctx
+                        .data(|d| d.get_temp::<Rect>(Id::new("qa_upgrade")))
+                        .unwrap()
+                        .center();
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: i == 2,
+                            modifiers: Default::default(),
+                        },
+                    ]
+                } else {
+                    at.filter(|_| hover && i == 1)
+                        .map_or_else(Vec::new, |r| vec![Event::PointerMoved(r.center())])
+                },
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 715.))),
+                ..Default::default()
+            },
+            |ctx| {
+                IS_LIGHT.set(light);
+                palette(ctx, light);
+                draw(ctx)
+            },
+        );
+        for (id, delta) in out.textures_delta.set {
+            if delta.options.wrap_mode == TextureWrapMode::Repeat {
+                repeat.insert(id);
+            }
+            let ImageData::Color(im) = delta.image;
+            if let Some([x, y]) = delta.pos {
+                let d = tex.get_mut(&id).unwrap();
+                for j in 0..im.size[1] {
+                    for k in 0..im.size[0] {
+                        d[(x + k, y + j)] = im[(k, j)]
+                    }
+                }
+            } else {
+                tex.insert(id, (*im).clone());
+            }
+        }
+        if aa && matches!(i,2..=9|18..=31|39..=41|49..=50|53..=62|71..=90) || loading && matches!(i,2..=4|58..=77) || scroll && matches!(i,2..=11|25..=39|53..=67|81..=84|87..=97|111..=124|134..=147|157..=170|180..=195|205..=220|230..=245) || !aa && !loading && !scroll && motion && matches!(i,1..=2|4..=15|22..=28|35..=42|51..=58|60..=77|86..=97){
+            std::fs::copy(std::path::Path::new(folder).join(format!("frame-{:03}.png",i-1)),std::path::Path::new(folder).join(format!("frame-{i:03}.png"))).unwrap();
+            continue;
+        }
+        if !motion && i != frames - 1 {
+            continue;
+        }
+        let mut img = image::RgbImage::new(width, 715);
+        for p in ctx.tessellate(out.shapes, 1.) {
+            let Primitive::Mesh(m) = p.primitive else {
+                continue;
+            };
+            let Some(t) = tex.get(&m.texture_id) else {
+                continue;
+            };
+            for vs in m.indices.chunks_exact(3) {
+                let [a, b, c] = [vs[0], vs[1], vs[2]].map(|x| m.vertices[x as usize]);
+                let u = b.pos - a.pos;
+                let v = c.pos - a.pos;
+                let det = u.x * v.y - u.y * v.x;
+                if det.abs() < 0.00001 {
+                    continue;
+                }
+                let r = Rect::from_two_pos(a.pos, b.pos)
+                    .union(Rect::from_min_max(c.pos, c.pos))
+                    .intersect(p.clip_rect)
+                    .intersect(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 715.)));
+                for y in r.min.y as u32..r.max.y.ceil() as u32 {
+                    for x in r.min.x as u32..r.max.x.ceil() as u32 {
+                        let z = pos2(x as f32 + 0.5, y as f32 + 0.5) - a.pos;
+                        let f = (z.x * v.y - z.y * v.x) / det;
+                        let g = (u.x * z.y - u.y * z.x) / det;
+                        let h = 1. - f - g;
+                        if f < 0. || g < 0. || h < 0. {
+                            continue;
+                        }
+                        let uv = a.uv.to_vec2() * h + b.uv.to_vec2() * f + c.uv.to_vec2() * g;
+                        let uv = if repeat.contains(&m.texture_id) {
+                            vec2(uv.x.rem_euclid(1.), uv.y.rem_euclid(1.))
+                        } else {
+                            uv
+                        };
+                        let tx = t.pixels[((uv.x * t.size[0] as f32) as usize).min(t.size[0] - 1)
+                            + ((uv.y * t.size[1] as f32) as usize).min(t.size[1] - 1) * t.size[0]]
+                            .to_array();
+                        let color = |k: usize| {
+                            (a.color.to_array()[k] as f32 * h
+                                + b.color.to_array()[k] as f32 * f
+                                + c.color.to_array()[k] as f32 * g)
+                                * tx[k] as f32
+                                / 255.
+                        };
+                        let px = img.get_pixel_mut(x, y);
+                        for k in 0..3 {
+                            px[k] = (color(k) + px[k] as f32 * (1. - color(3) / 255.)) as u8
+                        }
+                    }
+                }
+            }
+        }
+        let name=if motion{format!("frame-{i:03}.png")}else{filename.clone()};
+        img.save(std::path::Path::new(folder).join(name))
+            .unwrap();
+    }
+}

@@ -116,29 +116,29 @@ impl App {
  match g.step{
  0|1=>{
  if !web{
- let old=IS_LIGHT.replace(g.light);
- let top=ui.cursor().min;sample(ui,l,g.classic,g.flat,g.quotes);IS_LIGHT.set(old);
+ let old=IS_LIGHT.replace(g.light);let prior=graphite::replace(g.graphite.then_some(g.graphite_tone));
+ let top=ui.cursor().min;sample(ui,l,g.classic,g.flat,g.quotes);IS_LIGHT.set(old);graphite::replace(prior);
  let hit=ui.interact(Rect::from_min_size(top,vec2(ui.available_width(),118.)),ui.id().with("preview"),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
  qa_rect(ui,&self.state,"qa_guide_sample",hit.rect);
  if g.step==0{
- if hit.on_hover_text(t("Сменить тему примера","Switch preview theme")).clicked(){g.light=!g.light;}
+ if hit.on_hover_text(t("Сменить тему примера","Switch preview theme")).clicked(){g.light=!g.light;g.graphite=false;}
  }else if hit.on_hover_text(t("Переключить вид цитаты","Toggle quote preview")).clicked(){g.quotes=!g.quotes;}
  ui.add_space(5.);
  }
  if g.step==0{
- let mut dark=!g.light;kit::toggle(ui,&mut dark,t("Тёмная тема","Dark theme"));g.light=!dark;
+ graphite::picker(ui,&self.state,l,&mut g.light,&mut g.graphite,&mut g.graphite_tone);
  if !web{let mut bubbles=!g.classic;kit::toggle(ui,&mut bubbles,t("Пузырьки сообщений","Message bubbles"));g.classic=!bubbles;}
  kit::toggle(ui,&mut g.compact,t("Компактная панель сервисов","Compact service bar"));
  kit::toggle(ui,&mut g.animations,t("Анимации","Animations"));
  if web{ui.label(small(t("Вид переписки и уведомления задаются в eXpress.","Manage chats and notifications in eXpress.")));}
- else if active && self.dock.controller(&self.state,g.page).is_some_and(|s|{let k=wallpaper::scope(s,g.light);self.dock.cfg.wallpapers.contains_key(&k)||self.dock.cfg.local_overlays.contains_key(&k)}){
+ else if active && self.dock.controller(&self.state,g.page).is_some_and(|s|{[false,true].into_iter().any(|light|{let k=wallpaper::scope(s,light);self.dock.cfg.wallpapers.contains_key(&k)||self.dock.cfg.local_overlays.contains_key(&k)})}){
  kit::toggle(ui,&mut g.standard,t("Вернуть стандартный фон","Restore default wallpaper"));
  }else{ui.label(small(t("Фон переписки по умолчанию · зависит от темы","Default chat wallpaper follows the theme")));}
  }else{
  kit::toggle(ui,&mut g.flat,t("Личные чаты без обсуждений","Inline replies in direct chats"));
  kit::toggle(ui,&mut g.quotes,t("Ссылки на сообщения как цитаты","Message links as quotes"));
  kit::toggle(ui,&mut g.wheel,t("Масштаб фото колёсиком","Zoom photos with the wheel"));
- kit::toggle(ui,&mut g.joins,t("Скрывать вход и выход участников","Hide channel joins and leaves"));
+ event_setting(ui,&mut g.joins,&mut g.hide_events,l);
  kit::toggle(ui,&mut g.ctrl,t("Отправлять по Ctrl+Enter","Send with Ctrl+Enter"));
  }
  }

@@ -9,6 +9,7 @@ use std::{
 #[serde(default)]
 struct Options {
     off: bool,
+    preload: bool,
     last: u64,
     later: u64,
     skip: String,
@@ -21,7 +22,67 @@ type Job = (
     tokio::task::JoinHandle<()>,
     std::sync::mpsc::Receiver<ResultMsg>,
 );
+enum Progress {
+    Bytes(u64, u64),
+    Done(Result<updates::Ready, updates::Failure>),
+}
+#[derive(Default)]
+enum Transfer {
+    #[default]
+    Idle,
+    Loading(
+        tokio::task::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Progress>,
+        u64,
+        u64,
+    ),
+    Ready(updates::Ready),
+    Failed(updates::Failure),
+}
+impl Transfer {
+    fn stop(&mut self) {
+        if let Transfer::Loading(job, ..) = std::mem::take(self) {
+            job.abort()
+        }
+    }
+    fn percent(&self) -> Option<u64> {
+        if let Self::Loading(_, _, n, total) = self
+            && *total > 0
+        {
+            Some(100 * n / total)
+        } else {
+            None
+        }
+    }
+}
+fn busy(s: &Controller) -> bool {
+    s.form.busy
+        || !s.chat.outbox.is_empty()
+        || s.transfer.busy_update()
+        || s.relay.busy_update()
+        || [
+            "download",
+            "upload",
+            "submit",
+            "send",
+            "worksave",
+            "change",
+            "pick",
+            "clipboard",
+            "photo",
+            "schedule",
+        ]
+        .iter()
+        .any(|k| s.running(k))
+}
 pub(crate) struct Manager {
+    transfer: Transfer,
+    blocked: bool,
+    restart: bool,
+    installing: Option<std::process::Child>,
+    auto_attempt: Option<String>,
+    cleaned: bool,
+    rolled_back: bool,
     opts: Options,
     policy: Policy,
     enabled: bool,
@@ -55,6 +116,16 @@ impl Manager {
         };
         Self {
             opts,
+            transfer: Transfer::Idle,
+            blocked: false,
+            restart: false,
+            installing: None,
+            auto_attempt: None,
+            cleaned: false,
+            rolled_back: enabled
+                && std::env::args_os()
+                    .nth(1)
+                    .is_some_and(|s| s == "--update-failed"),
             policy,
             enabled,
             read_at: None,
@@ -84,7 +155,12 @@ impl Manager {
         self.status = 0;
     }
     fn start(&mut self, s: &Controller, ctx: &Context, manual: bool) {
-        if !self.enabled || self.job.is_some() || !self.policy.updates || !Policy::read().updates {
+        if matches!(self.transfer, Transfer::Loading(..) | Transfer::Ready(_))
+            || !self.enabled
+            || self.job.is_some()
+            || !self.policy.updates
+            || !Policy::read().updates
+        {
             return;
         }
         self.manual = manual;
@@ -130,6 +206,55 @@ impl Manager {
             }
         }
         ctx.request_repaint_after(Duration::from_secs(2));
+        if !self.cleaned {
+            self.cleaned = true;
+            s.rt.spawn(async {
+                tokio::time::sleep(Duration::from_secs(12)).await;
+                let _ = tokio::task::spawn_blocking(updates::cleanup).await;
+            });
+        }
+        if self.rolled_back {
+            let response = kit::modal("rollback-notice").show(ctx, |ui| {
+                ui.set_width(310.);
+                ui.label(title("Обновление не завершено", 17.));
+                ui.label(format!(
+                    "Запущена прежняя версия {}. Проверьте обновления позже.",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                if ui.button("Понятно").clicked() {
+                    self.rolled_back = false;
+                }
+            });
+            if response.should_close() {
+                self.rolled_back = false;
+            }
+        }
+        // Keep the client alive until the verified installer has checked the
+        // destination, policy and setup lock and sends its normal shutdown IPC.
+        if let Some(child) = &mut self.installing {
+            match child.try_wait() {
+                Ok(None) => {
+                    kit::modal("upgrade-launch").show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Подготовка обновления…");
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(150));
+                    return;
+                }
+                result => {
+                    self.installing = None;
+                    let code = result.ok().flatten().and_then(|v| v.code());
+                    self.transfer = Transfer::Failed(match code {
+                        Some(1625) => updates::Failure::Policy,
+                        Some(1638 | 1633) => updates::Failure::Manual,
+                        _ => updates::Failure::Launch,
+                    });
+                }
+            }
+        }
+        self.poll_install(ctx, s, d);
         if !self.policy.updates {
             self.cancel();
             self.offer = None;
@@ -149,6 +274,17 @@ impl Manager {
                 _ => {}
             }
         }
+        if self.opts.preload
+            && !self.opts.off
+            && self.policy.in_app_updates
+            && matches!(self.transfer, Transfer::Idle)
+            && self.job.is_none()
+            && let Some(v) = self.available().map(str::to_string)
+            && self.auto_attempt.as_ref() != Some(&v)
+        {
+            self.auto_attempt = Some(v.clone());
+            self.begin(s, ctx, &v);
+        }
         if self.due(now()) {
             self.start(s, ctx, false)
         }
@@ -167,6 +303,10 @@ impl Manager {
             self.next_check = at + 300;
             return;
         };
+        if self.offer.as_ref().map(|p| &p.0) != result.as_ref().map(|p| &p.0) {
+            self.transfer.stop();
+            self.auto_attempt = None;
+        }
         self.opts.last = at;
         self.next_check = at + 3600;
         self.save();
@@ -174,11 +314,13 @@ impl Manager {
         self.offer =
             result.filter(|(v, _)| self.manual || self.opts.skip != *v && at >= self.opts.later);
     }
-    #[cfg(feature = "lab")]
+    #[cfg(any(feature = "lab", test))]
     #[allow(dead_code)]
     pub fn fixture(&mut self) {
         assert!(!self.enabled);
-        self.offer = Some(("0.2.2".into(), String::new()));
+        self.offer = Some(("0.2.3".into(), String::new()));
+        self.policy.updates = true;
+        self.policy.in_app_updates = true;
     }
     pub fn available(&self) -> Option<&str> {
         let (v, _) = self.offer.as_ref()?;
@@ -238,31 +380,263 @@ impl Manager {
         self.browse(expected);
         self.link_error.is_some()
     }
-    pub fn header(&mut self, ui: &mut Ui, l: Lang, s: &Controller, compact: bool) -> bool {
-        let Some(v) = self.available().map(str::to_owned) else {
-            return false;
-        };
-        let label = format!("{} {v} ↗", l.t("Скачать", "Download"));
-        let hint = format!(
-            "{} {}  →  {v}\n{}",
-            l.t("Установлена", "Installed"),
-            env!("CARGO_PKG_VERSION"),
-            l.t("Открыть репозиторий на GitHub", "Open repository on GitHub")
+    fn begin(&mut self, s: &Controller, ctx: &Context, v: &str) {
+        if !self.enabled
+            || !self.policy.in_app_updates
+            || !Policy::read().in_app_updates
+            || self.job.is_some()
+            || self.offer.as_ref().is_none_or(|(version, _)| version != v)
+            || !matches!(self.transfer, Transfer::Idle | Transfer::Failed(_))
+        {
+            return;
+        }
+        if protocol::install_stamp().is_none() {
+            self.transfer = Transfer::Failed(updates::Failure::Manual);
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let v = v.to_owned();
+        let task = s.rt.spawn(async move {
+            let result = updates::download(&v, |n, total| {
+                let _ = tx.send(Progress::Bytes(n, total));
+                ctx.request_repaint();
+            })
+            .await;
+            let _ = tx.send(Progress::Done(result));
+            ctx.request_repaint();
+        });
+        self.transfer = Transfer::Loading(task, rx, 0, 0);
+    }
+    fn poll_install(&mut self, ctx: &Context, s: &Controller, d: &mut services::Services) {
+        if !self.policy.in_app_updates {
+            self.transfer.stop();
+            self.restart = false;
+            return;
+        }
+        if let Transfer::Loading(_, rx, n, total) = &mut self.transfer {
+            loop {
+                match rx.try_recv() {
+                    Ok(Progress::Bytes(a, b)) => {
+                        *n = a;
+                        *total = b;
+                    }
+                    Ok(Progress::Done(result)) => {
+                        self.transfer = match result {
+                            Ok(pkg) => Transfer::Ready(pkg),
+                            Err(e) => Transfer::Failed(e),
+                        };
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.transfer = Transfer::Failed(updates::Failure::Network);
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        self.blocked = matches!(self.transfer, Transfer::Ready(_))
+            && (busy(s) || d.natives.values().any(|n| busy(&n.state)));
+        if std::mem::take(&mut self.restart)
+            && !self.blocked
+            && !d.quit
+            && let Transfer::Ready(pkg) = &mut self.transfer
+            && let Some((v, _)) = &self.offer
+        {
+            if protocol::install_stamp().is_none() {
+                self.transfer = Transfer::Failed(updates::Failure::Manual);
+                return;
+            }
+            match pkg.launch(v) {
+                Ok(child) => {
+                    self.installing = Some(child);
+                    ctx.request_repaint();
+                }
+                Err(e) => self.transfer = Transfer::Failed(e),
+            }
+        }
+    }
+    fn actions(&mut self, ui: &mut Ui, l: Lang, s: &Controller, v: &str, popup: bool) {
+        let t = |a, b| l.t(a, b);
+        use updates::Failure::{Disk, Launch, Manual, Network, Policy as PolicyFailure, Untrusted};
+        if !self.policy.in_app_updates {
+            ui.label(small(t(
+                "Встроенную установку отключила организация.",
+                "In-app installation disabled by your organization.",
+            )));
+        } else if matches!(self.transfer, Transfer::Loading(..)) {
+            let p = self.transfer.percent();
+            let caption = match p {
+                None => t("Проверяем выпуск…", "Checking release…").to_owned(),
+                Some(100) => t("Проверяем файл…", "Verifying package…").to_owned(),
+                Some(n) => format!("{} · {n}%", t("Загрузка", "Downloading")),
+            };
+            ui.add(ProgressBar::new(p.unwrap_or(0) as f32 / 100.).text(caption));
+            if kit::command(
+                ui,
+                "x",
+                t("Отменить загрузку", "Cancel download"),
+                false,
+                false,
+            )
+            .clicked()
+            {
+                self.transfer.stop();
+                self.auto_attempt = Some(v.to_owned());
+            }
+        } else if matches!(self.transfer, Transfer::Ready(_)) {
+            if self.blocked {
+                ui.label(small(t(
+                    "Завершите отправку сообщений и передачу файлов во всех аккаунтах.",
+                    "Finish sending messages and transferring files in all accounts.",
+                )));
+            }
+            if ui
+                .add_enabled_ui(!self.blocked, |ui| {
+                    kit::row(
+                        ui,
+                        "refresh-cw",
+                        t("Перезапустить и обновить", "Restart and update"),
+                        t("Файл проверен", "Package verified"),
+                    )
+                })
+                .inner
+                .clicked()
+            {
+                self.restart = true;
+                ui.ctx().request_repaint();
+                if popup {
+                    ui.close()
+                }
+            }
+            if ui
+                .small_button(t("Отменить обновление", "Cancel update"))
+                .clicked()
+            {
+                self.transfer.stop();
+            }
+        } else {
+            if let Transfer::Failed(reason) = self.transfer {
+                let msg = match reason {
+                    Network => t(
+                        "Не удалось получить файлы релиза. Проверьте сеть и наличие подписанного выпуска.",
+                        "Could not retrieve the signed release. Check your connection and release files.",
+                    ),
+                    Untrusted => t(
+                        "Подпись или содержимое не совпадает. Установка заблокирована.",
+                        "Signature or content mismatch. Installation blocked.",
+                    ),
+                    Manual => t(
+                        "Для этой версии или установки требуется ручное обновление.",
+                        "This version or installation requires a manual update.",
+                    ),
+                    Disk => t(
+                        "Не удалось сохранить файл. Проверьте свободное место и права.",
+                        "Could not save the file. Check free space and permissions.",
+                    ),
+                    PolicyFailure => t(
+                        "Обновление ограничено политикой организации.",
+                        "Update blocked by policy.",
+                    ),
+                    Launch => t(
+                        "Не удалось запустить установщик.",
+                        "Could not start the installer.",
+                    ),
+                };
+                ui.colored_label(
+                    if reason == Manual {
+                        dim_color()
+                    } else {
+                        bad_color()
+                    },
+                    msg,
+                );
+            }
+            let can = !matches!(self.transfer, Transfer::Failed(Manual | PolicyFailure))
+                && self.job.is_none();
+            let action = ui
+                .add_enabled_ui(can, |ui| {
+                    kit::row(
+                        ui,
+                        "arrow-down",
+                        t("Обновить", "Update"),
+                        t(
+                            "Скачать и установить в MatterFlow",
+                            "Download and install in MatterFlow",
+                        ),
+                    )
+                })
+                .inner;
+            qa_rect(ui, s, "qa_upgrade_install", action.rect);
+            if action.clicked() {
+                self.begin(s, ui.ctx(), v)
+            }
+        }
+        ui.separator();
+        let git = kit::row(
+            ui,
+            "external-link",
+            t("Открыть GitHub", "Open GitHub"),
+            t(
+                "Страница релиза для ручной установки",
+                "Release page for manual installation",
+            ),
         );
+        qa_rect(ui, s, "qa_upgrade_github", git.rect);
+        if git.clicked() {
+            self.browse(v);
+            if popup && self.link_error.is_none() {
+                ui.close()
+            }
+        }
+        if let Some(url) = &self.link_error {
+            ui.label(t("Браузер не открылся", "Could not open browser"));
+            if ui.button(t("Скопировать ссылку", "Copy link")).clicked() && Policy::read().updates
+            {
+                ui.ctx().copy_text(url.clone())
+            }
+        }
+    }
+    pub fn header(&mut self, ui: &mut Ui, l: Lang, s: &Controller, compact: bool) {
+        let Some(v) = self.available().map(str::to_owned) else {
+            return;
+        };
+        let label = match &self.transfer {
+            Transfer::Loading(..) => self
+                .transfer
+                .percent()
+                .map(|n| format!("↓ {n}%"))
+                .unwrap_or_else(|| l.t("Проверка…", "Checking…").into()),
+            Transfer::Ready(_) => l.t("Установить", "Install").to_owned(),
+            Transfer::Failed(_) => l.t("Обновление · !", "Update · !").to_owned(),
+            _ => format!("{} {v}", l.t("Обновить", "Update")),
+        };
         let b = if compact {
             ui.scope(|ui| {
                 ui.spacing_mut().interact_size.y = 26.;
-                ui.spacing_mut().button_padding.y = 2.;
-                ui.add_sized([36., 26.], primary("↗"))
+                ui.spacing_mut().button_padding = vec2(2., 2.);
+                let short = match self.transfer.percent() {
+                    Some(n) => format!("{n}%"),
+                    _ if matches!(self.transfer, Transfer::Ready(_)) => "✓".into(),
+                    _ => "↓".into(),
+                };
+                ui.add_sized([42., 26.], primary(&short))
             })
             .inner
         } else {
             ui.add(primary(&label))
         }
-        .on_hover_text(hint);
+        .on_hover_text(format!("MatterFlow {} → {v}", env!("CARGO_PKG_VERSION")));
         b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
         qa_rect(ui, s, "qa_upgrade", b.rect);
-        b.clicked() && self.visit(&v)
+        Popup::menu(&b)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(344_f32.min(ui.ctx().content_rect().width() - 28.).max(216.));
+                kit::section(ui, &format!("MatterFlow {v}"));
+                self.actions(ui, l, s, &v, true);
+            });
     }
     pub fn controls(&mut self, ui: &mut Ui, l: Lang, s: &Controller) {
         let t = |a, b| l.t(a, b);
@@ -334,6 +708,20 @@ impl Manager {
             }
             self.save()
         }
+        if self.policy.in_app_updates
+            && auto
+            && kit::toggle(
+                ui,
+                &mut self.opts.preload,
+                t(
+                    "Скачивать в фоне · установка по подтверждению",
+                    "Download in background · confirm installation",
+                ),
+            )
+            .changed()
+        {
+            self.save();
+        }
         if self.job.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -343,9 +731,10 @@ impl Manager {
             });
             return;
         }
-        if ui
-            .add(button(t("Проверить обновления", "Check for updates")))
-            .clicked()
+        if !matches!(self.transfer, Transfer::Ready(_) | Transfer::Loading(..))
+            && ui
+                .add(button(t("Проверить обновления", "Check for updates")))
+                .clicked()
         {
             self.start(s, ui.ctx(), true)
         }
@@ -369,31 +758,15 @@ impl Manager {
         {
             ui.label(title(format!("{} {v}", t("Доступна", "Available")), 16.));
             ui.label(n);
+            self.actions(ui, l, s, &v, false);
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add(primary(t("Скачать ↗", "Download ↗")))
-                    .on_hover_text(t(
-                        "Открыть репозиторий на GitHub",
-                        "Open repository on GitHub",
-                    ))
-                    .clicked()
-                {
-                    self.browse(&v)
-                }
-                if let Some(url) = &self.link_error {
-                    ui.label(t("Браузер не открылся", "Could not open browser"));
-                    if ui.button(t("Скопировать ссылку", "Copy link")).clicked()
-                        && Policy::read().updates
-                    {
-                        ui.ctx().copy_text(url.clone())
-                    }
-                }
                 if ui
                     .button(t("Напомнить завтра", "Remind tomorrow"))
                     .clicked()
                 {
                     self.opts.later = now() + 86400;
                     self.save();
+                    self.transfer.stop();
                     self.offer = None;
                     self.link_error = None;
                 }
@@ -403,6 +776,7 @@ impl Manager {
                 {
                     self.opts.skip = v;
                     self.save();
+                    self.transfer.stop();
                     self.offer = None;
                     self.link_error = None;
                 }
@@ -412,12 +786,28 @@ impl Manager {
 }
 impl Drop for Manager {
     fn drop(&mut self) {
+        self.transfer.stop();
         self.cancel()
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protected_transfers_and_cancel() {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        assert!(!busy(&a.state));
+        a.state.qa_download();
+        assert!(busy(&a.state));
+        assert!(!Options::default().preload);
+        let (_, rx) = std::sync::mpsc::channel();
+        let task = a.state.rt.spawn(std::future::pending());
+        let mut t = Transfer::Loading(task, rx, 700, 1400);
+        assert_eq!(t.percent(), Some(50));
+        t.stop();
+        assert!(matches!(t, Transfer::Idle));
+    }
     #[test]
     fn startup_retry_and_reminders() {
         let mut m = Manager::new(false);
@@ -444,7 +834,7 @@ mod tests {
             "0.0.8",
             "0.1.1",
             "0.1.5",
-            include_str!("../../../version.txt").trim_end(),
+            updates::windows_version(include_str!("../../../versionall.txt")).unwrap(),
             env!("CARGO_PKG_VERSION"),
             "0.1.3/",
             "0.1",
@@ -453,20 +843,20 @@ mod tests {
             m.offer = Some((version.into(), String::new()));
             assert!(m.available().is_none());
         }
-        m.offer = Some(("0.2.2".into(), String::new()));
-        assert_eq!(m.available(), Some("0.2.2"));
+        m.offer = Some(("0.2.3".into(), String::new()));
+        assert_eq!(m.available(), Some("0.2.3"));
         m.opts.later = now() + 1800;
         assert!(m.available().is_none());
         m.opts.later = 0;
-        m.opts.skip = "0.2.2".into();
+        m.opts.skip = "0.2.3".into();
         assert!(m.available().is_none());
         m.opts.skip.clear();
         m.policy.updates = false;
         assert!(m.available().is_none());
-        assert!(!m.visit("0.2.2"));
+        assert!(!m.visit("0.2.3"));
         assert_eq!(
-            updates::release("0.2.2").unwrap(),
-            "https://github.com/Bedmah/MatterFlow"
+            updates::release("0.2.3").unwrap(),
+            "https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3"
         );
     }
 }

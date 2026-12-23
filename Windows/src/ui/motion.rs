@@ -1,4 +1,4 @@
-//! Paint-only transitions. Layout, hit targets and business state always use final values.
+//! Short transitions. Only the composer changes panel height, with synchronized hit targets.
 use super::*;
 use std::time::{Duration, Instant};
 const FAST: f32 = 0.083;
@@ -185,6 +185,47 @@ pub(super) fn level(ctx: &Context, id: Id, active: bool, fast: bool) -> f32 {
         ctx.request_repaint();
     }
     k
+}
+// The text and the bottom panel use the same height on every pass.
+// Retarget from the current value when the user types or deletes rapidly.
+pub(super) fn composer_lift(ctx: &Context, id: Id, goal: f32, width: f32) -> f32 {
+    let key = Id::new(("composer-lift", ctx.viewport_id(), id));
+    let frame = ctx.cumulative_frame_nr();
+    let now = ctx.input(|i| i.time);
+    let span = 0.145;
+    let enabled = ctx.style().animation_time > 0.;
+    let (value, active) = ctx.data_mut(|d| {
+        let init = (
+            Tween {
+                start: now,
+                from: goal,
+                to: goal,
+                frame,
+            },
+            width,
+        );
+        let (v, old) = d.get_temp_mut_or_insert_with(key, || init);
+        if !enabled || now < v.start || frame > v.frame + 1 || (*old - width).abs() > 1. {
+            (*v, *old) = init;
+        }
+        v.frame = frame;
+        if v.to != goal {
+            v.from = v.at(now, span);
+            v.to = goal;
+            v.start = now;
+        }
+        let y = v.at(now, span);
+        if (goal - y).abs() < 0.3 {
+            v.from = goal;
+            (goal, false)
+        } else {
+            (y, true)
+        }
+    });
+    if active {
+        ctx.request_repaint();
+    }
+    (value * ctx.pixels_per_point()).round() / ctx.pixels_per_point()
 }
 pub(super) fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     if t <= 0. {

@@ -145,6 +145,11 @@ impl Chat{
     }
 }
 impl Navigator {
+    #[cfg(test)]
+    pub(crate) fn qa_targets(&mut self,unread:&Post,mention:&Post){
+        self.channel=unread.channel_id.clone();
+        self.merge(vec![Target::new(unread,false,false),Target::new(mention,false,true)]);
+    }
     pub fn counts(&self) -> (usize, usize) {
         (
             self.pane.iter().filter(|t| t.mention).count(),

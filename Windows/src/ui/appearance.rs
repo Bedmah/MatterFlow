@@ -193,9 +193,10 @@ pub(super) struct Package {
     pending: Option<Receiver<(Option<Loaded>, bool)>>,
     ready: Option<Ready>,
     checked: Option<std::time::Instant>,
+    retry: Option<std::time::Instant>,
 }
 impl Package {
-    pub fn sync(&mut self, ui: &Ui, s: &Controller) {
+    pub fn sync(&mut self, ui: &Ui, s: &Controller, wanted: bool) {
         let version = REVISION.load(std::sync::atomic::Ordering::Acquire);
         let Some(base) = s.api.as_ref().map(|api| &api.base).filter(|b| {
             b.starts_with("https://")
@@ -206,6 +207,9 @@ impl Package {
             *self = Default::default();
             return;
         };
+        if wanted && self.retry.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.session = None;
+        }
         if !self
             .session
             .as_ref()
@@ -250,10 +254,21 @@ impl Package {
             });
         }
         if let Some(rx) = &self.pending
-            && let Ok(value) = rx.try_recv()
+            && let Some(value) = match rx.try_recv() {
+                Ok(v) => Some(v),
+                Err(mpsc::TryRecvError::Disconnected) => Some((None, false)),
+                Err(mpsc::TryRecvError::Empty) => None,
+            }
         {
             self.pending = None;
             self.mismatch = value.1;
+            if value.0.is_none() {
+                let wait = Duration::from_secs(30);
+                self.retry = Some(std::time::Instant::now() + wait);
+                if wanted && s.foreground {
+                    ui.ctx().request_repaint_after(wait);
+                }
+            }
             self.ready = value.0.map(|v| Ready {
                 managed: v.managed,
                 info: v.info,
@@ -275,6 +290,8 @@ impl Package {
             self.checked = Some(now);
             if revision(&entry.path) != Some(entry.version) {
                 self.ready = None;
+                self.session = None;
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -427,6 +444,67 @@ pub(super) fn choose(base: &str) -> Option<Option<bool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an offline appearance fixture"]
+    fn package22_offline_graphite() {
+        let folder = PathBuf::from(std::env::var_os("MF_TEST_PACKAGE").unwrap());
+        let meta = manifest(&folder).unwrap();
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.isolated = true;
+        a.state.chat.dm_scope = "fixture".into();
+        let mut wall = Cache::default();
+        let mut cfg = services::Prefs::default();
+        for base in std::iter::once(&meta.server).chain(meta.aliases.iter()) {
+            let item = read(folder.clone(), &matterflow::api::normalize(base).unwrap()).unwrap();
+            let texture = ctx.load_texture("fixture", item.image, TextureOptions::LINEAR_REPEAT);
+            let id = texture.id();
+            wall.local.ready = Some(Ready {
+                managed: false,
+                info: item.info,
+                path: item.path,
+                version: item.version,
+                texture,
+            });
+            let (_, mut st) = wall.local.choice(true, Lang(false)).unwrap();
+            st.scale = 110;
+            cfg.local_overlays.clear();
+            cfg.local_overlays.insert(scope(&a.state, true), st.clone());
+            for (tone, light) in [
+                (Some(2), false),
+                (None, true),
+                (None, false),
+                (Some(5), false),
+            ] {
+                graphite::replace(tone);
+                let key = existing_key(&a.state, &cfg, light);
+                let selected = wall.selected(&cfg, &key, light).unwrap();
+                assert!(wall.local.available(&selected));
+                assert_eq!(selected.scale, 110);
+                assert_eq!(
+                    selected.colors(),
+                    (Style::preset(light, 0).start, Style::preset(light, 0).end)
+                );
+                let out = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        wall.paint(
+                            ui,
+                            &a.state,
+                            ui.available_rect_before_wrap(),
+                            &selected,
+                            light,
+                            1.,
+                        );
+                    });
+                });
+                assert!(ctx.tessellate(out.shapes,1.).iter().any(|p|matches!(&p.primitive,eframe::egui::epaint::Primitive::Mesh(m) if m.texture_id==id)));
+                wall.apply(&mut cfg, &a.state, &selected);
+                cfg = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+            }
+            graphite::replace(None);
+        }
+        assert!(read(folder, "https://wrong.invalid").is_none());
+    }
     #[test]
     fn appearance_origin_and_mask() {
         let origin = "https://chat.example.invalid:9443/base";

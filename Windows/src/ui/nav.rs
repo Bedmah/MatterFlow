@@ -115,7 +115,9 @@ impl Smart {
 }
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) pending_team: Option<(String, String, String)>,
     list_position: Option<(Id, Vec<String>, usize)>,
+    change: travel::FolderChange,
     jira_layout:jira_groups::Layout,
     jira_focus:Option<Id>,
     list_drag: Option<String>,
@@ -267,7 +269,7 @@ fn draw_badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool, rail: bool
         } else if muted {
             Color32::from_rgb(82, 102, 122)
         } else {
-            Color32::from_rgb(26, 99, 175)
+            if graphite::active(){button_color()}else{Color32::from_rgb(26, 99, 175)}
         },
     );
     ui.painter()
@@ -1480,6 +1482,19 @@ fn editor(
     nav.manage = nav.from_list && !save;
     nav.from_list = false;
 }
+pub(super) fn receipt_at(ui:&Ui,row:&Response,at:Pos2,s:&Controller,ch:&Channel,last:Option<&Post>,l:Lang)->bool {
+    let Some(value) = last.and_then(|post|s.receipts.preview_mark(&s.chat,ch,post)) else {return false};
+    super::feed::checks(ui,at,&value,true);
+    let hit=Rect::from_center_size(at,vec2(19.,20.)).intersect(row.rect);
+    if value!=crate::controller::receipts::Mark::Sent {qa_rect(ui,s,"qa_read_mark",hit);}
+    if row.hovered() && ui.rect_contains_pointer(hit) {
+        let mut glyph=row.clone();
+        glyph.rect=hit;
+        glyph.interact_rect=hit;
+        super::feed::receipt_tip(glyph,super::feed::receipt_hint(&value,l,s.chat.peer_dialog(ch)));
+    }
+    true
+}
 #[allow(clippy::too_many_arguments)]
 fn row(
     ui: &mut Ui,
@@ -1524,16 +1539,10 @@ fn row(
     let active = primary && !c.parked_chat && ch.id == c.current;
     let (flags, mut n) = row_info(c, ch, false);
     let muted = flags & 64 != 0;
-    if active || selected || b.hovered() {
-        ui.painter().rect_filled(
-            r.shrink2(vec2(4., 1.)),
-            8,
-            if active || selected {
-                selected_color()
-            } else {
-                field_color()
-            },
-        );
+    if selected {
+        ui.painter().rect_filled(r.shrink2(vec2(4., 1.)), 8, selected_color());
+    } else {
+        motion::selection(ui,b.id.with("room-selection"),r.shrink2(vec2(4.,1.)),8,active,b.hovered());
     }
     let mid = r.center().y;
     let at = pos2(if avatar { r.center().x } else { r.left() + 31. }, mid);
@@ -1615,7 +1624,11 @@ fn row(
                 .on_hover_text(format!("{} {}", stamp(ms, true), stamp(ms, false)));
         }
     }
+    let last = c.preview_post(ch);
     let mut right = clock_rect.left() - 7.;
+    if right-x>=40. && receipt_at(ui,&b,pos2(right-6.,y),s,ch,last,l) {
+        right-=19.;
+    }
     for (flag, key) in [(muted, "bell-off"), (p.pinned(&ch.id), "pin")] {
         if flag {
             right -= 16.;
@@ -1623,7 +1636,7 @@ fn row(
         }
     }
 
-    super::status::name(
+    super::status::list_name(
         ui,
         m,
         c,
@@ -1637,7 +1650,6 @@ fn row(
     );
     let w = if primary {badge(ui, pos2(end, mid + 11.), n, flags & 32 != 0, muted)}else{0.};
     let draft = c.drafts.get(&ch.id);
-    let last = c.preview_post(ch);
     let preview = if !draft.is_empty() {
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
     } else if c.deleted_tail(ch).is_some(){l.t("Сообщение удалено","Message deleted").into()
@@ -1810,6 +1822,7 @@ impl App {
             folders.insert(scope.clone(), old);
         }
         let mut visible_chats = Vec::new();
+        let mut receipt_rows=Vec::new();
         let mut unread_root = None;
         let mut mark_read = None;
         let mut transfer = None;
@@ -1926,6 +1939,9 @@ impl App {
             .iter()
             .position(|f| f.key == current)
             .unwrap_or_else(|| list.iter().position(|f| f.key == "all").unwrap_or(0));
+        let animate_switch = focused && payload.is_none() && carry.is_none() && nav.drag.is_none()
+            && nav.hover.is_none() && !s.chat.lookup.active && !nav.manage;
+        let (mut list_alpha, accent_offset) = nav.change.update(ctx, Id::new(current), index, animate_switch);
         let mut choose = None;
         let mut cmd = None;
         let mut panel_to = None;
@@ -1995,7 +2011,7 @@ impl App {
                                     acc_color(),
                                 )
                             }
-                            if b.on_hover_text(&a.display_name).clicked() {
+                            if b.clicked() {
                                 if a.id != c.team {
                                     team = Some(a.id.clone());
                                 }
@@ -2141,7 +2157,7 @@ impl App {
                                 .map(|from| (from, *to))
                         });
                         for i in range {
-                            let f = list[i];
+                            let Some(&f) = list.get(i) else { continue };
                             let (_, r) = ui.allocate_space(vec2(width, h));
                             let b = ui
                                 .interact(
@@ -2173,8 +2189,14 @@ impl App {
                                 dim_color()
                             };
                             motion::selection(ui, b.id, r.shrink2(vec2(4., 2.)), 9, active, hover);
+                            if active && accent_offset!=0. {
+                                let center=r.left_center()+vec2(2.,accent_offset*h*0.68);
+                                let strength=(accent_offset.abs()*3.).min(1.);
+                                ui.painter().rect_filled(Rect::from_center_size(center,vec2(2.5,20.)),2,acc_color().gamma_multiply(strength));
+                            }
                             let at = r.center() + if narrow {vec2(0.,3.)} else {vec2(0.,-7.)};
                             icon(ui, m, c, *p.icons.get(&f.key).unwrap_or(&f.icon), at, fg);
+                            let mut needs_tip = narrow;
                             if !narrow {
                                 let mut job = egui::text::LayoutJob::simple_singleline(
                                     if f.key == "unread" {
@@ -2189,6 +2211,7 @@ impl App {
                                 job.wrap.max_rows = 1;
                                 job.wrap.break_anywhere = true;
                                 let g = ui.fonts_mut(|f| f.layout_job(job));
+                                needs_tip=g.elided;
                                 ui.painter().galley(at + vec2(-g.size().x / 2., 12.), g, fg);
                             }
                             draw_badge(
@@ -2272,7 +2295,7 @@ impl App {
                                 }
                             }
                             b.context_menu(|ui| folder_menu(ui, l, (f, c), p, nav, m, &mut cmd));
-                            if nav.drag.is_none() && payload.is_none() {
+                            if needs_tip && nav.drag.is_none() && payload.is_none() {
                                 b.on_hover_text(if f.key == "threads" {
                                     t("Обсуждения", "Threads")
                                 } else {
@@ -2582,7 +2605,7 @@ if nav.recommended {
                     let gap=ui.spacing().item_spacing.y;
                     let top=ui.cursor().min.y-range.start as f32*(40.+gap);
                     for i in range {
-                        let f = shown[i];
+                        let Some(&f) = shown.get(i) else { continue };
                         ui.push_id(&f.key, |ui| {
                             ui.horizontal(|ui| {
 let yes=movable(&f.key)&&!s.running("command")&&!s.running("categories");
@@ -2713,6 +2736,9 @@ if !focused{nav.list_drag=None;}
             editor(ctx, l, s, p, nav, m);
         }
         if let Some(key) = choose {
+            if let Some(i)=list.iter().position(|f| f.key==key) {
+                list_alpha=nav.change.update(ctx, Id::new(key.as_str()), i, animate_switch).0;
+            }
             nav.selected.clear();
             nav.held.clear();
             s.close_lookup();
@@ -2731,8 +2757,8 @@ if !focused{nav.list_drag=None;}
             s.shelf(Shelf::Drafts)
         }
         if let Some(id) = team {
-            s.team(id);
-            return;
+            nav.pending_team=Some((s.chat.dm_scope.clone(),s.chat.team.clone(),id));
+            ctx.request_repaint();
         }
         if s.chat.desk.page == Shelf::Chat
             && (!panel
@@ -2958,6 +2984,10 @@ if !focused{nav.list_drag=None;}
                             roster.extend(contacts.iter().copied());
                         }
                     }
+                    // Fade only the rows. The title, search, scroll anchors and hit boxes stay fixed.
+                    if list_alpha < 1. && q.is_empty() && preview.is_none() && carry.is_none() {
+                        ui.multiply_opacity(list_alpha);
+                    }
                     if ids.is_empty() && contacts.is_empty() && !avatar {
                         ui.vertical_centered(|ui| {
                             ui.add_space(28.);
@@ -3016,7 +3046,7 @@ if !focused{nav.list_drag=None;}
                                     row
                                 }else{(pos,"",Id::NULL)};
                                 if j>=ids.len(){
-                                    let user=contacts[j-ids.len()];
+                                    let Some(&user)=contacts.get(j-ids.len()) else {continue};
                                     let (r,b)=kit::line(ui,h);
                                     if b.hovered(){ui.painter().rect_filled(r.shrink2(vec2(4.,1.)),8,field_color());}
                                     let at=pos2(if avatar{r.center().x}else{r.left()+31.},r.center().y);
@@ -3029,10 +3059,10 @@ if !focused{nav.list_drag=None;}
                                         let caption=if role.is_empty(){format!("@{}",user.username)}else{format!("{role}  ·  @{}",user.username)};
                                         truncated(ui,r.left_center()+vec2(62.,11.),&caption,font(13.),dim_color(),r.width()-72.);
                                     }
-                                    if b.on_hover_text(format!("Написать · @{}",user.username)).clicked(){focus=Some(gid);jira_direct=Some(user.username.clone())}
+                                    let b=if avatar{b.on_hover_text(format!("Написать · @{}",user.username))}else{b};if b.clicked(){focus=Some(gid);jira_direct=Some(user.username.clone())}
                                     continue
                                 }
-                                let ch = &c.channels[ids[j]];
+                                let Some(ch)=c.channels.get(ids[j]) else {continue};
                                 if !avatar {
                                     visible_chats.push(ch.id.clone());
                                 }
@@ -3052,7 +3082,8 @@ if !focused{nav.list_drag=None;}
                                     f.key == "unread",role,primary,
                                     &self.dock.jira,
                                 )).inner;
-                                if let Some(d)=&mut carry{d.chat(ui,&b,s,&ch.id);}
+                                if !avatar && ch.kind=="D" && ui.is_rect_visible(b.rect){receipt_rows.push(ids[j])}
+                                    if let Some(d)=&mut carry{d.chat(ui,&b,s,&ch.id);}
                                 if b.clicked() && carry.is_none() && payload.is_none() && nav.drag.is_none() {
                                     if ui.input(|i| i.modifiers.shift) {
                                         let at = ids
@@ -3211,6 +3242,7 @@ if !focused{nav.list_drag=None;}
                     });
                 });
             s.fetch_previews(&visible_chats);
+            s.sidebar_receipts(&receipt_rows);
             if let Some(name)=jira_direct {s.jira_direct(name)}else if !jira_check.is_empty(){s.jira_batch(jira_check)}
             if let Some(id) = open {
                 s.dismiss();

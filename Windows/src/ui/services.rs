@@ -32,6 +32,10 @@ pub struct Prefs {
     pub hide_jira_badges:bool,pub hide_jira_cards:bool,
     pub jira: matterflow::jira::Config,
     pub(super) jira_resume: jira::Resume,
+    pub graphite: bool,
+    pub graphite_tone: u8,
+    // Palette active before chat backgrounds became independent of the UI theme.
+    pub(super) original_wall_light: Option<bool>,
     pub(super) wallpapers: HashMap<String, wallpaper::Style>,
     pub(super) local_overlays: HashMap<String, wallpaper::Style>,
     pub quick: HashMap<String, crate::controller::quick::Quick>,
@@ -73,6 +77,7 @@ pub struct Prefs {
     pub avatars: bool,
     pub text_size: u8,
     pub hide_joins: bool,
+    pub hide_events: bool,
     pub compact_rows: bool,
     pub hide_empty: bool,
     pub ctrl_enter: bool,
@@ -133,6 +138,8 @@ impl Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            graphite:false,graphite_tone:graphite::SKY,
+            original_wall_light:None,
             wallpapers: Default::default(),
             local_overlays: Default::default(),
             quick: Default::default(),
@@ -171,6 +178,7 @@ impl Default for Prefs {
             avatars: false,
             text_size: 15,
             hide_joins: false,
+            hide_events: false,
             compact_rows: false,
             hide_empty: true,
             ctrl_enter: false,
@@ -220,6 +228,19 @@ pub struct Account {
     max: bool,
 }
 impl Account {
+    fn problem(&self, lab:bool, new:bool, l:Lang)->Option<&'static str>{
+        if !new && self.name.trim().is_empty(){
+            return Some(l.t("Введите название вкладки.","Enter a tab name."));
+        }
+        let url = express::canonical(&self.url,lab);
+        if url.is_none() || lab && url.as_deref()!=Some(express::LAB){
+            return Some(l.t("Укажите HTTPS-адрес веб-клиента без логина, параметров и фрагмента.","Enter the HTTPS web app URL without credentials, query or fragment."));
+        }
+        if express::trusted_origins(&self.trusted).is_none(){
+            return Some(l.t("Проверьте доверенные сайты. Нужны HTTPS-адреса без путей, через пробел.","Use space-separated HTTPS origins without paths for trusted sites."));
+        }
+        None
+    }
     pub fn fresh(lab: bool) -> Self {
         Self {
             id: Page::Instance(rand::random::<u64>().max(1)),
@@ -248,7 +269,7 @@ enum Confirm {
 pub struct Services {
     pub(super) jira: jira::Manager,
     pub(crate) natives: HashMap<Page, Box<Native>>,
-    mm_settings: Page,
+    pub(super) mm_settings: Page,
     focus_account: Option<Page>,
     pub(crate) welcome: bool,
     pub(super) setup_url: Option<String>,
@@ -272,6 +293,7 @@ pub struct Services {
     pub(super) settings_section: usize,
     edit: Option<Account>,
     details: bool,
+    account_tab: usize,
     drafts: HashMap<Page, Account>,
     new_draft: Option<Account>,
     quick_back: Option<(Page, Page)>,
@@ -282,6 +304,7 @@ pub struct Services {
 impl Services {
     pub fn new(mut cfg: Prefs, lab: bool) -> Self {
         let lab = cfg!(any(test, feature = "lab")) && lab;
+        if cfg.graphite_tone>=7 {cfg.graphite_tone=graphite::SKY;}
         // 0.1.1 stores Some(level) for every explicit choice, including the default.
         for (key, value) in cfg
             .wallpapers
@@ -413,6 +436,7 @@ impl Services {
             settings_section: 0,
             edit: None,
             details: false,
+            account_tab: 0,
             drafts: HashMap::new(),
             new_draft: None,
             quick_back: None,
@@ -440,16 +464,26 @@ impl Services {
             .find(|a| a.id == p)
             .map_or("Mattermost", |a| &a.name)
     }
+    fn next_express_name(&self)->String {
+        let mut n = self.cfg.accounts.len()+1;
+        loop {
+            let name = if n==1 {"eXpress".to_owned()}else{format!("eXpress {n}")};
+            if !self.cfg.accounts.iter().any(|a| a.name.trim().eq_ignore_ascii_case(&name)){
+                return name;
+            }
+            n+=1;
+        }
+    }
     pub fn add(&mut self, mut a: Account) -> Option<Page> {
         let url = express::canonical(a.url.trim(), self.lab)?;
         if self.lab && url != express::LAB {
             return None;
         }
-        if express::trusted_origins(&a.trusted).is_none() || a.name.trim().is_empty() {
+        if express::trusted_origins(&a.trusted).is_none() {
             return None;
         }
         a.url = url;
-        a.name = a.name.trim().into();
+        a.name = if a.name.trim().is_empty(){self.next_express_name()}else{a.name.trim().into()};
         a.consent = a.background;
         while !matches!(a.id, Page::Instance(1..)) || self.webs.contains_key(&a.id) {
             a.id = Account::fresh(self.lab).id
@@ -507,7 +541,7 @@ impl Services {
             && !floating
             && old.web()
             && p != Page::Settings
-            && self.webs[&old].phase == Phase::Unknown
+            && self.webs.get(&old).is_some_and(|w|w.phase == Phase::Unknown)
             && self
                 .cfg
                 .accounts
@@ -581,7 +615,7 @@ impl Services {
             .find(|p| {
                 !self.detached.contains(p)
                     && if p.web() {
-                        self.webs[p].active()
+                        self.webs.get(p).is_some_and(|w|w.active())
                     } else {
                         self.natives
                             .get(p)
@@ -726,7 +760,7 @@ impl Services {
             self.ask_background.is_some() || self.webs.values().any(|w| w.permission().is_some());
         for a in &mut self.cfg.accounts {
             let p = a.id;
-            let w = self.webs.get_mut(&p).unwrap();
+            let Some(w) = self.webs.get_mut(&p) else { continue };
             let detached = self.detached.contains(&p);
             let show = detached || self.page == p && front;
             let keep = a.background
@@ -753,8 +787,13 @@ impl Services {
                 &mut a.max,
             );
         }
+        let configuring = self.page == Page::Settings && match self.settings_section {
+            0 => self.mm_settings == Page::Mattermost,
+            7 => self.cfg.ad.slot == s.slot,
+            _ => false,
+        };
         let mm_shown =
-            self.page == Page::Mattermost && front || self.detached.contains(&Page::Mattermost);
+            (self.page == Page::Mattermost || configuring) && front || self.detached.contains(&Page::Mattermost);
         if self.mm_started && !self.cfg.mm_background && !mm_shown && !s.paused {
             s.suspend_native();
         } else if self.mm_started && self.cfg.mm && s.paused && (mm_shown || self.cfg.mm_background)
@@ -813,6 +852,132 @@ fn shortcut(ctx: &Context, n: usize) -> Option<usize> {
             .position(|k| i.consume_key(Modifiers::CTRL, *k))
     })
 }
+
+// Keep the connection picker visible while the form scrolls.
+fn connections(ui:&mut Ui,d:&mut Services,s:&Controller,l:Lang)->usize {
+    let t=|a,b|l.t(a,b);
+    let mut tab=d.settings_section;
+    let w=ui.available_width();
+let single=w>=800.;
+let compact=w<530.;
+let tiny=w<355.;
+if tab<2 {d.account_tab=tab;}
+let account=t("Аккаунты","Accounts");
+    let mm=jira::accounts(d,s);
+    let has_owner=mm.iter().any(|a| a.0==d.cfg.jira.slot && a.1==d.cfg.jira.scope);
+    let status=if d.cfg.jira.base.is_empty(){t("Подключить","Connect")}
+        else if !d.cfg.jira.enabled{t("На паузе","Paused")}
+        else if !has_owner{t("Войдите в чат","Sign in")}
+        else if d.jira.problem(){t("Проверить вход","Check sign-in")}
+        else if d.jira.visible(){t("Подключено","Connected")}else{t("Обновление…","Updating…")};
+    let ad=if !d.cfg.ad.enabled { t("Подключить","Connect") } else {
+        match d.controller(s, if s.slot==d.cfg.ad.slot{Page::Mattermost}else{Page::Native(d.cfg.ad.slot)}){
+          Some(a) if a.chat.dm_scope==d.cfg.ad.scope && a.api.is_some()=>if a.ad.blocked{t("Ограничено","Restricted")}else if a.ad.fail>0{t("Нет связи","Offline")}else if a.ad.last>0{t("Подключено","Connected")}else{t("Включено","Enabled")},
+          _=>t("Войдите в чат","Sign in"),
+        }
+    };
+    let items=[
+    (0,account,"Mattermost · eXpress","message-circle","qa_accounts"),
+    (6,"Jira",status,"","qa_connect_jira"),
+    (7,if compact{"AD"}else{"Active Directory"},ad,"users-round","qa_connect_ad"),
+    (2,t("Общие","General"),"","settings-2","qa_general"),
+    (3,t("Уведомления","Notifications"),"","bell","qa_notifications"),
+    (4,t("О приложении","About"),"","circle-help","qa_service_about"),
+];
+let lines=if single{1}else{2};
+let columns=items.len()/lines;
+ui.spacing_mut().item_spacing.y=6.;
+for row in items.chunks(columns){
+    ui.horizontal(|ui|{
+        let gap=3.;
+        ui.spacing_mut().item_spacing.x=gap;
+        let space=w-gap*(columns-1)as f32;
+        for &(i,name,desc,icon,qa) in row{
+            let on=tab==i || (i==0 && tab==1);
+            let weight=if single{match i{0=>0.165,6=>0.105,7=>0.208,2=>0.136,3=>0.192,_=>0.194}}else{1./3.};
+            let (r,b)=ui.allocate_exact_size(vec2((space*weight).floor(),if tiny{31.}else{40.}),Sense::click());
+            let k=motion::level(ui.ctx(),b.id,on,false);
+            if k>0. || b.hovered(){
+                ui.painter().rect_filled(r,9,if k>0.{selected_color().gamma_multiply(k)}else{field_color()});
+            }
+            let fg=if on{acc_color()}else if b.hovered(){txt_color()}else{dim_color()};
+            let f=semibold(if compact{13.}else{14.});
+            let size=ui.painter().layout_no_wrap(name.into(),f.clone(),fg).size().x;
+            let with_icon=r.width()>=size+38.;
+            let block=if with_icon{size+25.}else{size};
+            let at=r.left_center()+vec2(((r.width()-block)/2.).max(4.),0.);
+            if with_icon{
+                let p=at+vec2(9.,0.);
+                if i==6{jira::badge(ui,p,17.)}else{mark(ui,p,icon,17.,fg)}
+            }
+            let start=at+vec2(if with_icon{25.}else{0.},0.);
+            truncated(ui,start,name,f,fg,(r.right()-start.x-3.).max(1.));
+            qa_rect(ui,s,qa,r);
+            b.widget_info(||WidgetInfo::selected(WidgetType::Button,true,on,name));
+            let b=b.on_hover_cursor(CursorIcon::PointingHand);
+            let b=if !desc.is_empty(){b.on_hover_text(desc)}else if block>r.width()-8.{b.on_hover_text(name)}else{b};
+            if b.clicked(){
+                if i==0 {d.details=false;tab=d.account_tab;}else{tab=i;}
+                d.error=None;
+            }
+        }
+    });
+}
+tab
+}
+
+
+#[cfg(test)]
+#[test]
+fn connections_navigation_and_form_geometry(){
+    for width in [380.,460.,720.,1120.,1650.]{
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.state.api=Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.state.chat.dm_scope="fixture".into();
+        a.state.chat.me.id="x".repeat(26);
+        a.state.chat.me.username="demo".into();
+        a.dock.cfg.mm=true;
+        a.dock.page=Page::Settings;
+        let draw=|a:&mut App, events:Vec<Event>|{
+           let _=ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(width,710.))),events,..Default::default()},|ctx|a.service_settings(ctx));
+        };
+        let rect=|name:&'static str|ctx.data(|d|d.get_temp::<Rect>(Id::new(name))).unwrap_or_else(||panic!("missing {name}"));
+        for _ in 0..3{draw(&mut a,vec![])}
+        for (k,i) in [("qa_connect_jira",6),("qa_connect_ad",7),("qa_accounts",0),("qa_general",2),("qa_notifications",3),("qa_service_about",4),("qa_connect_jira",6),("qa_accounts",0),("qa_ex_settings",1)]{
+            let r=rect(k);
+            assert!(r.left()>=0.&&r.right()<=width+1.,"{width} {k} {r:?}");
+            let pos=r.center();
+            for pressed in [true,false]{
+                draw(&mut a,vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}])
+            }
+            for _ in 0..2{draw(&mut a,vec![])}
+            assert_eq!(a.dock.settings_section,i,"{width} {k}");
+            if i==6{
+                let b=rect("qa_jira_connect");
+                assert!(b.right()<width && b.bottom()<710. && b.top()>r.bottom(),"{width} {b:?}");
+            let enabled=||ctx.data(|v|v.get_temp::<bool>(Id::new("jira_can_connect"))).unwrap();
+            if !a.dock.cfg.ad.enabled {
+                assert!(!enabled());
+                for (field,input) in [("qa_jira_host","https://jira.example.invalid"),("qa_jira_pat","fixture-only")]{
+                    let pos=rect(field).center();
+                    for pressed in [true,false]{draw(&mut a,vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}]);}
+                    draw(&mut a,vec![Event::Paste(input.into())]);
+                    draw(&mut a,vec![]);
+                }
+            }
+            assert!(enabled(),"incomplete input at {width}");
+        }else if i==7{
+            let pos=rect("qa_ad_enable").center();
+            for pressed in [true,false]{draw(&mut a,vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}]);}
+            assert!(a.dock.cfg.ad.enabled && a.state.ad.check);
+            assert_eq!(a.dock.cfg.ad.scope,"fixture");
+            draw(&mut a,vec![]);
+            }
+        }
+    }
+}
+
 fn service_tab(
     ui: &mut Ui,
     active: bool,
@@ -1125,7 +1290,7 @@ impl App {
                             if d.page == Page::Settings {
                                 t("Закрыть настройки сервисов", "Close service settings")
                             } else {
-                                t("Подключения и аккаунты · ПКМ — меню трея", "Connections and accounts · Right-click for tray menu")
+                                t("Аккаунты и подключения · Jira · Active Directory", "Connections and accounts · Right-click for tray menu")
                             },
                             if compact { 28. } else { 36. },
                         );
@@ -1208,10 +1373,7 @@ impl App {
                                 d.settings_section = 5;
                             }
                         }
-                        if reserve > 0. && self.upgrade.header(ui, lang, s, icon_only) {
-                            switch = Some(Page::Settings);
-                            d.settings_section = 4;
-                        }
+                        if reserve > 0. {self.upgrade.header(ui,lang,s,icon_only);}
                         if gear.clicked() {
                             switch = Some(if d.page == Page::Settings {
                                 if d.return_to == Page::Settings
@@ -1229,7 +1391,7 @@ impl App {
                     });
                 });
             });
-        if let Some((a, b)) = change {
+        if let Some((a, b)) = change && a < d.cfg.order.len() && b < d.cfg.order.len() {
             let p = d.cfg.order.remove(a);
             d.cfg.order.insert(b, p)
         }
@@ -1579,7 +1741,7 @@ impl App {
     pub(super) fn services_tick(&mut self, ctx: &Context) {
         self.dock.update(ctx, &mut self.state, &mut self.desktop);
         ad::tick(ctx,&mut self.dock,&mut self.state,self.desktop.hidden);
-        jira::tick(ctx, &mut self.dock, &mut self.state);
+        jira::tick(ctx, &mut self.dock, &mut self.state,self.setup.integration(2));
         self.dock
             .pump_native(ctx, &mut self.state, self.desktop.hidden);
         self.state.foreground = if self.dock.detached.contains(&Page::Mattermost) {
@@ -1596,13 +1758,19 @@ impl App {
         let t = |a, b| language.t(a, b);
         let mut switch = None;
         let mut pop = None;
-        let draw = |ui: &mut Ui| {
+        let mut draw = |ui: &mut Ui| {
+            if d.controller(s,d.mm_settings).is_none(){d.mm_settings=Page::Mattermost;}
             let wide = ui.available_width() >= 759.;
             let width = ui.available_width().min(880.);
             ui.set_width(width);
             ui.horizontal(|ui| {
-                ui.label(title(t("Сервисы", "Services"), 21.));
+                ui.add(Label::new(title(if width<365.{t("Подключения","Connections")}else{t("Аккаунты и подключения", "Accounts and connections")}, 20.)).truncate());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let back=if d.return_to==Page::Settings || d.detached.contains(&d.return_to)
+                        || d.return_to==Page::Jira && !d.jira.visible()
+                        || matches!(d.return_to,Page::Native(_)) && d.controller(s,d.return_to).is_none()
+                        || d.return_to.web() && !d.webs.contains_key(&d.return_to){d.fallback()}else{d.return_to};
+                    if back!=Page::Settings && tool(ui,"x",t("Вернуться","Back"),32.).clicked(){switch=Some(back);}
                     let more = tool(ui, "ellipsis", t("Окно", "Window"), 32.);
                     Popup::menu(&more).show(|ui| {
                         if ui.button(t("Свернуть", "Minimize")).clicked() {
@@ -1620,42 +1788,12 @@ impl App {
                 });
             });
             ui.add_space(6.);
-            let mut tab = d.settings_section;
-            ui.horizontal_wrapped(|ui| {
-                for (i, label) in [
-                    (0, t("Аккаунты", "Accounts")),
-                    (6, "Jira"),(7,"Active Directory"),
-                    (2, t("Общие", "General")),
-                    (3, t("Уведомления", "Notifications")),
-                    (4, t("О приложении", "About")),
-                ] {
-                    let current = tab == i || i == 0 && tab == 1;
-                    let b = kit::tab(ui, label, current);
-                    qa_rect(
-                        ui,
-                        s,
-                        match i {
-                            0 => "qa_accounts",
-                            2 => "qa_general",
-                            3 => "qa_notifications",
-                            _ => "qa_service_about",
-                        },
-                        b.rect,
-                    );
-                    if b.clicked() {
-                        if i == 0 {
-                            d.details = false;
-                            if tab > 1 {
-                                tab = usize::from(d.settings.web() && d.return_to.web())
-                            }
-                        } else {
-                            tab = i
-                        }
-                    }
-                }
-            });
-            d.settings_section = tab;
-            ui.add_space(8.);
+            let mut tab=connections(ui,d,s,language);
+            d.settings_section=tab;
+            ui.add_space(6.);
+            let owner=match tab{0=>d.mm_settings,1=>d.settings,_=>Page::Settings};
+            ScrollArea::vertical().id_salt(("connection-body",tab,owner,d.details,wide)).auto_shrink([false,false]).show(ui,|ui|{
+            let width=ui.available_width();
             let card = || {
                 Frame::NONE
                     .fill(surface_color())
@@ -1690,7 +1828,7 @@ if wide||!d.details{
   truncated(ui,r.left_center()+vec2(47.,11.),status,font(13.),if live{ok_color()}else{dim_color()},room);
   if !wide{mark(ui,r.right_center()-vec2(10.,0.),"chevron-right",15.,dim_color())}
   qa_rect(ui,s,match p{Page::Express=>"qa_ex_settings",Page::Instance(_)=>"qa_ex_second",Page::Native(_)=>"qa_mm_second",_=>"qa_mm_settings"},b.rect);
-  if b.on_hover_text(d.label(p)).clicked(){target=Some(p)}
+  if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){target=Some(p)}
  }
  ui.separator();
  let add=kit::command(ui,"plus",t("Добавить аккаунт","Add account"),false,false);
@@ -1720,7 +1858,10 @@ if wide||!d.details{
     let add_web = kit::command(ui,"plus","eXpress",false,false);
     qa_rect(ui,s,"qa_create_web",add_web.rect);
     if add_web.clicked(){
-        d.park_edit();d.edit=Some(d.new_draft.take().unwrap_or_else(||Account::fresh(d.lab)));d.adding=true;d.details=true;tab=1;d.error=None;ui.close()
+        d.park_edit();
+                                let mut draft=d.new_draft.take().unwrap_or_else(||Account::fresh(d.lab));
+                                if draft.name.trim().is_empty(){draft.name=d.next_express_name()}
+                                d.edit=Some(draft);d.adding=true;d.details=true;tab=1;d.error=None;ui.close()
     }
  });
  if let Some(p)=target{
@@ -1762,14 +1903,17 @@ ui.horizontal_wrapped(|ui|{
   ui.set_width(220.);
                           if !paused && kit::command(ui,"cloud-off",t("Отключить","Disable"),false,false).clicked() && !d.off(s,p){ d.error=Some(t("Дождитесь завершения операции.","Wait for the current operation.")); }
                         if kit::command(ui,"panels-top-left",if d.detached.contains(&p){t("Объединить","Merge")}else{t("В отдельное окно","Detach")},false,false).clicked(){pop=Some(p)}
-                        if kit::command(ui,"refresh-cw",t("Переподключить","Reconnect"),false,false).clicked() && d.controller_mut(s,p).is_some_and(Controller::suspend_native){switch=Some(p)}
+                        if kit::command(ui,"refresh-cw",t("Переподключить","Reconnect"),false,false).clicked(){
+    if d.controller_mut(s,p).is_some_and(Controller::suspend_native){switch=Some(p)}
+    else{d.error=Some(t("Дождитесь завершения операции.","Wait for the current operation."));}
+}
  });
 });
 if let Some(e)=err{kit::error(ui,&language.error(e))}
 ui.separator();
 kit::section(ui,t("Подключение","Connection"));
                     let (name,auto,bg,notify)=if let Page::Native(i)=p{
-                        let a=d.cfg.native.get_mut(&i).unwrap();
+                        let Some(a)=d.cfg.native.get_mut(&i) else{return};
                         (&mut a.name,&mut a.auto,&mut a.background,&mut a.notify)
                     }else{(&mut d.cfg.mm_name,&mut d.cfg.mm_auto,&mut d.cfg.mm_background,&mut d.cfg.mm_notify)};
                     ui.horizontal_wrapped(|ui|{
@@ -1799,7 +1943,7 @@ ui.add_enabled_ui(ca_possible||use_ca,|ui|{kit::toggle(ui,&mut use_ca,t("Сер�
 ui.label(small(if ca_possible{t("Только для этого сервера. Windows и браузер входа используют своё хранилище.","This server only. Windows and the sign-in browser retain their trust settings.")}else{t("Нужен HTTPS и разрешение политики организации.","Requires HTTPS and permission from your organization.")}));
 if ca_possible&&prev!=use_ca&&let Some(v)=d.controller_mut(s,p){v.set_ca(use_ca);}
 }
- protocol::settings(ui,language);
+ protocol::settings(ui,language,d.controller(s,p));
 });
 if signed{
  kit::section(ui,t("Диагностика","Diagnostics"));
@@ -1848,7 +1992,7 @@ ui.horizontal_wrapped(|ui|{
  let (logo,_)=ui.allocate_exact_size(Vec2::splat(35.),Sense::hover());icons::logo_service(ui,logo.center(),true,false);
  if new{ui.label(title(t("Новый eXpress","Add eXpress"),19.));}
  else if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){
-    let w=&d.webs[&p];
+    let Some(w)=d.webs.get(&p) else{return};
     ui.vertical(|ui|{ui.set_max_width((ui.available_width()-145.).max(90.));ui.add(Label::new(title(&a.name,18.)).truncate());ui.label(small(if w.phase==Phase::Ready{w.phase.label(language.0)}else if w.loaded{t("Страница загружена","Page loaded")}else{w.phase.label(language.0)}));});
     if ui.add(primary(t("Открыть","Open"))).clicked(){switch=Some(p)}
     let menu=tool(ui,"ellipsis",t("Ещё","More"),33.);
@@ -1865,21 +2009,24 @@ kit::section(ui,t("Подключение","Connection"));
 if new{ui.label(small(t("У нового подключения свои данные и сеанс.","Each connection has its own data and session.")));}
 else{ui.label(small(t("Для имени и адресов нажмите «Сохранить». Остальные настройки применяются сразу.","Save name and URL changes. Other settings apply immediately.")));}
 ui.label(small(t("Название вкладки","Tab name")));
- let name=ui.add(TextEdit::singleline(&mut edit.name).hint_text("eXpress Work").char_limit(32).desired_width(f32::INFINITY).margin(8));
+ let name=ui.add(TextEdit::singleline(&mut edit.name).id_salt(("web_name",p)).hint_text(if new{t("Автоматически","Automatic")}else{"eXpress"}).char_limit(32).desired_width(f32::INFINITY).margin(8));
  qa_rect(ui,s,"qa_instance_name",name.rect);
- ui.label(small(t("Адрес веб-клиента","Web app URL")));ui.label(small(t("Доверие к сертификатам eXpress задают Windows и политика браузера. Встроенный корень доступен только в Mattermost.","eXpress uses Windows and browser trust. The embedded root is available only in Mattermost.")));
- ui.add_enabled(!s.isolated,TextEdit::singleline(&mut edit.url).desired_width(f32::INFINITY).char_limit(2048).margin(8));
+ ui.label(small(t("Адрес веб-клиента","Web app URL")));
+ ui.add_enabled(!s.isolated,TextEdit::singleline(&mut edit.url).id_salt(("web_address",p)).desired_width(f32::INFINITY).char_limit(2048).margin(8));
  ui.collapsing(t("Доверенные сайты SSO и SmartApps","Trusted SSO and SmartApps sites"),|ui|{
- ui.label(small(t("Точные HTTPS-адреса через пробел. Добавляйте только проверенные сайты.","Enter trusted HTTPS origins separated by spaces.")));
- ui.add(TextEdit::multiline(&mut edit.trusted).hint_text("https://sso.example.org").desired_width(f32::INFINITY).desired_rows(2).char_limit(2048));});
+ ui.label(small(t("Доверие к сертификатам eXpress задают Windows и политика браузера.","eXpress uses Windows and browser trust.")));
+ui.label(small(t("Точные HTTPS-адреса через пробел. Добавляйте только проверенные сайты.","Enter trusted HTTPS origins separated by spaces.")));
+ ui.add(TextEdit::multiline(&mut edit.trusted).id_salt(("web_trusted",p)).hint_text("https://sso.example.org").desired_width(f32::INFINITY).desired_rows(2).char_limit(2048));});
  if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p)&&edit.url!=a.url{ui.label(small(t("При смене адреса используется отдельный профиль. Прежние данные сохранятся.","Changing the URL selects a separate profile. Previous data is retained.")));}
- ui.horizontal_wrapped(|ui|{
- let b=ui.add(primary(if new{t("Добавить","Add")}else{t("Сохранить","Save")}));qa_rect(ui,s,"qa_save_instance",b.rect);save=b.clicked();
+ let problem=edit.problem(d.lab,new,language);
+if let Some(reason)=problem{ui.colored_label(bad_color(),reason);}
+ui.horizontal_wrapped(|ui|{
+let b=ui.add_enabled(problem.is_none(),primary(if new{t("Добавить","Add")}else{t("Сохранить","Save")}));qa_rect(ui,s,"qa_save_instance",b.rect);save=b.clicked();
 if new&&ui.add(button(t("Отмена","Cancel"))).clicked(){stop=true}
 if !new && ui.link(t("Сбросить поля","Reset fields")).clicked()&&let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){*edit=a.clone()}
  });
  ui.separator();
- let a=if new{edit}else{d.cfg.accounts.iter_mut().find(|a|a.id==p).unwrap()};
+ let a=if new{edit}else if let Some(a)=d.cfg.accounts.iter_mut().find(|a|a.id==p){a}else{return};
 kit::section(ui,t("Запуск и фон","Startup and background"));
  kit::toggle(ui,&mut a.auto,t("Запускать с MatterFlow","Start with MatterFlow"));
  let mut consent=a.consent&&a.background;
@@ -1887,7 +2034,7 @@ kit::section(ui,t("Запуск и фон","Startup and background"));
 kit::section(ui,t("Уведомления","Notifications"));
  kit::toggle(ui,&mut a.notify,t("Уведомления Windows","Windows notifications"));
  if new{return}
- let w=d.webs.get_mut(&p).unwrap();
+ let Some(w)=d.webs.get_mut(&p)else{return};
  if !a.notify||w.decisions[0]==Some(false){ui.colored_label(bad_color(),t("Уведомления отключены","Notifications disabled"));}
  ui.label(small(t("Системный звук","System sound")));
  ui.horizontal_wrapped(|ui|{for(i,label)in [t("Обычный","Default"),t("Сигнал","Chime"),t("Без звука","Silent")].into_iter().enumerate(){ui.selectable_value(&mut a.sound,i,label);}});
@@ -1939,12 +2086,8 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                     if save || connect {
                         let mut input = d.edit.clone().unwrap();
                         let url = express::canonical(input.url.trim(), d.lab);
-                        let valid = url.is_some()
-                            && (!d.lab || url.as_deref() == Some(express::LAB))
-                            && !input.name.trim().is_empty()
-                            && express::trusted_origins(&input.trusted).is_some();
-                        if !valid {
-                            d.error = Some("Проверьте название, адрес HTTPS и доверенные сайты.")
+                        if let Some(reason)=input.problem(d.lab,d.adding,language) {
+                                    d.error=Some(reason)
                         } else {
                             d.error = None;
                             if d.adding {
@@ -1955,13 +2098,13 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                                     switch = Some(id)
                                 }
                             } else {
-                                let a = d.cfg.accounts.iter_mut().find(|a| a.id == p).unwrap();
+                                let Some(a) = d.cfg.accounts.iter_mut().find(|a| a.id == p) else{return};
                                 input.url = url.unwrap();
                                 let reload = a.url != input.url || a.trusted != input.trusted;
                                 a.name = input.name.trim().into();
                                 a.url = input.url;
                                 a.trusted = input.trusted;
-                                let w = d.webs.get_mut(&p).unwrap();
+                                let Some(w) = d.webs.get_mut(&p) else{return};
                                 w.title = a.name.clone();
                                 if let Some(hwnd) = w.host() {
                                     unsafe {
@@ -1994,11 +2137,23 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
 });
 });
             } else if tab == 7 {
-                card().show(ui,|ui|ad::settings(ui,d,s,language));
+                let signed=!jira::accounts(d,s).is_empty();
+                card().show(ui,|ui|{
+                    ad::settings(ui,d,s,language);
+                    if !signed && ui.add(primary(t("К аккаунтам Mattermost","Go to Mattermost accounts"))).clicked(){d.details=false;d.settings_section=0;}
+                });
             } else if tab == 6 {
                 let opts = jira::accounts(d, s);
-                card().show(ui,|ui|jira::preferences(ui,&mut d.cfg));
-                card().show(ui, |ui| d.jira.settings(ui, s, &mut d.cfg.jira, opts, language));
+                card().show(ui,|ui|{
+                    ui.set_width(ui.available_width());
+                    let signed=!opts.is_empty();
+                    d.jira.settings(ui,s,&mut d.cfg.jira,opts,language);
+                    if !signed && ui.add(primary(t("К аккаунтам Mattermost","Go to Mattermost accounts"))).clicked(){d.details=false;d.settings_section=0;}
+                });
+                if !d.cfg.jira.base.is_empty(){
+                    ui.add_space(6.);
+                    card().show(ui,|ui|jira::preferences(ui,&mut d.cfg));
+                }
             } else if tab == 2 {
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -2019,7 +2174,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                             ui.selectable_value(&mut d.cfg.strip, i as u8, name);
                         }
                     });
-                    kit::toggle(ui, &mut self.light, t("Светлая тема", "Light theme"));
+                    graphite::picker(ui,s,language,&mut self.light,&mut d.cfg.graphite,&mut d.cfg.graphite_tone);
                     if ui.add(button(t("English", "Русский"))).clicked() {
                         self.lang.0 = !self.lang.0
                     }
@@ -2029,7 +2184,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                         &mut d.cfg.shortcuts,
                         t("Переключать по Ctrl+1…9", "Switch with Ctrl+1…9"),
                     );
-                    protocol::settings(ui, language);
+                    protocol::settings(ui, language, Some(s));
                 });
             } else if tab == 4 {
                 card().show(ui, |ui| {
@@ -2108,16 +2263,16 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
             if let Some(e) = s.error {
                 ui.colored_label(bad_color(), self.lang.error(e));
             }
+            });
         };
         CentralPanel::default()
             .frame(Frame::NONE.fill(bg_color()).inner_margin(20))
             .show(ctx, |ui| {
-                ScrollArea::vertical().show(ui, |ui| {
-                    let w = ui.available_width();
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(((w - 880.) / 2. - 6.).max(0.));
-                        ui.vertical(draw);
-                    });
+                let w=ui.available_width();
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x=0.;
+                ui.add_space(((w - 880.) / 2.).max(0.));
+                    ui.vertical(|ui|{ui.spacing_mut().item_spacing.x=8.;draw(ui)});
                 });
             });
         if let Some(page) = switch {
@@ -2253,10 +2408,34 @@ mod tests {
         assert_eq!(v.chat.quick.favorites, ["heart"]);
     }
     #[test]
+    fn events22_add_second_web_with_defaults(){
+        let mut d=Services::new(Prefs::default(),true);
+        let mut a=Account::fresh(true);
+        assert!(a.problem(true,true,Lang(false)).is_none());
+        assert!(a.problem(true,false,Lang(false)).is_some());
+        let id=d.add(a.clone()).unwrap();
+        assert_eq!(d.cfg.accounts[1].name,"eXpress 2");
+        assert_ne!(d.webs[&id].instance,d.webs[&Page::Express].instance);
+        let mut restored=Services::new(serde_json::from_slice(&serde_json::to_vec(&d.cfg).unwrap()).unwrap(),true);
+        assert_eq!(restored.cfg.accounts[1].id,id);
+        assert_eq!(restored.next_express_name(),"eXpress 3");
+        restored.cfg.accounts[0].name="express 3".into();
+        assert_eq!(restored.next_express_name(),"eXpress 4");
+        a.trusted="https://example.org/path".into();
+        assert!(a.problem(true,true,Lang(false)).unwrap().contains("сайты"));
+        assert!(d.add(a.clone()).is_none());
+        a.trusted.clear();a.url="http://example.org".into();
+        assert!(a.problem(false,true,Lang(false)).unwrap().contains("HTTPS"));
+        a.url=express::HOME.into();
+        assert!(a.problem(false,true,Lang(false)).is_none());
+    }
+    #[test]
     fn same_site_separate_identity_order_and_consent() {
         let mut d = Services::new(Prefs::default(), true);
         let mut a = Account::fresh(true);
-        assert!(d.add(a.clone()).is_none());
+        let mut invalid=a.clone();
+        invalid.url.clear();
+        assert!(d.add(invalid).is_none());
         a.name = "R&D".into();
         let p = d.add(a.clone()).unwrap();
         let q = d.add(a).unwrap();
@@ -2333,3 +2512,5 @@ mod tests {
         assert_eq!(disabled.page, Page::Settings);
     }
 }
+
+#[cfg(test)] #[path="connections_qa.rs"] mod connections_qa;

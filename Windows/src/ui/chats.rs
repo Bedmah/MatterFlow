@@ -120,6 +120,21 @@ impl App {
         }
     }
     pub(super) fn workspace(&mut self, ctx: &Context) {
+        // Both pickers queue the switch. Finish the previous frame before changing
+        // channel indices, panels and scroll state, including in a detached window.
+        if let Some((scope, from, id)) = self.nav.pending_team.take()
+            && scope == self.state.chat.dm_scope && from == self.state.chat.team
+            && id != from && self.state.chat.teams.iter().any(|t|t.id==id) {
+            Popup::close_all(ctx);
+            DragAndDrop::clear_payload(ctx);
+            ctx.memory_mut(|m|if let Some(f)=m.focused(){m.surrender_focus(f)});
+            self.layout=Default::default();
+            self.thread_layout=Default::default();
+            self.nav=Default::default();
+            self.focus=false;
+            self.state.relay.drag=None;
+            self.state.team(id);
+        }
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
         let blocked = choices::showing(ctx, &self.state.chat)
@@ -218,7 +233,8 @@ impl App {
                                 });
                             });
                         if let Some(id) = picked {
-                            self.state.team(id)
+                            self.nav.pending_team=Some((self.state.chat.dm_scope.clone(),self.state.chat.team.clone(),id));
+                            ctx.request_repaint();
                         }
                         if ui.add(button(t("EN", "RU"))).clicked() {
                             self.lang.0 = !lang.0
@@ -370,6 +386,10 @@ impl App {
                         .map(|s| s.text.split_whitespace().collect::<Vec<_>>().join(" "))
                         .filter(|s| !s.is_empty());
                     let (r, head) = ui.allocate_exact_size(vec2(width, 47.), Sense::click());
+                    let online = chat.online;
+                    // A room has a topic, never a personal presence indicator.
+                    let topic = chat.active().filter(|_|room).map_or("",|ch|ch.header.trim());
+                    let title_y = if room && online && topic.is_empty() { r.height()*0.5 } else {12.};
                     let muted = chat.members.get(&chat.current).is_some_and(|m| {
                         m.notify_props["mark_unread"] == "mention"
                             || m.notify_props["desktop"] == "none"
@@ -377,7 +397,7 @@ impl App {
                     let indent = if muted {
                         mark(
                             ui,
-                            r.left_top() + vec2(9., 12.),
+                            r.left_top() + vec2(9., title_y),
                             "bell-off",
                             16.,
                             dim_color(),
@@ -392,13 +412,12 @@ impl App {
                         chat,
                         contact,
                         lang,
-                        r.left_top() + vec2(indent, 12.),
+                        r.left_top() + vec2(indent, title_y),
                         &name,
                         semibold(17.),
                         txt_color(),
                         (title_width - indent).max(0.),
                     );
-                    let online = chat.online;
                     let head = if let Some(stamp) =
                         contact.and_then(|u| super::status::line(chat, u, lang).1)
                     {
@@ -425,23 +444,7 @@ impl App {
                             )
                         }
                     } else if online {
-                        (
-                            chat.active()
-                                .and_then(|c| {
-                                    if let Some(peer) = c.peer(&chat.me.id) {
-                                        chat.extra
-                                            .presence
-                                            .get(peer)
-                                            .map(|p| super::panel::status(lang, p).into())
-                                    } else if !c.header.is_empty() {
-                                        Some(c.header.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .unwrap_or_else(|| t("На связи", "Connected").into()),
-                            ok_color(),
-                        )
+                        (topic.to_owned(),dim_color())
                     } else if let Some((e, d)) = chat.ws_error {
                         (
                             format!(
@@ -466,12 +469,15 @@ impl App {
                     } else {
                         (status, head)
                     };
-                    ui.painter()
-                        .circle_filled(r.left_top() + vec2(4., 35.), 3.5, color);
-                    let header_link = if room && online && chat.active().is_some_and(|ch| !ch.header.trim().is_empty()) {
-                        rich::channel_header(ui, &head, &status, width-15., &mut self.media, &chat.extra.emoji)
+                    let header_link = if room && online {
+                        if topic.is_empty() {None} else {
+                            rich::channel_header(ui, &head, topic, width, &mut self.media, &chat.extra.emoji)
+                        }
                     } else {
-                        truncated(ui,r.left_top()+vec2(15.,34.),&status,font(13.),dim_color(),width-15.);
+                        if !status.is_empty() {
+                            ui.painter().circle_filled(r.left_top()+vec2(4.,35.),3.5,color);
+                            truncated(ui,r.left_top()+vec2(15.,34.),&status,font(13.),dim_color(),width-15.);
+                        }
                         None
                     };
                     if jira_w > 0. && let Some(u) = contact {
@@ -481,7 +487,7 @@ impl App {
                     if people_w>0. {
                         let natural=ui.painter().layout_no_wrap(name.clone(),semibold(17.),txt_color()).size().x;
                         let start=(indent+natural).min(title_width);
-                        let rect=place(r.left()+start+4.,r.top(),people_w-4.,24.);
+                        let rect=place(r.left()+start+4.,r.top()+title_y-12.,people_w-4.,24.);
                         let b=ui.interact(rect,head.id.with("member-count"),Sense::click());
                         let color=if b.hovered(){acc_color()}else{dim_color()};
                         if b.hovered(){ui.painter().rect_filled(rect,7,field_color());}
@@ -585,7 +591,9 @@ impl App {
                                     refresh = true;
                                     ui.close();
                                 }
-                                choice = leave_menu(ui, &self.state.chat, ch, lang);
+                                let cfg=&mut self.dock.cfg;
+                    super::settings::event_menu(ui,&mut cfg.hide_joins,&mut cfg.hide_events,lang);
+                    choice = leave_menu(ui, &self.state.chat, ch, lang);
                             });
                             qa_rect(ui, &self.state, "qa_chat_actions", r.rect);
                             r.on_hover_text(t("Действия с чатом", "Chat actions"));
@@ -639,6 +647,7 @@ impl App {
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
         let mut carry=s.relay.drag.take();
+        let mut receipt_rows=Vec::new();
         list_panel("sidebar", self.dock.cfg.list_width, w, true)
             .show_separator_line(false)
             .resizable(false)
@@ -920,7 +929,12 @@ impl App {
                                 if let Some(user) = peer.and_then(|id|c.users.get(id)) {
                                     self.dock.jira.avatar_button(ui,s,user,center,14.,l);
                                 }
-                                super::status::name(
+                                let mut reserved=if muted {98.}else{79.};
+                                if rect.width()>reserved+50. && nav::receipt_at(ui,&r,
+                                    pos2(rect.right()-if muted{60.}else{41.},mid),s,ch,c.preview_post(ch),l) {
+                                    reserved+=19.;
+                                }
+                                super::status::list_name(
                                     ui,
                                     &mut self.media,
                                     c,
@@ -934,7 +948,7 @@ impl App {
                                         font(15.)
                                     },
                                     fg,
-                                    (rect.width() - if muted { 98. } else { 79. }).max(0.),
+                                    (rect.width() - reserved).max(0.),
                                 );
                                 if muted {
                                     mark(
@@ -962,7 +976,7 @@ impl App {
                                     ui.painter().rect_filled(
                                         Rect::from_center_size(end, vec2(25., 20.)),
                                         9,
-                                        BLUE,
+                                        button_color(),
                                     );
                                     ui.painter().text(
                                         end,
@@ -980,6 +994,7 @@ impl App {
                                         if muted { dim_color() } else { acc_color() },
                                     );
                                 }
+                                if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
                                 if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
                                 if r.clicked() && carry.is_none() {
                                     if let Some(uid) = peer
@@ -1210,6 +1225,7 @@ impl App {
                 }
             });
         s.relay.drag=carry;
+        s.sidebar_receipts(&receipt_rows);
     }
 }
 pub(super) fn read_menu(ui: &mut Ui, l: Lang, c: &crate::controller::Chat, ch: &Channel) -> Option<bool> {
@@ -1536,4 +1552,53 @@ pub(super) fn leave_menu(
         }
     }
     None
+}
+
+#[test]
+fn team22_switch_from_sidebar(){
+    for width in [820.,1350.] {
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.state.api=Some(matterflow::api::Api::new("http://127.0.0.1:1").unwrap());
+        a.dock.cfg.classic_nav=false;
+        let c=&mut a.state.chat;
+        c.me.id="u".repeat(26);
+        c.dm_scope="fixture".into();
+        c.team="a".repeat(26);
+        c.teams=["a","b"].into_iter().map(|k|Team{id:k.repeat(26),name:k.into(),display_name:format!("Space-{k}")}).collect();
+        c.current="p".repeat(26);
+        c.channels.push(Channel{id:c.current.clone(),team_id:c.team.clone(),kind:"O".into(),display_name:"Проект".into(),..Default::default()});
+        c.members.insert(c.current.clone(),Membership::default());
+        c.panel=Panel::Thread("p".repeat(26));
+        let frame=|a:&mut App,pointer:Option<(Pos2,bool)>|{
+            let mut raw=RawInput{screen_rect:Some(place(0.,0.,width,710.)),..Default::default()};
+            if let Some((pos,pressed))=pointer {
+                raw.events=vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}];
+            }
+            ctx.run(raw,|ctx|a.workspace(ctx))
+        };
+        for (i, space) in ["b","a","b","a","b","a"].into_iter().enumerate(){
+            let old=a.state.chat.team.clone();
+            for _ in 0..3{frame(&mut a,None);}
+            let pos=ctx.data(|m|m.get_temp::<Rect>(Id::new("qa_teams"))).unwrap().center();
+            for pressed in [true,false]{frame(&mut a,Some((pos,pressed)));}
+            for _ in 0..3{frame(&mut a,None);}
+            let out=frame(&mut a,None);
+            let pos=out.shapes.iter().find_map(|s|match &s.shape{
+               Shape::Text(t) if t.galley.text()==format!("Space-{space}")=>Some(t.pos+t.galley.size()*0.5),
+               _=>None,
+            }).expect("team popup");
+            for pressed in [true,false]{frame(&mut a,Some((pos,pressed)));}
+            for _ in 0..3{frame(&mut a,None);}
+            assert_eq!(a.state.chat.team,space.repeat(26));
+            assert!(a.state.chat.current.is_empty() && matches!(a.state.chat.panel,Panel::Closed));
+            a.state.fixture_team(old,100);
+            assert!(a.state.chat.channels.is_empty());
+            a.state.fixture_team(space.repeat(26),[43,1,0][i%3]);
+            for _ in 0..3{frame(&mut a,None);}
+            if i%3==2{assert!(a.state.chat.current.is_empty());}else{
+                assert_eq!(a.state.chat.active().unwrap().team_id,a.state.chat.team);
+            }
+        }
+    }
 }

@@ -6,18 +6,18 @@
 <p><strong>Независимый клиент Mattermost для Windows и Android</strong><br>
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows также доступен eXpress.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/MatterFlow-0.2.1-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="332" alt="Скачать для Windows · 0.2.1 Beta · x64 · EXE"></a>&nbsp;&nbsp;
+<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="332" alt="Скачать для Windows · 0.2.2 Beta · x64 · EXE"></a>&nbsp;&nbsp;
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="Assets/Badges/download-ru-android.svg" width="332" alt="Скачать для Android · 0.0.2 Beta · Android 9+ · APK"></a></p>
 <p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows и Android.</strong><br>
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-021-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
 </div>
 
-## Windows 0.2.1 Beta
+## Windows 0.2.2 Beta
 
 ![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/Screenshots/Windows/chat.png)
 
@@ -46,30 +46,37 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.1) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.1/SBOM.json) |
+| Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
 | Android 9+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SBOM.json) |
 
 ### Windows x64
 
 1. Выберите версию Windows в таблице выше и запустите скачанный установщик под своей учётной записью. Права администратора не нужны.
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
-3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Сервисы».
+3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Аккаунты и подключения».
 
-Встроенная проверка в Windows остаётся на **0.1.5 Beta**. Чтобы перейти на 0.2.1 Beta, закройте MatterFlow через значок в трее и запустите установщик вручную.
+При переходе на 0.2.2 Beta закройте прежнюю версию через значок в трее и запустите установщик вручную. Начиная с 0.2.2, следующие выпуски Windows можно будет [устанавливать из приложения](Docs/Windows/UPDATING.md) или скачивать с GitHub.
 
-Приложение и установщик пока без цифровой подписи. Для проверки файла используйте SHA-256 выбранного выпуска.
+Клиент проверяет подпись манифеста обновления и SHA-256 файла. У приложения и установщика нет подписи Authenticode. При ручной установке сверьте SHA-256 с таблицей выше.
 
 ### Android 9+
 
 [Скачайте подписанный APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk) и откройте его на телефоне. Уведомления в фоне включаются в настройках. [Руководство и исходники](Android/) · [Что нового](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2)
 
-## Что попробовать в 0.2.1 Beta
+## Что попробовать в 0.2.2 Beta
+
+- **Графит.** Выберите новую тему и один из семи акцентов. Фон переписки сохранится при смене темы.
+- **Видео.** Откройте ролик по обложке. Воспроизведение поддерживаемых файлов начинается, пока видео ещё загружается.
+- **Служебные сообщения.** Откройте меню «…» в чате и выберите, какие события показывать. По нажатию на событие можно перейти в профиль участника.
+- **Личные чаты.** Наведите указатель на галочки рядом со временем последнего исходящего сообщения, чтобы увидеть доступное подтверждение.
+
+## Ещё возможности Windows
 
 - **Каналы.** Нажмите на число участников, чтобы увидеть администраторов и добавить коллег. В описании канала ссылки открываются по нажатию на подпись.
 - **Пересылка.** Нажмите правой кнопкой на сообщение в канале или группе и выберите «Переслать». Ссылка появится в черновике выбранного чата. Перед отправкой можно дописать комментарий.
 - **Список чатов.** Выберите сортировку в разделе «Все», отметьте чат непрочитанным или выключите его показ в «Новых» без изменения уведомлений.
 
-- **Jira Data Center.** Добавьте сервер в «Сервисах». Выберите сразу несколько статусов, откройте заявку и прочитайте комментарии. В чатах нажмите на значок Jira на аватарке или сгруппируйте переписки по заявкам в папке Jira.
+- **Jira Data Center.** Добавьте сервер в «Аккаунты и подключения». Выберите сразу несколько статусов, откройте заявку и прочитайте комментарии. В чатах нажмите на значок Jira на аватарке или сгруппируйте переписки по заявкам в папке Jira.
 - **Active Directory.** Ищите сотрудников по имени и логину. Совпадения из каталога добавляются к локальным результатам и ответам Mattermost. Jira и AD подключаются по желанию. Адреса серверов заранее не заданы.
 - **Файлы.** Перетащите файл на чат. Чтобы сменить папку, задержите курсор над ней. Удерживайте Shift для переноса всех вложений сообщения. Оригиналы останутся в черновике до отправки.
 - **Орфография.** Нажмите правой кнопкой на подчёркнутое слово, чтобы выбрать исправление или добавить его в личный словарь. Проверка русского и английского текста работает локально.

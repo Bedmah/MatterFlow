@@ -68,6 +68,7 @@ pub(crate) struct Relay {
     task: Option<Task>,
 }
 impl Relay {
+    pub(super) fn busy_update(&self)->bool { self.task.is_some() || self.drag.is_some() }
     pub fn pending(&self, id: &str) -> bool {
         self.task.as_ref().is_some_and(|t| t.dest == id)
     }

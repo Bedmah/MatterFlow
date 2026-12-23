@@ -73,10 +73,11 @@ pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lan
     let c = &mut d.cfg.ad;
     if c.enabled {c.configured=true;}
     let old = c.clone();
-    ui.label(title("Active Directory", 19.));
-    ui.label(small("Справочник Windows для одного аккаунта Mattermost. Только чтение через LDAPS. Логины и сообщения не изменяются."));
+    ui.horizontal(|ui|{let (r,_)=ui.allocate_exact_size(Vec2::splat(22.),Sense::hover());mark(ui,r.center(),"users-round",20.,acc_color());ui.label(title("Active Directory", 20.));});
+    ui.label(small("Имена сотрудников из домена Windows. Только чтение через LDAPS."));
+    if choices.is_empty() && !c.enabled {ui.label(small("Сначала войдите в Mattermost и выберите аккаунт."));return}
     if !c.enabled
-        && !choices.iter().any(|o| o.1 == c.scope)
+        && !choices.iter().any(|o| o.0==c.slot && o.1 == c.scope)
         && let Some(a) = choices.first()
     {
         c.slot = a.0;
@@ -84,9 +85,10 @@ pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lan
     }
     let owner = choices.iter().find(|x| x.0 == c.slot && x.1 == c.scope);
     ui.add_space(6.);
-    ui.label(small("Связанный аккаунт"));
+    ui.label(small("Связанный аккаунт Mattermost"));
     ComboBox::from_id_salt("ad-owner")
-        .width(ui.available_width().min(440.))
+        .width(ui.available_width().min(540.))
+        .truncate()
         .selected_text(owner.map_or("Нет подключения", |o| o.3.as_str()))
         .show_ui(ui, |ui| {
             for a in &choices {
@@ -103,14 +105,14 @@ pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lan
                 }
             }
         });
+    let owner = choices.iter().find(|x| x.0 == c.slot && x.1 == c.scope);
+    ui.add_space(6.);
     ui.add_enabled_ui(owner.is_some() || c.enabled, |ui| {
-        kit::setting(
-            ui,
-            "users-round",
-            "Использовать Active Directory",
+        let toggle=kit::setting(ui,"users-round","Использовать Active Directory",
             if !c.configured && c.days==0 {"После включения Windows определит домен. Имена будут храниться в защищённом кэше 30 дней. Срок можно изменить или отключить кэш."}else{"Домен определяется Windows только после включения."},
             &mut c.enabled,
         );
+        qa_rect(ui,s,"qa_ad_enable",toggle.rect);
     });
     if old.enabled && (!c.enabled || c.scope != old.scope || c.slot != old.slot)
         || old.disk && !c.disk
@@ -134,7 +136,7 @@ pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lan
         if !c.enabled {
             c.realm.clear()
         }
-        if !old.enabled && c.enabled {
+        if c.enabled && (!old.enabled || old.scope!=c.scope || old.slot!=c.slot) {
             if !c.configured && c.days==0 && !c.hide_names && c.format==0 && !c.search && !c.disk {
                 c.disk=true;c.days=30;c.search=true;
             }

@@ -35,11 +35,14 @@ mod invite;
 mod lookup;
 mod media;
 mod motion;
+mod travel;
 mod nav;
 mod panel;
 mod paste;
 mod uploads;
 mod wallpaper;
+mod graphite;
+use graphite::button_color;
 pub use paste::{Pasted, clipboard_sequence, paste_hook, read_paste};
 mod playback;
 mod popup;
@@ -48,9 +51,11 @@ mod jira;
 mod ad;
 pub mod services;
 mod video;
+mod video_stream;
 mod viewer;
 
 fn bg_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0x121212);}
     if IS_LIGHT.get() {
         Color32::from_rgb(246, 248, 252)
     } else {
@@ -58,6 +63,7 @@ fn bg_color() -> Color32 {
     }
 }
 fn surface_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0x181818);}
     if IS_LIGHT.get() {
         Color32::from_rgb(255, 255, 255)
     } else {
@@ -65,6 +71,7 @@ fn surface_color() -> Color32 {
     }
 }
 fn rail_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0x121212);}
     if IS_LIGHT.get() {
         Color32::from_rgb(231, 238, 249)
     } else {
@@ -72,6 +79,7 @@ fn rail_color() -> Color32 {
     }
 }
 fn line_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0x39393b);}
     if IS_LIGHT.get() {
         Color32::from_rgb(214, 224, 237)
     } else {
@@ -79,6 +87,7 @@ fn line_color() -> Color32 {
     }
 }
 fn field_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0x252526);}
     if IS_LIGHT.get() {
         Color32::from_rgb(235, 241, 248)
     } else {
@@ -86,6 +95,7 @@ fn field_color() -> Color32 {
     }
 }
 fn txt_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0xf5f5f5);}
     if IS_LIGHT.get() {
         Color32::from_rgb(27, 42, 61)
     } else {
@@ -93,6 +103,7 @@ fn txt_color() -> Color32 {
     }
 }
 fn dim_color() -> Color32 {
+    if graphite::active(){return graphite::rgb(0xaeaeaf);}
     if IS_LIGHT.get() {
         Color32::from_rgb(72, 93, 118)
     } else {
@@ -100,6 +111,7 @@ fn dim_color() -> Color32 {
     }
 }
 fn acc_color() -> Color32 {
+    if let Some(i)=graphite::current(){return graphite::link(i)}
     if IS_LIGHT.get() {
         Color32::from_rgb(9, 83, 156)
     } else {
@@ -108,6 +120,7 @@ fn acc_color() -> Color32 {
 }
 const BLUE: Color32 = Color32::from_rgb(38, 104, 210);
 fn selected_color() -> Color32 {
+    if let Some(i)=graphite::current(){return graphite::tinted(i,false)}
     if IS_LIGHT.get() {
         Color32::from_rgb(207, 228, 254)
     } else {
@@ -247,11 +260,13 @@ fn button(s: &str) -> Button<'static> {
 }
 fn primary(s: &str) -> Button<'static> {
     Button::new(title(s, 15.).color(Color32::WHITE))
-        .fill(BLUE)
+        .fill(button_color())
         .stroke(Stroke::NONE)
         .corner_radius(10)
 }
 fn theme(ctx: &Context) {
+    graphite::replace(None);
+    IS_LIGHT.set(false);
     let mut defs = FontDefinitions::default();
     let mut strong = defs.families[&FontFamily::Proportional].clone();
     #[cfg(windows)]
@@ -326,6 +341,17 @@ fn palette(ctx: &Context, light: bool) {
     v.widgets.hovered.expansion = 0.;
     v.widgets.active.expansion = 0.;
     v.widgets.active.bg_stroke = Stroke::new(1_f32, acc_color());
+    if graphite::active(){
+        v.code_bg_color=graphite::rgb(0x202020);
+        v.widgets.noninteractive.bg_fill=surface_color();
+        v.widgets.noninteractive.fg_stroke.color=dim_color();
+        v.widgets.hovered.bg_fill=graphite::rgb(0x303030);
+        v.widgets.active.bg_fill=selected_color();
+        v.widgets.open.weak_bg_fill=selected_color();
+        v.widgets.open.bg_fill=field_color();
+        v.widgets.open.fg_stroke.color=acc_color();
+        v.widgets.open.bg_stroke.color=line_color();
+    }
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.text_styles.insert(TextStyle::Body, font(15.));
@@ -427,6 +453,7 @@ impl App {
     pub fn render_native(&mut self, ctx: &Context, frame: &eframe::Frame) {
         self.desktop.attach(frame, ctx);
         self.render(ctx);
+        protocol::confirm_startup(ctx);
         IN_TRAY.set(self.desktop.hidden)
     }
     // Keep the requested zoom in preferences. Fit only the current window, so
@@ -527,7 +554,11 @@ impl App {
             &mut self.dock,
             &mut self.upgrade,
         );
-        if IS_LIGHT.replace(self.light) != self.light || ctx.style().visuals.dark_mode == self.light
+        let cfg=&self.dock.cfg;
+        if cfg.graphite {self.light=false;}
+        let tone=cfg.graphite.then_some(cfg.graphite_tone);
+        let changed=graphite::replace(tone)!=tone;
+        if IS_LIGHT.replace(self.light) != self.light || changed || ctx.style().visuals.dark_mode == self.light
         {
             palette(ctx, self.light);
         }
@@ -555,11 +586,12 @@ impl App {
                 && !self.dock.detached.contains(&services::Page::Mattermost))
             || self.state.chat.extra.viewer.is_some()
         {
-            self.media.movie = None;
+            self.media.poster = None;self.media.movie = None;
         }
         self.setup_start(ctx);
         self.surface(ctx);
         self.first_chat(ctx);
+        self.desktop.persist_appearance(&self.dock.cfg,self.light);
     }
     fn native_panel(&mut self, ctx: &Context) {
         if self.state.api.is_none() {

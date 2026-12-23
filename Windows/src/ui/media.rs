@@ -13,6 +13,7 @@ struct Item {
 }
 pub(super) struct Media {
     items: HashMap<MediaKey, Item>,
+    pub poster: Option<super::video::Movie>,
     pub movie: Option<super::video::Movie>,
     tx: mpsc::Sender<Packet>,
     rx: mpsc::Receiver<Packet>,
@@ -27,6 +28,7 @@ impl Default for Media {
         let (tx, rx) = mpsc::channel(8);
         Self {
             items: Default::default(),
+            poster: None,
             movie: None,
             tx,
             rx,
@@ -121,50 +123,147 @@ impl Media {
         }
         self.api = s.api.clone();
         self.runtime = Some(s.rt.handle().clone());
+        self.poll_cover(ctx);
         while let Ok((key, frames)) = self.rx.try_recv() {
             self.jobs.remove(&key);
-            let mut cost = 0;
-            let frames = frames
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(img, d)| {
-                    cost += img.pixels.len() * 4;
-                    (
-                        ctx.load_texture("local media", img, TextureOptions::LINEAR),
-                        d,
-                    )
-                })
-                .collect();
-            let now = Instant::now();
-            if matches!(key, MediaKey::Full(_)) {
-                self.items.retain(|k, _| !matches!(k, MediaKey::Full(_)));
-                self.bytes = self.items.values().map(|v| v.cost).sum()
-            }
-            self.items.insert(
-                key,
-                Item {
-                    last: now,
-                    frames,
-                    frame: 0,
-                    deadline: now,
-                    cost,
-                },
-            );
-            self.bytes += cost;
-            while self.items.len() > 256 || self.bytes > 52 << 20 {
-                let Some(k) = self
-                    .items
-                    .iter()
-                    .min_by_key(|(_, v)| v.last)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                self.bytes -= self.items.remove(&k).unwrap().cost;
-            }
+            self.cache(ctx, key, frames);
         }
     }
+    fn cache(&mut self, ctx: &Context, key: MediaKey, frames: Option<Frames>) {
+        if let Some(prev) = self.items.remove(&key) {
+            self.bytes -= prev.cost;
+        }
+        let mut cost = 0;
+        let frames = frames
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(img, d)| {
+                cost += img.pixels.len() * 4;
+                (
+                    ctx.load_texture("local media", img, TextureOptions::LINEAR),
+                    d,
+                )
+            })
+            .collect();
+        let now = Instant::now();
+        if matches!(key, MediaKey::Full(_)) {
+            self.items.retain(|k, _| !matches!(k, MediaKey::Full(_)));
+            self.bytes = self.items.values().map(|v| v.cost).sum()
+        }
+        self.items.insert(
+            key,
+            Item {
+                last: now,
+                frames,
+                frame: 0,
+                deadline: now,
+                cost,
+            },
+        );
+        self.bytes += cost;
+        while self.items.len() > 256 || self.bytes > 52 << 20 {
+            let Some(k) = self
+                .items
+                .iter()
+                .min_by_key(|(_, v)| v.last)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.bytes -= self.items.remove(&k).unwrap().cost;
+        }
+    }
+    // Posters share the session's bounded texture cache, never a disk cache.
+    pub fn video_cover(
+        &mut self,
+        ui: &Ui,
+        f: &FileInfo,
+        visible: bool,
+    ) -> Option<(TextureId, Vec2)> {
+        let now = Instant::now();
+        let key = MediaKey::Preview(f.id.clone());
+        if let Some(item) = self.items.get_mut(&key) {
+            if let Some((tex, _)) = item.frames.first() {
+                item.last = now;
+                return Some((tex.id(), tex.size_vec2()));
+            }
+        }
+        let ctx = ui.ctx();
+        if !visible
+            || self.movie.is_some()
+            || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+        {
+            return None;
+        }
+        if let Some(p) = &mut self.poster {
+            if p.id == f.id {
+                p.seen = true;
+            }
+            return None;
+        }
+        let marker = ui.id().with(("poster-delay", &f.id, self.epoch));
+        let frame = ctx.cumulative_frame_nr();
+        let elapsed = ctx.data_mut(|d| {
+            let v = d.get_temp_mut_or_insert_with(marker, || (frame, now));
+            if frame > v.0 + 1 {
+                v.1 = now;
+            }
+            v.0 = frame;
+            now.duration_since(v.1)
+        });
+        let delay = Duration::from_millis(220);
+        if elapsed < delay {
+            ctx.request_repaint_after(delay - elapsed);
+            return None;
+        }
+        if f.has_preview_image && !self.items.contains_key(&key) {
+            return self.texture(ctx, key);
+        }
+        if self
+            .items
+            .get(&MediaKey::Thumbnail(f.id.clone()))
+            .is_some_and(|v| v.last.elapsed().as_secs() < 120)
+        {
+            return None;
+        }
+        let api = self.api.as_ref()?;
+        let rt = self.runtime.as_ref()?;
+        self.poster = super::video::Movie::open(ctx, api.clone(), rt, f, true);
+        ctx.request_repaint_after(Duration::from_secs(8));
+        None
+    }
+    #[cfg(test)]
+    pub fn has_cover(&self, id: &str) -> bool {
+        self.items
+            .get(&MediaKey::Preview(id.into()))
+            .is_some_and(|item| !item.frames.is_empty())
+    }
+    fn poll_cover(&mut self, ctx: &Context) {
+        let Some(p) = &mut self.poster else { return };
+        if !std::mem::take(&mut p.seen) {
+            self.poster = None;
+            ctx.request_repaint();
+            return;
+        }
+        let Some(frame) = p.cover() else { return };
+        let key = if frame.is_some() {
+            MediaKey::Preview(p.id.clone())
+        } else {
+            MediaKey::Thumbnail(p.id.clone())
+        };
+        self.poster = None;
+        self.cache(ctx, key, frame.map(|img| vec![(img, Duration::ZERO)]));
+        ctx.request_repaint();
+    }
     pub fn start_clip(&mut self, ctx: &Context, f: &FileInfo, poster: bool) {
+        if let Some(mut pending) = self.poster.take()
+            && pending.id == f.id
+            && !poster
+            && pending.play_cover()
+        {
+            self.movie = Some(pending);
+            return;
+        }
         if let (Some(api), Some(rt)) = (&self.api, &self.runtime) {
             self.movie = super::video::Movie::open(ctx, api.clone(), rt, f, poster);
         }
@@ -194,7 +293,11 @@ impl Media {
                     img[(x, y)] = if (u - 0.65).hypot((v - 0.38) * h as f32 / w as f32) < 0.093 {
                         Color32::from_rgb(255, 230, 167)
                     } else if v > 0.81 + (u * 8.).cos() * 0.13 {
-                        Color32::from_rgb(32, 58, 87)
+                        if graphite::active() {
+                            selected_color()
+                        } else {
+                            Color32::from_rgb(32, 58, 87)
+                        }
                     } else if v > 0.61 + (u * 9.).sin() * 0.16 {
                         Color32::from_rgb(67, 107, 143)
                     } else {

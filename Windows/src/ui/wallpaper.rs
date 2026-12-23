@@ -62,6 +62,42 @@ fn color(v: [u8; 3]) -> Color32 {
     Color32::from_rgb(v[0], v[1], v[2])
 }
 impl Style {
+    fn neutral(&self) -> bool {
+        graphite::active()
+            && self.package.is_none()
+            && self.pattern == Some(0)
+            && self.manual != Some(true)
+            && self.fill == Fill::Gradient
+            && COLORS
+                .iter()
+                .any(|pair| self.start == rgb(pair[0][0]) && self.end == rgb(pair[0][1]))
+    }
+    fn colors(&self) -> ([u8; 3], [u8; 3]) {
+        if self.neutral() {
+            ([18; 3], [18; 3])
+        } else {
+            (self.start, self.end)
+        }
+    }
+
+    // Switch only palette-derived colours. Keep the actual pattern, photo, custom
+    // colours and manual opacity independent of the chrome.
+    fn for_palette(&self, light: bool) -> Self {
+        let mut next = self.clone();
+        if self.fill == Fill::Gradient
+            && let Some(pair) = COLORS.iter().find(|pair| {
+                let [a, b, _] = pair[(!light) as usize];
+                self.start == rgb(a) && self.end == rgb(b)
+            })
+        {
+            next.start = rgb(pair[light as usize][0]);
+            next.end = rgb(pair[light as usize][1]);
+        }
+        if self.manual == Some(false) && self.package.is_none() {
+            next.opacity = if light { 5 } else { 7 };
+        }
+        next
+    }
     pub(super) fn migrate(&mut self, light: bool) {
         if self.manual.is_some() {
             return;
@@ -97,6 +133,21 @@ impl Style {
 }
 pub(super) fn scope(s: &Controller, light: bool) -> String {
     format!("{}-{}-{}", s.slot, s.chat.dm_scope, light as u8)
+}
+fn existing_key(s: &Controller, cfg: &services::Prefs, light: bool) -> String {
+    // When two legacy presets differ, keep the one visible at migration.
+    // Never overwrite the other saved preset on a mere theme switch.
+    let light = cfg.original_wall_light.unwrap_or(light);
+    let own = scope(s, light);
+    if cfg.wallpapers.contains_key(&own) || cfg.local_overlays.contains_key(&own) {
+        return own;
+    }
+    let other = scope(s, !light);
+    if cfg.wallpapers.contains_key(&other) || cfg.local_overlays.contains_key(&other) {
+        other
+    } else {
+        own
+    }
 }
 macro_rules! masks {
     ($index:literal) => {
@@ -184,16 +235,20 @@ struct Photo {
     path: Option<PathBuf>,
     job: Option<Receiver<Option<ColorImage>>>,
     texture: Option<TextureHandle>,
+    retry: Option<std::time::Instant>,
 }
 impl Photo {
     fn ensure(&mut self, ui: &Ui, s: &Controller, path: &Path) {
-        if self.path.as_deref() != Some(path) {
+        if self.path.as_deref() != Some(path)
+            || self.retry.is_some_and(|t| std::time::Instant::now() >= t)
+        {
             let (tx, rx) = mpsc::sync_channel(1);
             let ctx = ui.ctx().clone();
             let file = path.to_owned();
             *self = Self {
                 path: Some(file.clone()),
                 job: Some(rx),
+                retry: None,
                 texture: None,
             };
             s.rt.spawn_blocking(move || {
@@ -213,7 +268,13 @@ impl Photo {
                         TextureOptions::LINEAR,
                     ))
                 }
-                _ => {}
+                _ => {
+                    let wait = Duration::from_secs(30);
+                    self.retry = Some(std::time::Instant::now() + wait);
+                    if !s.paused && s.foreground {
+                        ui.ctx().request_repaint_after(wait);
+                    }
+                }
             }
             self.job = None;
         }
@@ -247,7 +308,7 @@ impl Cache {
         joined.then_some(team.name.as_str())
     }
     pub(super) fn offer_default(&self, s: &Controller, cfg: &services::Prefs, light: bool) -> bool {
-        let key = scope(s, light);
+        let key = existing_key(s, cfg, light);
         self.local.managed()
             && self.local.team(s).is_some()
             && !cfg.wallpapers.contains_key(&key)
@@ -347,11 +408,15 @@ impl Cache {
             }
             st = &default;
         }
-        let a = color(st.start);
+        // Keep explicit custom colours and photos. Neutralize only the bundled
+        // gradients, without writing the derived colours into the saved style.
+        let neutral = st.neutral();
+        let (start, end) = st.colors();
+        let a = color(start);
         let b = if st.fill == Fill::Solid {
             a
         } else {
-            color(st.end)
+            color(end)
         };
         gradient(&painter, r, a, b);
         if st.package.is_some() {
@@ -367,35 +432,111 @@ impl Cache {
                 .max(1.);
             let id = self.texture(ui, index, if preview < 0.5 { 256. } else { pixels });
             let uv = Rect::from_min_size(Pos2::ZERO, r.size() * (ppp / pixels));
-            let tint = color(rgb(COLORS[index as usize][light as usize][2]))
-                .gamma_multiply(st.opacity.min(35) as f32 / 100.);
+            let tint = (if neutral {
+                dim_color()
+            } else {
+                color(rgb(COLORS[index as usize][light as usize][2]))
+            })
+            .gamma_multiply(st.opacity.min(35) as f32 / 100.);
             painter.image(id, r, uv, tint);
+        }
+    }
+    fn resolve(&self, cfg: &services::Prefs, key: &str, light: bool) -> Option<Style> {
+        if let Some(st) = cfg
+            .local_overlays
+            .get(key)
+            .filter(|st| self.local.available(st))
+        {
+            return Some(st.clone());
+        }
+        if let Some(st) = cfg
+            .wallpapers
+            .get(key)
+            .filter(|st| st.package.is_none() || self.local.available(st))
+        {
+            return Some(st.clone());
+        }
+        if self.local.managed()
+            && !cfg.local_overlays.contains_key(key)
+            && !cfg.wallpapers.contains_key(key)
+        {
+            return self
+                .local
+                .choice(light, Lang(false))
+                .map(|(_, style)| style);
+        }
+        None
+    }
+    fn selected(&self, cfg: &services::Prefs, key: &str, light: bool) -> Option<Style> {
+        let mut style = self.resolve(cfg, key, light)?.for_palette(light);
+        if style.manual == Some(false)
+            && self.local.available(&style)
+            && let Some((_, base)) = self.local.choice(light, Lang(false))
+        {
+            style.opacity = base.opacity;
+        }
+        Some(style)
+    }
+    fn apply(&self, cfg: &mut services::Prefs, s: &Controller, st: &Style) {
+        for palette in [false, true] {
+            let key = scope(s, palette);
+            let mut choice = st.for_palette(palette);
+            if self.local.available(st) {
+                if st.manual == Some(false)
+                    && let Some((_, base)) = self.local.choice(palette, Lang(false))
+                {
+                    choice.opacity = base.opacity;
+                }
+                cfg.local_overlays.insert(key, choice);
+            } else {
+                cfg.local_overlays.remove(&key);
+                cfg.wallpapers.insert(key, choice);
+            }
         }
     }
     pub fn feed(&mut self, ui: &Ui, s: &Controller, cfg: &services::Prefs, light: bool) {
         let r = ui.available_rect_before_wrap();
-        self.local.sync(ui, s);
-        let key = scope(s, light);
-        let base = Style::preset(light, 0);
-        let overlay = cfg.local_overlays.get(&key);
-        let automatic = self
-            .local
-            .managed()
-            .then(|| self.local.choice(light, Lang(false)))
-            .flatten();
-        let style = overlay
-            .filter(|st| self.local.available(st))
-            .or_else(|| cfg.wallpapers.get(&key))
-            .or_else(|| automatic.as_ref().map(|(_, style)| style))
-            .unwrap_or(&base);
-        if cfg.classic && !self.local.available(style) {
+        let key = existing_key(s, cfg, light);
+        let explicit = cfg.wallpapers.contains_key(&key) || cfg.local_overlays.contains_key(&key);
+        self.local.sync(
+            ui,
+            s,
+            cfg.local_overlays.contains_key(&key)
+                || cfg
+                    .wallpapers
+                    .get(&key)
+                    .is_some_and(|v| v.package.is_some()),
+        );
+        let style = self.selected(cfg, &key, light);
+        if cfg.classic && !explicit && style.is_none() {
             ui.painter().rect_filled(r, 0, bg_color());
             return;
         }
+        let style = style.unwrap_or_else(|| Style::preset(light, 0));
         if style.fill != Fill::Photo && self.edit.is_none() {
             self.photo = Default::default();
         }
-        self.paint(ui, s, r, style, light, 1.);
+        self.paint(ui, s, r, &style, light, 1.);
+        if cfg.classic {
+            // Classic text sits directly on the wallpaper. Keep it legible on a
+            // bright photo or an arbitrary manually chosen fill.
+            let user_fill = style.fill != Fill::Gradient
+                || !COLORS.iter().any(|pair| {
+                    let [a, b, _] = pair[light as usize];
+                    style.start == rgb(a) && style.end == rgb(b)
+                });
+            let shade = if user_fill {
+                0.80
+            } else if style.opacity > 12 {
+                0.32
+            } else {
+                0.
+            };
+            if shade > 0. {
+                ui.painter()
+                    .rect_filled(r, 0, bg_color().gamma_multiply(shade));
+            }
+        }
     }
 
     pub fn settings(
@@ -406,11 +547,12 @@ impl Cache {
         light: bool,
         l: Lang,
     ) -> bool {
-        let key = scope(s, light);
+        let key = existing_key(s, cfg, light);
         let t = |a, b| l.t(a, b);
-        if key != self.owner {
+        let owner = scope(s, light);
+        if owner != self.owner {
             self.cancel();
-            self.owner = key.clone();
+            self.owner = owner;
         }
         let preset = Style::preset(light, 0);
         if let Some(rx) = &self.mounting
@@ -422,25 +564,13 @@ impl Cache {
                 self.edit = None;
             }
         }
-        self.local.sync(ui, s);
+        self.local.sync(ui, s, true);
+        let editing = self.edit.is_some();
         let mut st = self
             .edit
             .take()
             .filter(|v| v.package.is_none() || self.local.available(v))
-            .or_else(|| {
-                cfg.local_overlays
-                    .get(&key)
-                    .filter(|v| self.local.available(v))
-                    .cloned()
-            })
-            .or_else(|| cfg.wallpapers.get(&key).cloned())
-            .or_else(|| {
-                self.local
-                    .managed()
-                    .then(|| self.local.choice(light, l))
-                    .flatten()
-                    .map(|(_, st)| st)
-            })
+            .or_else(|| self.selected(cfg, &key, light))
             .unwrap_or_else(|| preset.clone());
         if let Some(rx) = &self.chooser
             && let Ok(choice) = rx.try_recv()
@@ -448,6 +578,9 @@ impl Cache {
             self.chooser = None;
             if let Some(path) = choice {
                 st.package = None;
+                if self.photo.path.as_ref() == Some(&path) && self.photo.texture.is_none() {
+                    self.photo = Default::default();
+                }
                 st.photo = Some(path);
                 st.fill = Fill::Photo;
                 self.trial = Default::default();
@@ -480,9 +613,9 @@ impl Cache {
                 b,
                 12,
                 if i == 0 {
-                    surface_color()
+                    feed::incoming()
                 } else {
-                    selected_color()
+                    feed::outgoing()
                 },
             );
             p.galley(
@@ -491,10 +624,77 @@ impl Cache {
                 txt_color(),
             );
         }
-        if cfg.classic && !self.local.available(&st) {
+        let missing = cfg
+            .local_overlays
+            .get(&key)
+            .or_else(|| cfg.wallpapers.get(&key))
+            .is_some_and(|v| v.package.is_some() && !self.local.available(v));
+        if missing && !self.local.waiting() {
             ui.label(small(t(
-                "В классическом виде останется однотонный фон.",
-                "Classic view uses a solid background.",
+                "Сохранённый пакет недоступен. Проверьте подключение пакета для этого аккаунта.",
+                "Saved package unavailable. Check this account’s local package.",
+            )));
+        }
+        if let Some((name, mut sample)) = self.local.choice(light, l) {
+            let active = self.local.available(&st);
+            let (tile, b) = ui.allocate_exact_size(vec2(w, 49.), Sense::click());
+            let normal = sample.opacity;
+            sample.opacity = 32;
+            self.paint(ui, s, tile, &sample, light, 0.36);
+            sample.opacity = normal;
+            let p = ui.painter().with_clip_rect(tile.intersect(ui.clip_rect()));
+            p.rect_stroke(
+                tile,
+                0,
+                Stroke::new(
+                    if active { 2_f32 } else { 1_f32 },
+                    if active || b.hovered() {
+                        acc_color()
+                    } else {
+                        line_color()
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let label = p.layout_no_wrap(name.clone(), semibold(14.), txt_color());
+            let badge = Rect::from_min_size(
+                tile.left_top() + vec2(9., 10.),
+                vec2((label.size().x + 20.).min(w - 52.), 29.),
+            );
+            p.rect_filled(
+                badge,
+                7,
+                if active {
+                    selected_color()
+                } else {
+                    field_color()
+                },
+            );
+            truncated(
+                ui,
+                badge.left_center() + vec2(10., 0.),
+                &name,
+                semibold(14.),
+                txt_color(),
+                badge.width() - 18.,
+            );
+            if active {
+                mark(
+                    ui,
+                    tile.right_center() - vec2(21., 0.),
+                    "check",
+                    18.,
+                    acc_color(),
+                );
+            }
+            qa_rect(ui, s, "qa_local_mask", tile);
+            if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                st = sample;
+            }
+        } else if self.local.waiting() {
+            ui.label(small(t(
+                "Проверяем локальное оформление…",
+                "Checking local appearance…",
             )));
         }
         let labels = [
@@ -563,48 +763,6 @@ impl Cache {
                     }
                 }
             });
-        }
-        if let Some((name, mut sample)) = self.local.choice(light, l) {
-            let active = self.local.available(&st);
-            let width = ((w - ui.spacing().item_spacing.x * 2.) / 3.).floor();
-            let (tile, b) = ui.allocate_exact_size(vec2(width, 69.), Sense::click());
-            let normal = sample.opacity;
-            sample.opacity = 32;
-            self.paint(ui, s, tile, &sample, light, 0.36);
-            sample.opacity = normal;
-            let p = ui.painter().with_clip_rect(tile.intersect(ui.clip_rect()));
-            let g = p.layout_no_wrap(name, semibold(12.), txt_color());
-            let badge = Rect::from_min_size(
-                tile.left_bottom() + vec2(5., -27.),
-                vec2((g.size().x + 16.).min(width - 9.), 22.),
-            );
-            p.rect_filled(
-                badge,
-                7,
-                if active {
-                    selected_color()
-                } else {
-                    field_color()
-                },
-            );
-            p.galley(badge.center() - g.size() * 0.5, g, txt_color());
-            p.rect_stroke(
-                tile,
-                0,
-                Stroke::new(
-                    if active { 2.0_f32 } else { 1.0_f32 },
-                    if active || b.hovered() {
-                        acc_color()
-                    } else {
-                        line_color()
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            qa_rect(ui, s, "qa_local_mask", tile);
-            if b.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                st = sample;
-            }
         }
         ui.add_space(4.);
         ui.horizontal_wrapped(|ui| {
@@ -698,10 +856,15 @@ impl Cache {
         } else {
             ui.horizontal(|ui| {
                 ui.label(small(t("Заливка", "Fill")));
-                ui.color_edit_button_srgb(&mut st.start);
+                let (mut start, mut end) = st.colors();
+                let mut changed = ui.color_edit_button_srgb(&mut start).changed();
                 if st.fill == Fill::Gradient {
                     ui.label("→");
-                    ui.color_edit_button_srgb(&mut st.end);
+                    changed |= ui.color_edit_button_srgb(&mut end).changed();
+                }
+                if changed {
+                    st.start = start;
+                    st.end = end;
                 }
             });
             if st.pattern.is_some() || st.package.is_some() {
@@ -741,20 +904,14 @@ impl Cache {
                 if st.fill == Fill::Photo && self.trial.path == st.photo {
                     self.photo = std::mem::take(&mut self.trial);
                 }
-                if self.local.available(&st) {
-                    cfg.local_overlays.insert(key, st.clone());
-                } else {
-                    cfg.local_overlays.remove(&key);
-                    // An explicit default remains a choice even while a package is absent.
-                    cfg.wallpapers.insert(key, st.clone());
-                }
+                self.apply(cfg, s, &st);
                 leave = true;
             }
         });
         if leave {
             self.cancel();
         } else {
-            if !self.local.waiting() {
+            if editing || !self.local.waiting() {
                 self.edit = Some(st);
             }
         }
@@ -764,6 +921,128 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wall22_missing_overlay_and_graphite_never_overwrite_an_explicit_choice() {
+        let mut cfg = services::Prefs::default();
+        let mut selected = Style::preset(false, 4);
+        selected.opacity = 0;
+        selected.manual = Some(true);
+        cfg.wallpapers.insert("scope".into(), selected.clone());
+        let mut overlay = Style::preset(false, 0);
+        overlay.package = Some("missing".into());
+        overlay.pattern = None;
+        cfg.local_overlays.insert("scope".into(), overlay);
+        let wall = Cache::default();
+        assert!(wall.resolve(&cfg, "other", false).is_none());
+        let style = wall.resolve(&cfg, "scope", false).unwrap();
+        assert!(style == selected);
+        graphite::replace(Some(5));
+        assert_eq!(Style::preset(false, 0).colors(), ([18; 3], [18; 3]));
+        assert_eq!(style.colors(), (selected.start, selected.end));
+        let mut custom = style.clone();
+        custom.start = [11, 20, 19];
+        assert_eq!(custom.colors().0, custom.start);
+        graphite::replace(None);
+        assert_eq!(style.colors(), (selected.start, selected.end));
+        assert_eq!(
+            cfg.local_overlays["scope"].package.as_deref(),
+            Some("missing")
+        );
+    }
+    #[test]
+    fn wall22_cross_palette_selection_is_account_scoped() {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.chat.dm_scope = "account".into();
+        let mut cfg = services::Prefs::default();
+        let cache = Cache::default();
+        let mut photo = Style::preset(true, 0);
+        photo.photo = Some(PathBuf::from("sample.png"));
+        photo.fill = Fill::Photo;
+        cfg.wallpapers.insert(scope(&a.state, true), photo.clone());
+        let key = existing_key(&a.state, &cfg, false);
+        assert!(cache.selected(&cfg, &key, false).unwrap().photo == photo.photo);
+        cfg.wallpapers
+            .insert(scope(&a.state, false), Style::preset(false, 1));
+        cfg.original_wall_light = Some(true);
+        for light in [false, true] {
+            let key = existing_key(&a.state, &cfg, light);
+            assert!(cache.selected(&cfg, &key, light).unwrap().photo == photo.photo);
+        }
+        let mut new = Style::preset(false, 3);
+        new.manual = Some(true);
+        new.opacity = 22;
+        cache.apply(&mut cfg, &a.state, &new);
+        for light in [false, true] {
+            let s = cache
+                .selected(&cfg, &scope(&a.state, light), light)
+                .unwrap();
+            assert_eq!(s.pattern, Some(3));
+            assert_eq!(s.opacity, 22);
+            assert_eq!(s.start, Style::preset(light, 3).start);
+        }
+        a.state.chat.dm_scope = "different".into();
+        assert!(
+            cache
+                .selected(&cfg, &existing_key(&a.state, &cfg, false), false)
+                .is_none()
+        );
+    }
+    #[test]
+    fn wall22_retry_missing_photo() {
+        let ctx = Context::default();
+        let a = App::new(&ctx, false);
+        let path = std::env::temp_dir().join(format!("mf-photo-{}.png", rand::random::<u64>()));
+        let mut photo = Photo::default();
+        for present in [false, true] {
+            if present {
+                std::fs::write(&path, MASKS[2][0]).unwrap();
+                photo.retry = Some(std::time::Instant::now());
+            }
+            let start = std::time::Instant::now();
+            loop {
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| photo.ensure(ui, &a.state, &path));
+                });
+                if photo.job.is_none() {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if present {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert_eq!(photo.texture.is_some(), present);
+            assert_eq!(photo.retry.is_some(), !present);
+        }
+    }
+    #[test]
+    fn wall22_explicit_background_survives_reload_in_both_layouts() {
+        let ctx = Context::default();
+        let mut a = App::new(&ctx, false);
+        a.state.chat.dm_scope = "fixture".into();
+        for light in [false, true] {
+            for classic in [true, false] {
+                let mut cfg = services::Prefs::default();
+                cfg.classic = classic;
+                let key = scope(&a.state, light);
+                cfg.wallpapers.insert(key, Style::preset(light, 4));
+                let saved = serde_json::to_vec(&cfg).unwrap();
+                let restored =
+                    services::Services::new(serde_json::from_slice(&saved).unwrap(), true);
+                let mut wall = Cache::default();
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default()
+                        .show(ctx, |ui| wall.feed(ui, &a.state, &restored.cfg, light));
+                });
+                assert!(
+                    wall.masks.keys().any(|(i, _)| *i == 4),
+                    "missing chosen texture, classic={classic}, light={light}"
+                );
+            }
+        }
+    }
     #[test]
     fn automatic_opacity_is_migrated_once() {
         for light in [true, false] {

@@ -303,7 +303,7 @@ pub(super) fn nav(ui: &mut Ui, key: &str, label: &str, on: bool, count: i64) -> 
     if count > 0 {
         let a = pos2(r.right() - 20., r.center().y);
         ui.painter()
-            .rect_filled(Rect::from_center_size(a, vec2(32., 20.)), 10, BLUE);
+            .rect_filled(Rect::from_center_size(a, vec2(32., 20.)), 10, button_color());
         ui.painter().text(
             a,
             Align2::CENTER_CENTER,
