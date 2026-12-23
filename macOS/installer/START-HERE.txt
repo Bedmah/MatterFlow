@@ -1,61 +1,16 @@
-MatterFlow @VERSION@ Beta   /   macOS 12+   /   Intel и Apple Silicon
-English instructions below
+Как установить MatterFlow @VERSION@ на Mac
 
-УСТАНОВКА НА MAC
+1. Если MatterFlow запущен, закройте его клавишами ⌘Q.
+2. Откройте MatterFlow-@VERSION@-universal.pkg и нажмите «Продолжить» → «Установить».
+3. После установки откройте Finder → «Программы» → MatterFlow.
 
-1. Распакуйте ZIP двойным щелчком. Если Safari уже распаковал его, откройте
-   полученную папку. Закройте запущенный MatterFlow через ⌘Q.
-2. Убедитесь, что скачали файлы из выпуска проекта
-   https://github.com/Bedmah/MatterFlow/releases/tag/macos-v@VERSION@
-   В Терминале в папке с установщиком выполните
-   shasum -a 256 MatterFlow-@VERSION@-universal.pkg
-   Сравните результат со строкой PKG в SHA256SUMS.txt на странице выпуска.
-3. Откройте MatterFlow-@VERSION@-universal.pkg. После установки запустите
-   MatterFlow из папки «Программы».
+Если Mac не может проверить разработчика
 
-ЕСЛИ MAC НЕ ДАЁТ ОТКРЫТЬ ФАЙЛ
+Продолжайте, только если скачали файл с GitHub проекта MatterFlow и доверяете ему.
 
-В этой бета-версии нет подписи Developer ID и нотариализации Apple.
-Следующие действия подходят только для предупреждения о неподтверждённом
-разработчике или невозможности проверить файл. Продолжайте, только если
-доверяете источнику и контрольная сумма совпала.
+1. Закройте предупреждение. Файл оставьте на диске.
+2. Откройте  → «Системные настройки» → «Конфиденциальность и безопасность».
+3. Прокрутите вниз до MatterFlow и нажмите «Всё равно открыть». Подтвердите открытие и продолжите установку.
 
-• Закройте предупреждение, оставив файл на диске.
-• Откройте меню  → «Системные настройки» → «Конфиденциальность
-  и безопасность». Прокрутите вниз до раздела «Безопасность».
-  На macOS 12 откройте «Защита и безопасность» → «Основные».
-• Найдите запись именно о MatterFlow. Нажмите «Всё равно открыть»
-  (Open Anyway, в некоторых версиях «Подтвердить вход»), подтвердите
-  действие и следуйте указаниям установщика. Могут понадобиться права
-  администратора. Если кнопки нет, снова откройте PKG и вернитесь
-  в настройки. На служебном Mac обратитесь к администратору.
-
-Если сумма не совпадает, файл повреждён или macOS обнаружила угрозу,
-остановитесь. Не отключайте Gatekeeper.
-https://support.apple.com/ru-ru/102445
-
-────────────────────────────────────────────────────────────
-
-INSTALL ON MAC
-
-1. Unzip the download if necessary. Quit MatterFlow with ⌘Q.
-2. Check that the download came from
-   https://github.com/Bedmah/MatterFlow/releases/tag/macos-v@VERSION@
-   In Terminal, in the extracted folder, run
-   shasum -a 256 MatterFlow-@VERSION@-universal.pkg
-   Compare the result with the PKG entry in SHA256SUMS.txt on GitHub.
-3. Open MatterFlow-@VERSION@-universal.pkg, follow the installer and launch
-   MatterFlow from Applications. Administrator approval may be required.
-
-IF MACOS CANNOT VERIFY THE DEVELOPER
-
-This beta lacks Developer ID signing and Apple notarization. Only proceed
-if you trust the source and the checksum matches. Dismiss the warning
-without moving the file to the Trash. Choose Apple menu → System Settings
-→ Privacy & Security. Scroll to Security. On macOS 12, use System Preferences
-→ Security & Privacy → General. For MatterFlow, select Open Anyway and
-confirm. If the option is missing, try opening the PKG again, then return
-to settings. On managed devices, contact your administrator.
-
-Stop if the checksum differs, the file is damaged or macOS reports malware.
-Keep Gatekeeper enabled. https://support.apple.com/en-us/102445
+В macOS 12 нужная кнопка находится в разделе «Защита и безопасность» → «Основные».
+Если Mac сообщает об угрозе или повреждении файла, не открывайте его.

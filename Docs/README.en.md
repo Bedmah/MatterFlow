@@ -79,7 +79,7 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 [Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
 
-1. Unzip the download and open **START-HERE.txt**. Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
+1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
 2. Open the PKG and follow the installer. Administrator approval may be required. Launch MatterFlow from Applications.
 
 **If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.
