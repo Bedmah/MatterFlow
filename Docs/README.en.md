@@ -6,9 +6,13 @@
 <p><strong>Independent Mattermost client for Windows, macOS and Android</strong><br>
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="332" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>&nbsp;&nbsp;
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="332" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a><br>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg"><img src="../Assets/Badges/download-en-macos.svg" width="332" alt="Download for macOS · 0.0.1 Beta · Universal PKG"></a></p>
+<p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.1 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a>
+</p>
+<p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
+
 <p><strong>MatterFlow for Windows, macOS and Android includes the Russian Trusted Root CA certificate.</strong><br>
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
@@ -73,9 +77,14 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### macOS 12+
 
-[Download the universal PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg) and verify its [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q. Open the installer, authorize installation as an administrator and launch MatterFlow from Applications.
+[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
 
-**The installer is unsigned.** The app is ad hoc signed and has no Apple notarization. If macOS blocks it, review [Apple’s guidance](https://support.apple.com/en-us/102445) and proceed only if you trust the source.
+1. Unzip the download and open **START-HERE.txt**. Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
+2. Open the PKG and follow the installer. Administrator approval may be required. Launch MatterFlow from Applications.
+
+**If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.
+
+Stop if the file is damaged or macOS reports malware. For managed devices, contact your administrator. [Apple’s guidance](https://support.apple.com/en-us/102445)
 
 ## What to try in 0.2.2 Beta
 

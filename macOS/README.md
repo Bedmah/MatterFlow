@@ -4,9 +4,16 @@
 
 ## Запуск
 
-[Скачайте установщик](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg) и сверьте его [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Закройте MatterFlow через ⌘Q, откройте PKG и подтвердите установку с правами администратора. Запустите MatterFlow из «Программ».
+[Скачайте ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [SHA-256 архива](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
 
-**Установщик не подписан Developer ID.** У приложения локальная подпись ad hoc. Нотариализации Apple нет. Если macOS блокирует открытие, проверьте источник файла и следуйте [инструкции Apple](https://support.apple.com/ru-ru/102445) только при доверии к сборке.
+1. Распакуйте ZIP и откройте **START-HERE.txt**. Сверьте SHA-256 установщика с [контрольной суммой выпуска](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Если MatterFlow уже запущен, закройте его через ⌘Q.
+2. Откройте PKG. Для установки могут понадобиться права администратора. После установки запустите MatterFlow из «Программ».
+
+**Если Mac не может проверить разработчика.** В бета-версии нет подписи Developer ID и нотариализации Apple. Если доверяете источнику и сумма совпала, закройте предупреждение. Сразу откройте ** → Системные настройки → Конфиденциальность и безопасность**. В разделе «Безопасность» найдите MatterFlow, нажмите **«Всё равно открыть»** (Open Anyway) и подтвердите действие. В macOS 12 откройте «Защита и безопасность» → «Основные».
+
+Если файл повреждён или система сообщает об угрозе, остановитесь. На корпоративном Mac уточните ограничения у администратора. [Рекомендации Apple](https://support.apple.com/ru-ru/102445)
+
+## Первый запуск
 
 1. Выберите Mattermost или eXpress и укажите адрес сервера.
 2. Если нужны уведомления, разрешите их в системном запросе. Проверка доступна в настройках уведомлений.
@@ -44,6 +51,25 @@
 
 Корпоративный профиль устройства читается из `/Library/Managed Preferences/io.matterflow.desktop.plist`. Поддерживаются логические поля `Managed`, `AllowUpdates`, `AllowEmbeddedRoot` и списки HTTPS-источников `ServiceOrigins`, `TrustedOrigins`, разделённые точкой с запятой.
 
+## Разработка на другом Mac
+
+Установите Xcode Command Line Tools командой `xcode-select --install`, затем [Rust через rustup](https://rustup.rs/). Проверьте SDK и Python. Для первой сборки нужен интернет.
+
+```sh
+xcrun --sdk macosx --show-sdk-version
+python3 --version
+git clone https://github.com/Bedmah/MatterFlow.git
+cd MatterFlow
+export PATH="$HOME/.cargo/bin:$PATH"
+export MACOSX_DEPLOYMENT_TARGET=12.0
+rustup update stable
+cargo check --locked --manifest-path macOS/Cargo.toml
+```
+
+Клонируйте весь репозиторий. Упаковка использует корневой `LICENSE`, а тесты читают `versionall.txt`. Исходники приложения, мост Objective-C, ресурсы, модель имён, Cargo.lock и инструменты сборки находятся в `macOS/`. Пароли, профиль пользователя и ключи подписи для сборки не нужны.
+
+Для сборки с фоном YADRO перед упаковкой выполните `./macOS/tools/restore-yadro.sh` из корня проекта. Скрипт получает официальный APK проекта для Android 0.0.2, сверяет SHA-256 пакета и маски, сохраняет только маску в `macOS/private/`. Уже существующий файл остаётся на месте. Без этого шага приложение собирается со стандартными фонами.
+
 ## Сборка
 
 Нужны Python 3, Xcode Command Line Tools с SDK macOS 14 или новее и Rust stable с поддержкой edition 2024. Из корня репозитория выполните
@@ -54,9 +80,20 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 ./macOS/package.sh
 cd macOS/releases
 shasum -a 256 -c SHA256SUMS.txt
+shasum -a 256 -c MatterFlow-*.zip.sha256
+cd ../..
 ```
 
 Сценарий собирает обе архитектуры, объединяет их через lipo, создаёт иконку из фирменного знака проекта и проверяет подпись приложения. Версия для macOS берётся из поля `CFBundleShortVersionString` в `macOS/Info.plist`. Сборка Rust и сценарий упаковки используют одно значение.
+
+Для запуска без установки распакуйте локальную сборку во временный каталог. Сначала закройте запущенный MatterFlow. Профиль и Связка ключей общие для обеих копий.
+
+```sh
+out=$(mktemp -d)
+version=$(plutil -extract CFBundleShortVersionString raw macOS/Info.plist)
+pkgutil --expand-full "macOS/releases/MatterFlow-$version-universal.pkg" "$out/pkg"
+open "$out/pkg/MatterFlowCore.pkg/Payload/MatterFlow.app"
+```
 
 ## Обновления macOS
 
@@ -71,7 +108,7 @@ shasum -a 256 -c SHA256SUMS.txt
 ### Публикация следующей версии
 
 1. Обновите версию в `macOS/Cargo.toml`, `macOS/Cargo.lock` и `CFBundleShortVersionString` и увеличьте `CFBundleVersion` в `macOS/Info.plist`. Запустите `macOS/package.sh`.
-2. Опубликуйте выпуск с тегом `macos-vX.Y.Z`, установщиком `MatterFlow-X.Y.Z-universal.pkg`, `SBOM.json` и `SHA256SUMS.txt`. Для бета-версии выберите Pre-release.
+2. Опубликуйте выпуск с тегом `macos-vX.Y.Z`, установщиком `MatterFlow-X.Y.Z-universal.pkg`, комплектом `MatterFlow-X.Y.Z-universal.zip`, его файлом `.zip.sha256`, `SBOM.json` и `SHA256SUMS.txt`. Для бета-версии выберите Pre-release.
 3. Проверьте доступность файлов и только затем обновите строку `macos - "X.Y.Z"` в `versionall.txt` ветки `main`. Строки Android и Windows оставьте без изменений.
 4. Запустите предыдущую версию и дождитесь появления кнопки обновления. Проверьте описание, ссылку на главную страницу проекта и загрузку пакета. Скачивание выполняется через браузер. Закройте MatterFlow и откройте PKG.
 

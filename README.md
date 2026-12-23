@@ -6,9 +6,13 @@
 <p><strong>Независимый клиент Mattermost для Windows, macOS и Android</strong><br>
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows и macOS также доступен eXpress.</p>
 
-<p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="332" alt="Скачать для Windows · 0.2.2 Beta · x64 · EXE"></a>&nbsp;&nbsp;
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="Assets/Badges/download-ru-android.svg" width="332" alt="Скачать для Android · 0.0.2 Beta · Android 9+ · APK"></a><br>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg"><img src="Assets/Badges/download-ru-macos.svg" width="332" alt="Скачать для macOS · 0.0.1 Beta · Universal PKG"></a></p>
+<p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.2 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip"><img src="Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.1 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.2 Beta · Android 9+ · APK"></a>
+</p>
+<p>В ZIP для Mac лежат установщик и инструкция. <a href="#macos-12">Что делать, если файл не открывается?</a></p>
+
 <p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows, macOS и Android.</strong><br>
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
@@ -73,9 +77,14 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ### macOS 12+
 
-[Скачайте установщик](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg) и сверьте его [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Закройте MatterFlow через ⌘Q, откройте PKG и подтвердите установку с правами администратора. Запустите MatterFlow из «Программ».
+[Скачайте ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [SHA-256 архива](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
 
-**Установщик не подписан Developer ID.** У приложения локальная подпись ad hoc. Нотариализации Apple нет. Если macOS блокирует открытие, проверьте источник файла и следуйте [инструкции Apple](https://support.apple.com/ru-ru/102445) только при доверии к сборке.
+1. Распакуйте ZIP и откройте **START-HERE.txt**. Сверьте SHA-256 установщика с [контрольной суммой выпуска](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Если MatterFlow уже запущен, закройте его через ⌘Q.
+2. Откройте PKG. Для установки могут понадобиться права администратора. После установки запустите MatterFlow из «Программ».
+
+**Если Mac не может проверить разработчика.** В бета-версии нет подписи Developer ID и нотариализации Apple. Если доверяете источнику и сумма совпала, закройте предупреждение. Сразу откройте ** → Системные настройки → Конфиденциальность и безопасность**. В разделе «Безопасность» найдите MatterFlow, нажмите **«Всё равно открыть»** (Open Anyway) и подтвердите действие. В macOS 12 откройте «Защита и безопасность» → «Основные».
+
+Если файл повреждён или система сообщает об угрозе, остановитесь. На корпоративном Mac уточните ограничения у администратора. [Рекомендации Apple](https://support.apple.com/ru-ru/102445)
 
 ## Что попробовать в 0.2.2 Beta
 

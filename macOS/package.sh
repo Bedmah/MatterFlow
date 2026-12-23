@@ -57,3 +57,4 @@ python3 tools/sbom.py > "$work/SBOM.json"
 (cd "$work"; shasum -a 256 "$pkg" SBOM.json > SHA256SUMS.txt)
 cp "$work/$pkg" "$work/SBOM.json" "$work/SHA256SUMS.txt" "$dest/"
 (cd "$dest"; shasum -a 256 -c SHA256SUMS.txt)
+./tools/bundle.sh
