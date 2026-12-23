@@ -3,16 +3,17 @@
 <img src="../Assets/Logo/mark.svg" width="72" height="72" alt="">
 
 <h1>MatterFlow</h1>
-<p><strong>Independent Mattermost client for Windows and Android</strong><br>
-Chat, follow threads and organize your conversations in folders. The Windows app also supports eXpress.</p>
+<p><strong>Independent Mattermost client for Windows, macOS and Android</strong><br>
+Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p><a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="332" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>&nbsp;&nbsp;
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="332" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a></p>
-<p><strong>MatterFlow for Windows and Android includes the Russian Trusted Root CA certificate.</strong><br>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="332" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a><br>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg"><img src="../Assets/Badges/download-en-macos.svg" width="332" alt="Download for macOS · 0.0.1 Beta · Universal PKG"></a></p>
+<p><strong>MatterFlow for Windows, macOS and Android includes the Russian Trusted Root CA certificate.</strong><br>
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#macos-001-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
 </div>
@@ -42,12 +43,19 @@ This update fixes a crash when signing out. Expand a notification to see recent 
 
 <p align="center"><img src="Screenshots/Android/chats.png" width="30%" alt="Chat list"> <img src="Screenshots/Android/conversation.png" width="30%" alt="Conversation"> <img src="Screenshots/Android/folders.png" width="30%" alt="Moving a chat"></p>
 
+## macOS 0.0.1 Beta
+
+One installer for Intel and Apple Silicon. Organize Mattermost chats in folders, filter the menu bar counter and display names in Cyrillic offline. Active Directory sync is unavailable.
+
+![MatterFlow for macOS](Screenshots/macOS/chat.png)
+
 ## Installation
 
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
 | Android 9+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SBOM.json) |
+| macOS 12+ | [0.0.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.1) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt) |
 
 ### Windows x64
 
@@ -62,6 +70,12 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 ### Android 9+
 
 [Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2)
+
+### macOS 12+
+
+[Download the universal PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg) and verify its [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q. Open the installer, authorize installation as an administrator and launch MatterFlow from Applications.
+
+**The installer is unsigned.** The app is ad hoc signed and has no Apple notarization. If macOS blocks it, review [Apple’s guidance](https://support.apple.com/en-us/102445) and proceed only if you trust the source.
 
 ## What to try in 0.2.2 Beta
 

@@ -41,3 +41,8 @@
 *.jks
 *.p12
 *.a8
+
+.DS_Store
+/macOS/private/
+/macOS/*.pkg
+/macOS/*.app/

@@ -8,3 +8,9 @@ Android/app/src/main/assets/spell/** -text
 Android/app/src/main/res/raw/*.der binary
 Android/gradlew.bat text eol=crlf
 Android/gradle/wrapper/*.jar binary
+
+macOS/assets/spell/frequency-*.txt -text
+macOS/assets/spell/hunspell/** linguist-vendored=true
+macOS/assets/names/trigrams.bin binary
+macOS/assets/*.der binary
+macOS/*.wav binary
