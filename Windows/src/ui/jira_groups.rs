@@ -447,14 +447,12 @@ fn menu(
                     dim_color(),
                     r.width() - 76.,
                 );
-                if go
-                    .on_hover_ui(|ui| {
-                        ui.set_max_width(360.);
+                kit::detail_hint(&go, |ui| {
                         ui.label(format!("{} · {}", item.key, item.state));
                         ui.label(&item.summary);
                         ui.label(small(roles));
-                    })
-                    .clicked()
+                    });
+                if go.clicked()
                 {
                     manager.jump_issue(&item.key);
                     ui.close();

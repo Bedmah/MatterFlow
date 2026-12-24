@@ -2,6 +2,11 @@ use super::*;
 use image::{AnimationDecoder, ImageReader};
 use std::{collections::HashMap, io::Cursor, time::Instant};
 use tokio::{sync::mpsc, task::JoinHandle};
+pub(super) fn visible_viewport(ctx: &Context) -> bool {
+    !(ctx.viewport_id() == ViewportId::ROOT && in_tray())
+        && !ctx.input(|i| i.viewport().minimized == Some(true))
+}
+
 type Frames = Vec<(ColorImage, Duration)>;
 type Packet = (MediaKey, Option<Frames>);
 struct Item {
@@ -47,13 +52,13 @@ impl Drop for Media {
         }
     }
 }
-pub(super) fn decode(key: &MediaKey, data: Vec<u8>) -> Option<Frames> {
+pub(super) fn decode(key: &MediaKey, data: &[u8]) -> Option<Frames> {
     let full = matches!(key, MediaKey::Full(_));
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(if full { 32768 } else { 8192 });
     limits.max_image_height = Some(if full { 32768 } else { 8192 });
     limits.max_alloc = Some(if full { 256 << 20 } else { 16 << 20 });
-    let mut reader = ImageReader::new(Cursor::new(&data))
+    let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
     reader.limits(limits.clone());
@@ -61,7 +66,7 @@ pub(super) fn decode(key: &MediaKey, data: Vec<u8>) -> Option<Frames> {
         && reader.format() == Some(image::ImageFormat::Gif)
     {
         use image::ImageDecoder;
-        let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(&data)).ok()?;
+        let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(data)).ok()?;
         gif.set_limits(limits).ok()?;
         let (w, h) = gif.dimensions();
         let cost = w as usize * h as usize * 4;
@@ -146,10 +151,6 @@ impl Media {
             })
             .collect();
         let now = Instant::now();
-        if matches!(key, MediaKey::Full(_)) {
-            self.items.retain(|k, _| !matches!(k, MediaKey::Full(_)));
-            self.bytes = self.items.values().map(|v| v.cost).sum()
-        }
         self.items.insert(
             key,
             Item {
@@ -170,7 +171,9 @@ impl Media {
             else {
                 break;
             };
-            self.bytes -= self.items.remove(&k).unwrap().cost;
+            if let Some(item) = self.items.remove(&k) {
+                self.bytes -= item.cost;
+            }
         }
     }
     // Posters share the session's bounded texture cache, never a disk cache.
@@ -191,7 +194,7 @@ impl Media {
         let ctx = ui.ctx();
         if !visible
             || self.movie.is_some()
-            || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+            || !visible_viewport(ui.ctx()) || !ctx.input(|i| i.focused)
         {
             return None;
         }
@@ -329,7 +332,7 @@ impl Media {
                 return None;
             }
             item.last = now;
-            if item.frames.len() > 1 {
+            if item.frames.len() > 1 && visible_viewport(ctx) {
                 if item.deadline <= now {
                     item.frame = (item.frame + 1) % item.frames.len();
                     item.deadline = now + item.frames[item.frame].1
@@ -339,7 +342,7 @@ impl Media {
             let texture = &item.frames[item.frame].0;
             return Some((texture.id(), texture.size_vec2()));
         }
-        if self.jobs.contains_key(&key) || self.jobs.len() >= 6 {
+        if self.jobs.contains_key(&key) || self.jobs.len() >= 6 || !visible_viewport(ctx) {
             return None;
         }
         let api = self.api.clone()?;
@@ -358,7 +361,7 @@ impl Media {
             }
             let data = data.ok();
             let key2 = k.clone();
-            let frames = tokio::task::spawn_blocking(move || decode(&key2, data?))
+            let frames = tokio::task::spawn_blocking(move || decode(&key2, &data?))
                 .await
                 .ok()
                 .flatten();

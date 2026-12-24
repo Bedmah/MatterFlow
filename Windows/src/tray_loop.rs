@@ -57,8 +57,13 @@ impl ApplicationHandler<UserEvent> for Runner {
     }
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, e: WindowEvent) {
         // The root draws before any immediate or deferred child can be created.
-        if self.root.is_none() && matches!(e, WindowEvent::RedrawRequested) {
-            self.root = Some(id);
+        if matches!(e, WindowEvent::RedrawRequested) {
+            let root = *self.root.get_or_insert(id);
+            if root == id && crate::ui::in_tray() {
+                // A real paint already pumps the queues. Do not follow it with
+                // a second forced frame when the fallback deadline expires.
+                self.next = Instant::now() + Duration::from_millis(250);
+            }
         }
         self.app.window_event(el, id, e);
     }

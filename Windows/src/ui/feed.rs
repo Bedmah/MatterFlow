@@ -26,7 +26,7 @@ pub(super) fn checks(ui:&Ui,at:Pos2,value:&Mark,small:bool) {
     if read {tick(start+vec2(5.,0.));}
 }
 pub(super) fn receipt_tip(response: Response, text: String) {
-    if !Tooltip::should_show_tooltip(&response, true) { return; }
+    if !Tooltip::should_show_tooltip(&response, false) { return; }
     let rgb = Color32::from_rgb;
     let (fg, bg, edge) = if IS_LIGHT.get() {
         (rgb(19, 39, 62), Color32::WHITE, rgb(196, 209, 224))
@@ -1388,13 +1388,9 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                         mark(ui, center, icon, 18., tint);
                         if b.hovered() {
                             let anchor = Rect::from_min_size(top, vec2(width, size * 2. + 15.));
-                            Tooltip::always_open(
-                                ui.ctx().clone(),
-                                ui.layer_id(),
-                                b.id.with("legend"),
-                                anchor,
-                            )
-                            .show(|ui| {
+                            let mut tip = Tooltip::for_enabled(&b);
+                            tip.popup = tip.popup.anchor(anchor);
+                            tip.show(|ui| {
                                 ui.label(label);
                             });
                         }
@@ -2188,8 +2184,8 @@ pub(super) fn footer(
                     },
                 );
             });
-            res.on_hover_ui(|ui| {
-                ui.set_max_width(264.);
+            kit::detail_hint(&res, |ui| {
+                ui.set_max_width(ui.available_width().min(264.));
                 ui.label(format!(":{key}:"));
                 ui.label(
                     users
@@ -3070,12 +3066,10 @@ impl App {
                     } else {
                         avatar(ui, c, AVATAR, &name, &p.user_id)
                     }
-                    if ui
-                        .interact(face, id.with("avatar"), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&name)
-                        .clicked()
-                    {
+                    let face = ui.interact(face, id.with("avatar"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    kit::avatar_hint(ui, &face, c, AVATAR, &name, s.chat.extra.presence.get(&p.user_id), l);
+                    if face.clicked() {
                         action = Some(Action::Profile(p.user_id.clone()));
                     }
                 }
@@ -4259,8 +4253,8 @@ fn mention_card(
             secondary = true;
         }
         if !Popup::is_any_open(ctx) && !secondary {
-            r.clone().on_hover_ui(|ui| {
-                ui.set_max_width(290.);
+            kit::detail_hint(&r, |ui| {
+                ui.set_max_width(ui.available_width().min(290.));
                 if let Some(u) = user {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());

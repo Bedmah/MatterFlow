@@ -7,7 +7,8 @@
 - [Возможности и совместимость](COMPATIBILITY_MATRIX.md)
 - [Установка и развёртывание](DEPLOYMENT.md)
 - [Обновление из приложения](UPDATING.md)
-- [Изменения в 0.2.3](RELEASE.md)
+- [Быстрая настройка](QUICK_SETUP.md)
+- [Изменения в 0.2.4](RELEASE.md)
 - [Уведомления, счётчики и закрепления](NOTIFICATIONS.md)
 - [Производительность](PERFORMANCE.md)
 

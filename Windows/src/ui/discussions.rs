@@ -981,8 +981,8 @@ impl App {
                                 {
                                     preview = Some(v.id.clone())
                                 }
-                                b.on_hover_ui(|ui| {
-                                    ui.set_max_width(320.);
+                                kit::detail_hint(&b, |ui| {
+                                    ui.set_max_width(ui.available_width().min(320.));
                                     ui.label(label);
                                     if let Some(last) = last {
                                         ui.label(format!(

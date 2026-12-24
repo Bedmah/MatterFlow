@@ -416,7 +416,7 @@ impl Desktop {
             return;
         }
         let old = &self.opts.services;
-        let flush = old.signals!=cfg.signals||old.ad!=cfg.ad || old.ad_seen!=cfg.ad_seen || old.jira != cfg.jira || old.animations != cfg.animations
+        let flush = old.setup_stamp != cfg.setup_stamp || old.skip_update_guide != cfg.skip_update_guide || old.signals!=cfg.signals||old.ad!=cfg.ad || old.ad_seen!=cfg.ad_seen || old.jira != cfg.jira || old.animations != cfg.animations
             || old.interface_zoom != cfg.interface_zoom
             || old.channel_notice != cfg.channel_notice
             || old.wallpapers != cfg.wallpapers
@@ -1074,7 +1074,7 @@ impl Desktop {
                         tokio::time::timeout(Duration::from_secs(3), api.media(&media_key)).await;
                     let image = match result {
                         Ok(Ok(bytes)) => tokio::task::spawn_blocking(move || {
-                            media::decode(&media_key, bytes)?
+                            media::decode(&media_key, &bytes)?
                                 .into_iter()
                                 .next()
                                 .map(|(img, _)| img)
@@ -1681,6 +1681,23 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migration24_keeps_existing_notifications_and_folder_exclusions() {
+        let mut o=Options::default().migrate();
+        o.services.signals.muted=true;
+        o.services.signals.thread_new=false;
+        o.services.mm_notify=false;
+        o.services.mute_jira=true;
+        o.services.news_seen="0.2.3".into();
+        o.quiet=true;
+        o.silent_chats.insert("q".into());
+        o.folders.entry("team".into()).or_default().skip_new.insert("x".into());
+        let mut legacy=serde_json::to_value(&o).unwrap();
+        legacy["services"].as_object_mut().unwrap().remove("skip_update_guide");
+        let copy=serde_json::from_value::<Options>(legacy).unwrap().migrate();
+        assert_eq!(serde_json::to_value(&o).unwrap(),serde_json::to_value(&copy).unwrap());
+        assert!(!copy.services.skip_update_guide);
+    }
     #[test]
     fn migration23_one_shot(){
  let mut o=Options::default(); o.quiet=true;o.services.mm_notify=false;o.services.preview_mode=Some(2);o.services.graphite=true;o.services.mute_jira=true;

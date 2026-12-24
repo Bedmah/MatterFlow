@@ -90,16 +90,20 @@ fn render(
     if !ui.is_rect_visible(place(at.x, at.y - 12., width.max(1.), 24.)) {
         return;
     }
-    let hover=place(at.x,at.y-10.,width.min(label.chars().count() as f32 * f.size*0.58),20.);
-    if original_hint && ui.rect_contains_pointer(hover)&&let Some(original)=user.and_then(User::original_spelling){
-        Tooltip::always_open(ui.ctx().clone(),ui.layer_id(),ui.id().with(("original",label)),hover).show(|ui|{ui.label(original);});
-    }
+    let original = |text_rect: Rect| {
+        if original_hint && text_rect.is_positive() && ui.rect_contains_pointer(text_rect)
+            && let Some(u) = user && let Some(text) = u.original_spelling()
+        {
+            let r = ui.interact(text_rect, ui.next_auto_id().with(("original", &u.id)), Sense::hover());
+            kit::detail_hint(&r, |ui| { ui.label(text); });
+        }
+    };
     let now = Timestamp::now();
     let Some((u, s)) = user
         .filter(|_| width >= 28. && status::enabled(cfg))
         .and_then(|u| Some((u, Status::read(u, now)?)))
     else {
-        truncated(ui, at, label, f, color, width);
+        original(truncated_rect(ui, at, label, f, color, width));
         return;
     };
     if let Some(end) = s.end {
@@ -112,6 +116,7 @@ fn render(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    original(Rect::from_min_size(at - vec2(0., g.size().y * 0.5), g.size()));
     let center = at + vec2(g.size().x.min(width - 20.) + 12., 0.);
     ui.painter()
         .galley(at - vec2(0., g.size().y * 0.5), g, color);
@@ -132,16 +137,13 @@ fn render(
             StrokeKind::Outside,
         );
     }
-    if (ui.rect_contains_pointer(rect) || r.has_focus())
-        && ui.input(|i| i.smooth_scroll_delta == Vec2::ZERO && i.raw_scroll_delta == Vec2::ZERO)
-    {
-        Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), id.with("hint"), rect).show(|ui| {
+    kit::detail_hint(&r, |ui| {
             #[cfg(feature = "lab")]
             if s.emoji == "qa_beach" {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(Id::new("qa_hint"), true));
             }
-            ui.set_max_width(282.);
+            ui.set_max_width(ui.available_width().min(282.));
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(34.), Sense::hover());
                 popup::paint_emoji(ui, m, list, &s.emoji, r.center(), 32., true);
@@ -156,8 +158,7 @@ fn render(
                     });
                 }
             });
-        });
-    }
+    });
 }
 pub(super) fn editor(
     ui: &mut Ui,

@@ -5,8 +5,40 @@ enum Intro {
     News,
 }
 // Keep stable page identifiers for skip/commit and the deferred folder-only guide.
-fn guide_order(web:bool,folders_only:bool)->&'static [usize]{
-    if web{&[4,0]}else if folders_only{&[2,3]}else{&[4,0,1,2,3]}
+fn guide_order(web: bool, folders_only: bool) -> &'static [usize] {
+    if web {
+        &[0, 4]
+    } else if folders_only {
+        &[2, 3]
+    } else {
+        &[0, 1, 4, 2, 3]
+    }
+}
+fn example_name(
+    options: NameOptions,
+    policy: (u8, bool, bool),
+    ad: &matterflow::directory::Settings,
+    active: bool,
+) -> String {
+    let mut user = User {
+        first_name: "Anna".into(),
+        last_name: "Petrova".into(),
+        username: "a.petrova".into(),
+        nickname: "Anya".into(),
+        ..Default::default()
+    };
+    if active && options.rules.directory {
+        let person = matterflow::directory::Person {
+            login: user.username.clone(),
+            russian: "Петрова Анна Игоревна".into(),
+            display: user.full_name(),
+            ..Default::default()
+        };
+        let mut settings = ad.clone();
+        settings.hide_names = false;
+        user.local = Some(person.identity(&settings, &user, "").into());
+    }
+    with_name_rules(policy, options.rules, || user.title())
 }
 fn preview_box(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
     Frame::NONE
@@ -29,23 +61,34 @@ impl App {
         commit: &mut bool,
         active: bool,
     ) {
-        let l = if g.skipped[4] && g.step!=4 {self.lang}else{g.language};
+        let l = if g.skipped[4] && g.step != 4 {
+            self.lang
+        } else {
+            g.language
+        };
         let t = |a, b| l.t(a, b);
         let web = g.page.web();
         kit::sheet(ctx, ui, 526.);
+        let update = g.intro == Intro::News;
+        // Connections have their own live save flow. Keep update drafts transactional.
+        let popup = Popup::is_any_open(ctx);
+        let pages = if update && !web {
+            &[0, 1, 4, 2][..]
+        } else {
+            guide_order(web, g.folders_only)
+        };
+        let index = pages.iter().position(|&id| id == g.step).unwrap_or(0);
+        g.step = pages[index];
         let heading = [
-                        t("Внешний вид", "Appearance"),
-                t("Сообщения и переписки", "Messages and chats"),
-                t("Папки и уведомления", "Folders and notifications"),
-                t("Корпоративные сервисы", "Integrations"),
-                t("Удобства", "Convenience"),
+            t("Внешний вид", "Appearance"),
+            t("Переписка", "Chats"),
+            t("Папки и уведомления", "Folders and notifications"),
+            t("Корпоративные сервисы", "Integrations"),
+            t("Удобства", "Convenience"),
         ][g.step];
         let (_, close) = kit::heading(ui, l, heading, false);
         *skip |= close;
-        let pages=guide_order(web,g.folders_only);
-        let count=pages.len();
-        let index=pages.iter().position(|&id|id==g.step).expect("guide page");
-        let end=pages[count-1];
+        let count = pages.len();
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
         let w = (r.width() - 55. - 4. * count as f32) / count as f32;
         for j in 0..count {
@@ -68,16 +111,24 @@ impl App {
             semibold(13.),
             dim_color(),
         );
-        let h = (ctx.content_rect().height() - 224.).clamp(92., if web { 252. } else { 410. });
-        kit::scroll(ctx,("guide",g.step,g.integration,web),220.).max_height(h).auto_shrink([false,false]).show(ui,|ui|{
- ui.set_min_height(h-3.);
+        // Reserve the entire body before laying out any step, including live integrations.
+        let h = (ctx.content_rect().height() - 208.).clamp(72., 434.);
+        let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+        qa_rect(ui, &self.state, "qa_guide_body", body);
+        let mut content = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("guide", g.step, g.integration, web))
+                .max_rect(body),
+        );
+        content.set_clip_rect(body.intersect(ui.clip_rect()));
+        ScrollArea::vertical().auto_shrink([false,false]).max_height(h).show(&mut content,|ui|{
  ui.add_space(5.);
- if g.step==0 && self.dock.cfg.order.len()>1{
+ if g.step==0 && self.dock.cfg.order.iter().filter(|p|!matches!(p,Page::Jira|Page::Settings)).count()>1{
  ui.horizontal_wrapped(|ui|{
   for &p in &self.dock.cfg.order{
    if matches!(p,Page::Jira|Page::Settings){continue}
    let name=if let Some(v)=self.dock.controller(&self.state,p)&&v.api.is_some(){v.chat.me.title()}else{self.dock.label(p)};
-   let b=ui.add_sized(vec2(ui.available_width().min(160.),28.),Button::selectable(p==g.page,name.clone()).truncate()).on_hover_text(name);if b.clicked(){*pick=Some(p)}
+   let b=ui.add_sized(vec2(ui.max_rect().width().min(160.),28.),Button::selectable(p==g.page,name.clone()).truncate()).on_hover_text(name);if b.clicked(){*pick=Some(p)}
   }
  });}
  match g.step{
@@ -88,19 +139,19 @@ impl App {
  let hit=ui.interact(Rect::from_min_size(top,vec2(ui.available_width(),118.)),ui.id().with("preview"),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
  qa_rect(ui,&self.state,"qa_guide_sample",hit.rect);
  if g.step==0{
- if hit.on_hover_text(t("Сменить тему примера","Switch preview theme")).clicked(){g.light=!g.light;g.graphite=false;}
- }else if hit.on_hover_text(t("Переключить вид цитаты","Toggle quote preview")).clicked(){g.quotes=!g.quotes;}
+ if hit.on_hover_text(t("Сменить тему примера","Switch preview theme")).clicked(){g.light = !g.light;g.graphite=false;}
+ }else if hit.on_hover_text(t("Переключить вид цитаты","Toggle quote preview")).clicked(){g.quotes = !g.quotes;}
  ui.add_space(5.);
  }
  if g.step==0{
  graphite::picker(ui,&self.state,l,&mut g.light,&mut g.graphite,&mut g.graphite_tone);
- if !web{let mut bubbles=!g.classic;kit::toggle(ui,&mut bubbles,t("Пузырьки сообщений","Message bubbles"));g.classic=!bubbles;}
+ if !web{let mut bubbles = !g.classic;kit::toggle(ui,&mut bubbles,t("Пузырьки сообщений","Message bubbles"));g.classic = !bubbles;}
  kit::toggle(ui,&mut g.compact,t("Компактная панель сервисов","Compact service bar"));
  kit::toggle(ui,&mut g.animations,t("Анимации","Animations"));
  if web{ui.label(small(t("Вид переписки и уведомления задаются в eXpress.","Manage chats and notifications in eXpress.")));}
  else if active && self.dock.controller(&self.state,g.page).is_some_and(|s|{[false,true].into_iter().any(|light|{let k=wallpaper::scope(s,light);self.dock.cfg.wallpapers.contains_key(&k)||self.dock.cfg.local_overlays.contains_key(&k)})}){
  kit::toggle(ui,&mut g.standard,t("Вернуть стандартный фон","Restore default wallpaper"));
- }else{ui.label(small(t("Фон переписки по умолчанию · зависит от темы","Default chat wallpaper follows the theme")));}
+ }
  }else{
  kit::toggle(ui,&mut g.flat,t("Личные чаты без обсуждений","Inline replies in direct chats"));
  kit::toggle(ui,&mut g.quotes,t("Ссылки на сообщения как цитаты","Message links as quotes"));
@@ -114,7 +165,7 @@ impl App {
  if active{
  ui.label(small(t("Папки на боковой панели","Sidebar folders")));
  ui.horizontal_wrapped(|ui|{for (v,label) in g.flags.iter_mut().zip(labels){
-  if ui.selectable_label(*v,label).clicked(){*v=!*v}
+  if ui.selectable_label(*v,label).clicked(){*v = !*v}
  }});
  if !g.flags[0] {kit::toggle(ui,&mut g.transfer_counts,t("Показывать счётчики «Новых» на «Все»","Show Unread counters on All"));}
  ui.horizontal_wrapped(|ui|{
@@ -127,8 +178,8 @@ impl App {
  });
  if !g.recent{if ui.add(button(t("Сортировать «Все» по активности","Sort All by activity"))).clicked(){g.recent=true}}
  else{ui.label(small(t("Порядок чатов · по активности","Chats ordered by activity")));}
- kit::toggle(ui,&mut g.hide,t("Скрывать чаты из папок в «Все»","Hide filed chats in All"));
- }else{ui.label(small(t("После входа в Mattermost можно выбрать папки. По умолчанию сверху недавние чаты.","Choose folders after sign-in. Recent chats come first.")));}
+ kit::toggle(ui,&mut g.hide,t("Скрывать в «Все» чаты из папок","Hide filed chats in All"));
+ }else{ui.label(small(t("Папки можно настроить после входа в Mattermost.","Choose folders after signing in to Mattermost.")));}
  ui.separator();
  let levels=[t("Отправитель и сообщение","Sender and message"),t("Только отправитель","Sender only"),t("Скрывать содержимое","Hide content"),t("Без уведомлений","Notifications off")];
  ui.label(small(t("Уведомления Windows","Windows notifications")));
@@ -143,7 +194,7 @@ impl App {
  if g.integration==1{
  let was_hidden=self.dock.cfg.ad.hide_names;
  ad::settings(ui,&mut self.dock,&mut self.state,l);
- if self.dock.cfg.ad.hide_names!=was_hidden {g.employee_names.rules.directory=!self.dock.cfg.ad.hide_names;}
+ if self.dock.cfg.ad.hide_names!=was_hidden {g.employee_names.rules.directory = !self.dock.cfg.ad.hide_names;}
  }else if g.integration==2{
  let opts=jira::accounts(&self.dock,&self.state);
  let d=&mut self.dock;
@@ -182,14 +233,8 @@ impl App {
     ui.selectable_value(&mut g.language.0,false,"Русский");
     ui.selectable_value(&mut g.language.0,true,"English");
  });
- if g.intro==Intro::News{
-    ui.collapsing(t("Что нового в MatterFlow","What's new in MatterFlow"),|ui|{
-        ui.label(small(t("Независимые счётчики на панели задач и в трее. Выбор источника имён. Обновлённые уведомления и обсуждения.","Independent taskbar and tray badges, name priorities, updated notifications and threads.")));
-    });
- }else if g.intro==Intro::Again{
-    ui.label(small(t("Ваши настройки сохранены. Можно оставить их без изменений.","Your settings were preserved. You can leave them unchanged.")));
- }
- if web{ui.label(small(t("Имена в eXpress задаются в самом сервисе.","Names in eXpress are managed by that service.")));return;}
+ if g.intro == Intro::Again {ui.label(small(t("Ваши настройки сохранены.","Your settings were preserved.")));}
+ if web{ui.label(small(t("Имена задаются в eXpress.","Names are managed in eXpress.")));}else{
  ui.add_space(5.);
  ui.label(title(t("Имена сотрудников","Employee names"),16.));
  let owner=self.dock.controller(&self.state,g.page);
@@ -197,9 +242,20 @@ impl App {
     let conf=&s.chat.extra.cfg;
     !conf.is_null() && (conf["LockTeammateNameDisplay"]==true || conf["LockTeammateNameDisplay"]=="true" || conf["ShowFullName"]==false || conf["ShowFullName"]=="false")
  });
- name_sources(ui,&mut g.employee_names,l,owner.is_some_and(|s|s.ad.active()),restricted,true);
+ let active_ad = owner.is_some_and(|s|s.ad.active());
+ name_sources(ui,&mut g.employee_names,l,active_ad,restricted,true);
+ let opts = g.employee_names;
+ let policy = if let Some(s) = owner.filter(|s| !s.chat.extra.cfg.is_null()) {
+     let ex=&s.chat.extra;
+     name_policy(&ex.cfg,ex.pref("display_settings","name_format"),opts.names,opts.transliterate)
+ } else { (opts.names.max(1),opts.transliterate,true) };
+ let display = example_name(opts,policy,&self.dock.cfg.ad,active_ad);
+ ui.horizontal_wrapped(|ui|{
+     ui.label(small(t("Пример","Example")));
+     ui.label(title(display,15.).color(acc_color()));
+ });
  ui.separator();
- ui.collapsing(t("Орфография, быстрые реакции и подсказки","Spelling, quick reactions and tips"),|ui|{
+ ui.collapsing(t("Орфография и реакции","Spelling and reactions"),|ui|{
  kit::toggle(ui,&mut g.spell.enabled,t("Проверять орфографию на устройстве","Check spelling on this device"));
  if g.spell.enabled{
  ui.horizontal_wrapped(|ui|{ui.checkbox(&mut g.spell.ru,t("Русский","Russian"));ui.checkbox(&mut g.spell.en,t("Английский","English"));});
@@ -216,9 +272,25 @@ impl App {
  });
  }
  }
- });
+ }
+        if update && index + 1 == count {
+            ui.separator();
+            kit::toggle(ui, &mut g.skip_updates, t("Не показывать после обновлений", "Skip setup after updates"));
+        }
+        });
         ui.separator();
-        ui.horizontal_wrapped(|ui| {
+        let advance = !popup
+            && !Popup::is_any_open(ctx)
+            && g.integration == 0
+            && !ctx.wants_keyboard_input()
+            && ctx.dragged_id().is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let compact = ui.available_width() < 345.;
+        ui.horizontal(|ui| {
+            if compact {
+                ui.spacing_mut().button_padding.x = 5.;
+                ui.spacing_mut().item_spacing.x = 4.;
+            }
             if g.integration != 0 {
                 if ui
                     .add(button(t("Назад к сервисам", "Back to services")))
@@ -228,37 +300,56 @@ impl App {
                 }
                 return;
             }
-            if ui
-                .add_enabled(index>0, button(t("Назад", "Back")))
-                .clicked()
-            {
-                g.step=pages[index-1];
-            }
-            if ui
-                .add(Button::new(small(t("Пропустить всё", "Skip all"))).frame(false))
-                .clicked()
-            {
-                *skip = true;
-            }
-            let remaining = ui.available_size_before_wrap().x;
-            if remaining > 208. {
-                ui.add_space(remaining - 202.);
-            }
-            let pass = ui.add(button(t("Пропустить", "Skip")));
-            let b = ui.add(primary(if g.step == end {
-                t("Готово", "Done")
+            let mut pass = false;
+            let skip_label = t("Пропустить", "Skip");
+            let dismiss = if update {
+                let b = ui.add(button(skip_label).wrap_mode(TextWrapMode::Extend));
+                *skip |= b.clicked();
+                b
             } else {
-                t("Далее", "Next")
-            }));
-            qa_rect(ui, &self.state, "qa_guide_next", b.rect);
-            if pass.clicked() || b.clicked() {
-                g.skipped[g.step] = pass.clicked();
-                if g.step == end {
-                    *commit = true
+                ui.menu_button(skip_label, |ui| {
+                    if ui.button(t("Этот шаг", "This step")).clicked() {
+                        pass = true;
+                        ui.close();
+                    }
+                    if ui.button(t("Всю настройку", "Entire setup")).clicked() {
+                        *skip = true;
+                        ui.close();
+                    }
+                })
+                .response
+            };
+            qa_rect(ui, &self.state, "qa_guide_skip", dismiss.rect);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let final_step = index + 1 == count;
+                let label = if final_step {
+                    t("Применить", "Apply")
                 } else {
-                    g.step=pages[index+1];
+                    t("Далее", "Next")
+                };
+                let next = ui.add(
+                    primary(label)
+                        .min_size(vec2(if compact { 64. } else { 96. }, 32.))
+                        .wrap_mode(TextWrapMode::Extend),
+                );
+                qa_rect(ui, &self.state, "qa_guide_next", next.rect);
+                if index > 0 {
+                    let back = ui.add(button(t("Назад", "Back")).wrap_mode(TextWrapMode::Extend));
+                    qa_rect(ui, &self.state, "qa_guide_back", back.rect);
+                    if back.clicked() {
+                        g.step = pages[index - 1];
+                        return;
+                    }
                 }
-            }
+                if (next.clicked() || advance || pass) && !*skip {
+                    g.skipped[g.step] = pass;
+                    if let Some(&step) = pages.get(index + 1) {
+                        g.step = step;
+                    } else {
+                        *commit = true;
+                    }
+                }
+            });
         });
     }
 }

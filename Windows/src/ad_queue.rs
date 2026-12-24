@@ -523,23 +523,7 @@ impl Directory {
             }
             pending = None;
         }
-        let list = if c.lookup.active {
-            &c.lookup.people
-        } else {
-            &c.found
-        };
-        if pending.is_some()
-            && list
-                .iter()
-                .any(|u| u.contactable() && u.matches_local(&self.work.term))
-        {
-            self.work.done = true;
-            self.work.capped = false;
-            self.work.matches = Some(Ok(Candidates {
-                ..Default::default()
-            }));
-            pending = None;
-        }
+        // A local match does not establish that the directory has no other matches.
         if pending.is_some() {
             let wait = search_wait(false);
             self.work.capped = wait.is_some();
@@ -748,6 +732,46 @@ mod tests {
         c.users.insert("account1".into(), late[0].clone());
         assert_eq!(private_hits(&c, "О").len(), 1);
         assert_eq!(private_hits(&c, "алексей орл").len(), 1);
+    }
+    #[test]
+    fn rapid_prefix24_single_dispatch_then_cache() {
+        let mut d=sample();
+        let start=Instant::now();
+        let mut requests=0;
+        for (i,word) in ["о","ор","орл","орло","орлов","орлов","орлов"].iter().enumerate() {
+            let now=start+Duration::from_millis([0,100,200,300,400,1249,1250][i]);
+            d.work.update(vec![],d.search_key(word).unwrap_or_default(),now);
+            if d.work.due.is_some_and(|t|t<=now) && d.work.cached(now).is_none() {
+                requests+=1;
+                assert_eq!(i,6);
+                d.work.cache.push_back((d.work.term.clone(),now+Duration::from_secs(30),Candidates::default()));
+            }
+        }
+        assert_eq!(requests,1);
+        d.work.update(vec![],"".into(),start+Duration::from_secs(2));
+        d.work.update(vec![],d.search_key(" ОРЛОВ ").unwrap(),start+Duration::from_secs(3));
+        assert!(d.work.cached(start+Duration::from_secs(4)).is_some());
+        assert!(d.work.cached(start+Duration::from_secs(40)).is_none());
+    }
+    #[test]
+    fn local_hit_keeps_directory_search_debounced() {
+        let ctx = Context::default();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        for lookup in [false, true] {
+            let mut d = sample();
+            let mut c = Chat::default();
+            let user = User { id:"a".repeat(26), username:"sample".into(), ..Default::default() };
+            assert!(user.contactable() && user.matches_local("sample"));
+            c.lookup.active = lookup;
+            if lookup { c.lookup.people.push(user); } else { c.found.push(user); }
+            let start = Instant::now();
+            d.work.update(vec![], "sample".into(), start);
+            d.schedule(&c, &ctx, 1, &rt, true);
+            assert!(!d.work.done && d.work.running.is_none() && d.work.matches.is_none());
+            assert_eq!(d.work.due, Some(start + Duration::from_millis(850)));
+            d.close_search();
+            assert!(d.work.due.is_none());
+        }
     }
     #[test]
     fn closing_or_switching_tabs_never_queues_a_search_in_background() {

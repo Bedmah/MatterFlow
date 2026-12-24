@@ -257,7 +257,7 @@ pub struct Chat {
 }
 impl Chat {
     pub fn unread_count(&self, ch: &Channel) -> i64 {
-        self.unread_summary(ch).0
+        self.members.get(&ch.id).map_or(0, |m| self.unread_values(ch, m).0)
     }
     pub fn download_notice(&mut self, now: Instant) -> Option<(String, Duration)> {
         let (id, at) = self.saved_file.as_ref()?;
@@ -287,6 +287,10 @@ impl Chat {
         let Some(m) = self.members.get(&ch.id) else {
             return (0, 0, false);
         };
+        let (n, mentions) = self.unread_values(ch, m);
+        (n, mentions, m.notify_props["mark_unread"] == "mention" || m.notify_props["desktop"] == "none")
+    }
+    fn unread_values(&self, ch: &Channel, m: &Membership) -> (i64, i64) {
         let (pending, mentions) = if self.collapsed(ch) {
             (
                 ch.total_msg_count_root.saturating_sub(m.msg_count_root),
@@ -298,11 +302,7 @@ impl Chat {
                 m.mention_count,
             )
         };
-        (
-            pending.max(mentions).max(0),
-            mentions,
-            m.notify_props["mark_unread"] == "mention" || m.notify_props["desktop"] == "none",
-        )
+        (pending.max(mentions).max(0), mentions)
     }
     pub fn moderate(&self,ch:&str)->bool{
         self.channels.iter().any(|v|v.id==ch && matches!(v.kind.as_str(),"O"|"P"))

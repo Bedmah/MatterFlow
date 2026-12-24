@@ -692,6 +692,7 @@ Section
  Delete "$INSTDIR\THIRD_PARTY_NOTICES.txt.old"
  Delete "$INSTDIR\Uninstall-MatterFlow.exe.old"
  ${If} $inApp != ""
+    WriteRegStr HKCU "${ARP}" "QuickSetup" "update-${VERSION}"
     SetErrorLevel 0
     Goto done
  ${EndIf}
@@ -702,10 +703,8 @@ Section
    ${Else}
      WriteRegStr HKCU "${ARP}" "QuickSetup" "new-$0"
    ${EndIf}
- ${ElseIf} $priorVersion == "${VERSION}"
-   WriteRegStr HKCU "${ARP}" "QuickSetup" "again-$0"
- ${Else}
-   WriteRegStr HKCU "${ARP}" "QuickSetup" "update-$0"
+ ${ElseIf} $priorVersion != "${VERSION}"
+   WriteRegStr HKCU "${ARP}" "QuickSetup" "update-${VERSION}"
  ${EndIf}
  SetErrorLevel 0
  Goto done

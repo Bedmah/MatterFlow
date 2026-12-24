@@ -1,5 +1,68 @@
 use super::*;
 #[test]
+#[ignore = "Windows WebView2 with a temporary profile and loopback HTML"]
+fn offline_webview24() {
+    use crate::ui::express::{Express, LAB, Phase};
+    use std::{io::{Read, Write}, net::TcpListener, time::{Duration, Instant}};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let listener = TcpListener::bind("127.0.0.1:18073").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ctx = Context::default();
+    let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+    let parent = unsafe {
+        CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_OVERLAPPEDWINDOW, 0, 0, 740, 520,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null())
+    };
+    assert!(!parent.is_null());
+    let mut web = Express::new(true);
+    web.root = std::env::temp_dir().join(format!("mf-web24-{}", std::process::id()));
+    std::fs::create_dir(&web.root).unwrap();
+    for cycle in 0..4 {
+        let mut detached=None;
+        web.start(&ctx, LAB, "", false, false);
+        let mut geometry = None;
+        let mut max = false;
+        let began = Instant::now();
+        let mut seen = false;
+        let mut stage = 0;
+        while began.elapsed() < Duration::from_secs(14) {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+                let mut buf = [0; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    seen |= buf[..n].starts_with(b"GET / ");
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Offline</title>Test");
+                }
+            }
+            web.pump(&ctx, parent, 0);
+            if !web.active() { break; }
+            web.place(parent, 32, true, (2..5).contains(&stage), &mut geometry, &mut max);
+            if let Some(hwnd)=web.host() { detached=Some(hwnd); }
+        if web.loaded && seen && web.shown {
+                stage += 1;
+                if stage == 8 { break; }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("WebView {cycle} {:?} stage={stage} {}", web.phase, web.stats());
+        assert_eq!(stage, 8);
+        assert!(web.host().is_none());
+        assert_eq!(unsafe { IsWindow(detached.unwrap()) },0);
+        assert!(geometry.is_some() && !web.detach_closed);
+        web.stop(Phase::Off);
+        assert!(!web.active() && !web.loaded && !web.shown && web.notices.is_empty());
+    }
+    unsafe { DestroyWindow(parent); }
+}
+
+#[test]
 fn update22_menu() {
     for (width, light, compact) in [(1060, false, false), (720, true, true)] {
         let ctx = Context::default();
@@ -1025,7 +1088,7 @@ fn formatting22_preview() {
 #[test]
 fn signals23_visual() {
  let Some(dir)=std::env::var_os("MF_SHOT_DIR")else{return};
- for (mode,width,light) in [(0,1090,false),(1,770,true),(2,1024,false),(3,560,true),(4,815,false),(5,540,false),(6,1090,false),(7,1090,false),(8,1090,false),(9,770,true),(10,1110,false),(11,430,true),(12,540,false),(13,650,true),(14,990,false),(15,695,false),(16,380,true),(17,570,false),(18,465,true),(19,540,true),(20,375,false),(21,940,false),(22,900,false),(23,800,true),(24,990,false),(25,990,false),(26,405,true),(27,375,false)] {
+ for (mode,width,light) in [(0,1090,false),(1,770,true),(2,1024,false),(3,560,true),(4,815,false),(5,540,false),(6,1090,false),(7,1090,false),(8,1090,false),(9,770,true),(10,1110,false),(11,430,true),(12,540,false),(13,650,true),(14,990,false),(15,695,false),(16,380,true),(17,570,false),(18,465,true),(19,540,true),(20,375,false),(21,940,false),(22,900,false),(23,800,true),(24,990,false),(25,990,false),(26,405,true),(27,375,false),(28,570,false),(29,370,true)] {
  let ctx=Context::default();
  let mut a=App::new(&ctx,false);
  let c=&mut a.state.chat;
@@ -1065,7 +1128,8 @@ if matches!(mode,10|11|14|15|16) {
  for i in 1..=4 {c.results.push(Post{id:format!("r{i}"),user_id:if i%2==0{c.me.id.clone()}else{"m".repeat(26)},root_id:p.id.clone(),channel_id:p.channel_id.clone(),message:["","Проверю на ноутбуке.","Спасибо!","Отступы выглядят хорошо.","Тогда оставляем этот вариант."][i].into(),create_at:now+60000*i as i64,..Default::default()});}
 }
 if mode==12 {a.dock.cfg.transliterate=true;a.state.chat.panel=Panel::Settings;a.settings_page=15;a.state.chat.extra.cfg=serde_json::json!({"ShowFullName":true});}
- if matches!(mode,17|18){
+ if mode>=28 {a.qa_update_start(&ctx);}
+if matches!(mode,17|18){
  a.dock.cfg.transliterate=true;
  a.state.chat.panel=Panel::Closed;
  a.qa_setup_start(&ctx);
@@ -1103,7 +1167,7 @@ else if matches!(mode,5|19|20){
 }
 else if matches!(mode,2|3|10|11|14|15|16){a.discussions(ctx)}
 else if mode==12{a.preferences(ctx)}
-else if matches!(mode,17|18){a.first_chat(ctx)}
+else if matches!(mode,17|18|28|29){a.first_chat(ctx)}
 else if mode==13{egui::CentralPanel::default().show(ctx,|ui|{
  ui.set_width(520.);ui.heading("Панель задач и трей");
  super::super::notify::windows_badges(ui,a.lang,&mut a.dock.cfg.signals);
@@ -1116,8 +1180,126 @@ else{
     a.workspace(ctx)
 }
 });
-if mode>=25 { assert!(matches!(a.state.chat.panel,Panel::Settings));assert_eq!(a.settings_page,6); }
+if (25..=27).contains(&mode) { assert!(matches!(a.state.chat.panel,Panel::Settings));assert_eq!(a.settings_page,6); }
 }
+}
+
+#[test]
+fn hints24_corners() {
+    for dpi in [1.,1.25,1.5,1.75,2.] {
+        let ctx=Context::default();
+        let _app=App::new(&ctx,false);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(590.,520.)/dpi);
+        let mut time=0.;
+        let text="Длинная подпись ".to_owned()+&"слово".repeat(18);
+        let edge=screen.shrink(21.);
+        for (index,point) in [edge.left_top(),edge.right_top(),edge.left_bottom(),edge.right_bottom()].into_iter().enumerate() {
+            let id=ViewportId::from_hash_of(("test-child",index));
+            let mut last=None;
+            for step in 0..12 {
+                time+=0.12;
+                let mut raw=RawInput{viewport_id:id,screen_rect:Some(screen),time:Some(time),..Default::default()};
+                raw.viewports.entry(id).or_default().native_pixels_per_point=Some(dpi);
+                if step==1 {raw.events.push(Event::PointerMoved(point));}
+                let out=ctx.run(raw,|ctx|{
+                    palette(ctx,false);
+                    CentralPanel::default().show(ctx, |ui| {
+                        let rect=Rect::from_center_size(point,Vec2::splat(22.));
+                        let b=ui.interact(rect,ui.id().with("corner"),Sense::click());
+                        kit::detail_hint(&b,|ui|{ui.label(&text);});
+                    });
+                });
+                if step>=9 {
+                    let labels:Vec<_>=out.shapes.iter().filter_map(|s|match &s.shape {
+                        Shape::Text(t) if t.galley.text()==text => Some(Rect::from_min_size(t.pos,t.galley.size())),
+                        _=>None,
+                    }).collect();
+                    assert_eq!(labels.len(),1,"{dpi} {index}");
+                    assert!(screen.expand(1.).contains_rect(labels[0]),"{dpi} {index} {labels:?}");
+                    assert_eq!(*last.get_or_insert(labels[0]),labels[0]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hints24_profile() {
+    for dpi in [1.,1.25,1.5,1.75,2.] {
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        let c=&mut a.state.chat;
+        c.dm_scope="fixture".into();c.me.id="x".repeat(26);c.me.username="demo24".into();
+        c.team="z".repeat(26);c.online=true;
+        c.extra.cfg=serde_json::json!({"EnableCustomUserStatuses":true});
+        c.extra.presence.insert(c.me.id.clone(),"online".into());
+        let status="Перерыв ".to_owned()+&"длинноеслово".repeat(6);
+        c.me.props=serde_json::json!({"customStatus":serde_json::json!({"text":status,"emoji":"coffee"}).to_string()});
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(2300.,1080.)/dpi);
+        let mut time=0.;
+        let mut frame=|pos:Option<Pos2>| {
+            time+=0.12;
+            let mut raw=RawInput{screen_rect:Some(screen),time:Some(time),events:pos.map_or_else(Vec::new,|p|vec![Event::PointerMoved(p)]),..Default::default()};
+            raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
+            ctx.run(raw,|ctx| {palette(ctx,false);a.workspace(ctx);})
+        };
+        for _ in 0..6 { frame(None); }
+        let r=ctx.data(|d| d.get_temp::<Rect>(Id::new("qa_me"))).unwrap();
+        assert!(r.width()>=60.,"{r:?}");
+        for (offset,expected) in [(vec2(20.,0.),"demo24"),(vec2(30.8,10.8),"В сети"),(vec2(50.,0.),status.as_str()),(vec2(19.,0.),"demo24"),(vec2(120.,0.),"")] {
+            frame(Some(r.left_center()+offset));
+            for _ in 0..6{frame(None);}
+            let mut found=Vec::new();
+            for s in frame(None).shapes {
+                if let Shape::Text(t)=s.shape {
+                    let text=t.galley.text();
+                    if ["demo24","В сети",&status].contains(&text) {
+                        let rect=Rect::from_min_size(t.pos,t.galley.size());
+                        assert!(screen.expand(1.).contains_rect(rect),"{dpi} {rect:?}");
+                        found.push(text.to_string());
+                    }
+                }
+            }
+            assert_eq!(found.join("|"),expected,"{dpi} {r:?}");
+        }
+    }
+}
+
+#[test]
+fn hints24_screens() {
+    let Some(dir)=std::env::var_os("MF_SHOT_DIR")else{return};
+    for mode in ["status","presence","avatar"] {
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        let c=&mut a.state.chat;
+        c.dm_scope="fixture".into();c.me.id="x".repeat(26);c.me.username="demo24".into();
+        c.team="z".repeat(26);c.online=true;
+        c.extra.cfg=serde_json::json!({"EnableCustomUserStatuses":true});
+        c.extra.presence.insert(c.me.id.clone(),"online".into());
+        c.me.props=serde_json::json!({"customStatus":serde_json::json!({"text":"На перерыве до 15 часов. После перерыва отвечу на сообщения.","emoji":"coffee"}).to_string()});
+        capture(&ctx,&dir,format!("profile-{mode}.png"),1024,false,|ctx|a.workspace(ctx));
+    }
+}
+
+#[test]
+fn guide24_screens() {
+    let Some(dir)=std::env::var_os("MF_SHOT_DIR") else {return};
+    for (light,en) in [(false,false),(true,true)] {
+        for (i,page) in [0,1,4,2].into_iter().enumerate() {
+            let ctx=Context::default();
+            let mut a=App::new(&ctx,false);
+            a.state.chat.dm_scope="fixture".into();
+            a.state.chat.team="team".into();
+            a.lang=Lang(en);a.light=light;
+            a.qa_update_start(&ctx);
+            a.qa_guide_page(page);
+            let mode=if en{"en"}else{"ru"};
+            capture(&ctx,&dir,format!("guide-{mode}-{}.png",i+1),640,light,|ctx|{
+                CentralPanel::default().show(ctx,|_|{});
+                a.first_chat(ctx);
+            });
+        }
+    }
 }
 
 fn capture(
@@ -1141,8 +1323,9 @@ let pins=filename=="signals-21.png";
     let alerts=match filename.as_str() {"signals-24.png"=>1,"signals-25.png"=>2,"signals-26.png"=>3,"signals-27.png"=>4,_=>0};
 let frames = if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
     for i in 0..frames {
-        let hover = filename.starts_with("ticks-");
-        let at = ctx.data(|d| d.get_temp::<Rect>(Id::new("qa_read_mark")));
+        let profile=filename.starts_with("profile-");
+        let hover = filename.starts_with("ticks-") || profile;
+        let at = ctx.data(|d| d.get_temp::<Rect>(Id::new(if profile{"qa_me"}else{"qa_read_mark"})));
         let out = ctx.run(
             RawInput {
                 time: (hover || menu || motion || alerts>0).then_some(i as f64 * if motion {1./30.} else if menu || alerts>0 {0.05} else {1.0}),
@@ -1185,7 +1368,7 @@ vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Pri
                     ]
                 } else {
                     at.filter(|_| hover && i == 1)
-                        .map_or_else(Vec::new, |r| vec![Event::PointerMoved(r.center())])
+                        .map_or_else(Vec::new, |r| vec![Event::PointerMoved(if profile { r.left_center()+match filename.as_str(){"profile-status.png"=>vec2(50.,0.),"profile-presence.png"=>vec2(30.8,10.8),_=>vec2(20.,0.)} } else {r.center()})])
                 },
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 715.))),
                 ..Default::default()
