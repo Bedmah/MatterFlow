@@ -1,0 +1,94 @@
+name: Скачивания установочных пакетов
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  release:
+    types: [published, edited, deleted]
+  push:
+    branches: [main]
+    paths: ['.github/workflows/downloads.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: download-badges
+  cancel-in-progress: false
+
+jobs:
+  badges:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Подсчитать загрузки по платформам
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: node {0}
+        run: |
+          const {execFileSync} = require("node:child_process");
+          const repo = process.env.GITHUB_REPOSITORY;
+          function api(path, method = "GET", data, extra = []) {
+            const args = ["api", "repos/" + repo + "/" + path, "--method", method, ...extra];
+            if (data) args.push("--input", "-");
+            return JSON.parse(execFileSync("gh", args, {
+              encoding: "utf8", input: JSON.stringify(data), maxBuffer: 64 * 1024 * 1024
+            }));
+          }
+
+          const totals = {Windows: 0, Android: 0, macOS: 0};
+          const pages = api("releases?per_page=100", "GET", null, ["--paginate", "--slurp"]);
+          const seen = new Set();
+          for (const release of pages.flat()) {
+            if (release.draft) continue;
+            for (const asset of release.assets) {
+              if (asset.state !== "uploaded" || seen.has(asset.id)) continue;
+              seen.add(asset.id);
+              const file = asset.name.toLowerCase();
+              if (!file.startsWith("matterflow-")) continue;
+              const tag = release.tag_name.toLowerCase();
+              let platform;
+              if (/^v\d/.test(tag) && /-setup-[a-z0-9]+\.exe$/.test(file)) platform = "Windows";
+              if (/^android-v\d/.test(tag) && file.endsWith(".apk")) platform = "Android";
+              if (/^macos-v\d/.test(tag) && /-(universal|arm64|x86_64|intel)\.(pkg|zip|dmg)$/.test(file)) platform = "macOS";
+              if (platform) totals[platform] += asset.download_count;
+            }
+          }
+          console.log(totals);
+
+          function badge(name, count) {
+            const left = {Windows: 68, Android: 58, macOS: 54}[name];
+            const right = Math.max(26, String(count).length * 8 + 12);
+            const w = left + right;
+            return [
+              `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="20" role="img" aria-label="${name}: ${count}">`,
+              `<title>${name}: ${count}</title>`,
+              `<rect width="${w}" height="20" rx="3" fill="#555"/>`,
+              `<rect x="${left}" width="${right}" height="20" rx="3" fill="#187a68"/>`,
+              `<path fill="#187a68" d="M${left} 0h4v20h-4z"/>`,
+              '<g fill="white" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">',
+              `<text x="${left/2}" y="14">${name}</text>`,
+              `<text x="${left+right/2}" y="14">${count}</text></g></svg>\n`
+            ].join("\n");
+          }
+          const tree = Object.entries(totals).map(([name,n]) => ({
+            path: name.toLowerCase()+".svg", mode: "100644", type: "blob", content: badge(name,n)
+          }));
+          const branch = "download-badges";
+          const ref = "refs/heads/" + branch;
+          const tip = api("git/matching-refs/heads/" + branch).find(r => r.ref === ref);
+          const parent = tip && api("git/commits/" + tip.object.sha);
+          if (parent) {
+            const previous = api("git/trees/" + parent.tree.sha);
+            if (previous.truncated || previous.tree.some(f => !tree.some(t => t.path === f.path))) {
+              throw Error("Unexpected files on badge branch");
+            }
+          }
+          const next = api("git/trees", "POST", {tree});
+          if (parent?.tree.sha !== next.sha) {
+            const commit = api("git/commits", "POST", {
+              message: "Обновить счётчики скачиваний", tree: next.sha, parents: parent ? [parent.sha] : []
+            });
+            if (parent) api("git/" + ref, "PATCH", {sha: commit.sha, force: false});
+            else api("git/refs", "POST", {ref, sha: commit.sha});
+          }
