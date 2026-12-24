@@ -1,7 +1,7 @@
 //! Short-lived per-account navigation snapshots. No message bodies are kept here.
 use super::*;
 use pulldown_cmark::{Event as E, Parser, Tag, TagEnd};
-use std::collections::VecDeque;
+
 use std::ops::Range;
 
 pub fn names(text: &str) -> Vec<(Range<usize>, String)> {
@@ -36,7 +36,7 @@ pub struct Navigator {
     pub group_filter: String,
     pub(super) group_page: usize,
     pub group_denied: bool,
-    pub(super) confirmed: VecDeque<String>,
+
     pub(super) channel: String,
     snapshot: i64,
     pane: Vec<Target>,
@@ -66,6 +66,58 @@ impl Target {
         }
     }
 }
+pub(super) fn classify(
+    text: &str,
+    login: &str,
+    groups: &HashSet<String>,
+    wide: bool,
+    keys: &str,
+) -> usize {
+    use alerts::*;
+    if !text.contains('@') && keys.is_empty() {
+        return CHANNEL;
+    }
+    let mut depth = 0u32;
+    let mut best = CHANNEL;
+    for event in Parser::new(text) {
+        match event {
+            E::Start(
+                Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::BlockQuote(_),
+            ) => depth += 1,
+            E::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image | TagEnd::BlockQuote(_)) => {
+                depth = depth.saturating_sub(1)
+            }
+            E::Text(s) if depth == 0 => {
+                for (_, n) in names(&s) {
+                    if n.eq_ignore_ascii_case(login) {
+                        return PERSONAL;
+                    }
+                    if groups.contains(&n) {
+                        best = TEAM
+                    } else if wide
+                        && best != TEAM
+                        && matches!(n.as_str(), "channel" | "all" | "here")
+                    {
+                        best = WIDE
+                    }
+                }
+                if best == CHANNEL
+                    && !keys.is_empty()
+                    && keys.split(',').map(str::trim).any(|k| {
+                        !k.is_empty()
+                            && !k.starts_with('@')
+                            && s.split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|w| w.eq_ignore_ascii_case(k))
+                    })
+                {
+                    best = KEYWORD
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
 struct Rules {
     me: String,
     login: String,
@@ -73,47 +125,26 @@ struct Rules {
     wide: bool,
     known: HashSet<String>,
     direct: bool,
+    keys: String,
+    dm_at: bool,
+    thread_at: bool,
 }
 impl Rules {
     fn matched(&self, p: &Post) -> bool {
-        // Mattermost counts ordinary direct messages as mentions for notifications.
-        // Navigation needs an explicit personal mention in a direct conversation.
-        if !self.direct && self.known.contains(&p.id) {
+        if !self.thread_at && !p.root_id.is_empty() {
+            return false;
+        }
+        if self.direct && self.dm_at {
             return true;
         }
-        if !self.direct
-            && let Some(raw) = p.props.get("mentions")
-        {
-            let ids = if let Some(s) = raw.as_str() {
-                serde_json::from_str::<Vec<String>>(s).ok()
-            } else {
-                serde_json::from_value(raw.clone()).ok()
-            };
-            if let Some(ids) = ids {
-                return ids.contains(&self.me);
-            }
-        }
-        let mut skip = false;
-        for event in Parser::new(&p.message) {
-            match event {
-                E::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => skip = true,
-                E::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => skip = false,
-                E::Text(s)
-                    if !skip
-                        && names(&s).iter().any(|(_, n)| {
-                            n == &self.login
-                                || !self.direct && self.groups.contains(n)
-                                || !self.direct
-                                    && self.wide
-                                    && matches!(n.as_str(), "channel" | "all" | "here")
-                        }) =>
-                {
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
+        let kind = classify(
+            &p.message,
+            &self.login,
+            &self.groups,
+            self.wide && !self.direct,
+            &self.keys,
+        );
+        kind != alerts::CHANNEL && (kind != alerts::TEAM || !self.direct)
     }
 }
 fn select(list: &mut Vec<Target>, n: usize, m: usize, known: &HashSet<String>) {
@@ -130,15 +161,27 @@ fn select(list: &mut Vec<Target>, n: usize, m: usize, known: &HashSet<String>) {
         }
     }
 }
-impl Chat{
-    pub(super) fn paged_targets(&mut self,posts:&[Post]){
-        let edge=self.extra.unread;
-        if edge==0||self.navigator.channel!=self.current{return}
-        let mut batch=Vec::new();
-        for p in posts{
-            if p.channel_id==self.current && p.create_at>edge && !p.kind.starts_with("system_") && p.delete_at==0 && p.user_id!=self.me.id
-             && (p.root_id.is_empty()||self.inline(&self.current)) && !self.removals.contains(&p.id){
-                batch.push(Target::new(p,false,self.navigator.confirmed.contains(&p.id)));
+impl Chat {
+    pub(super) fn paged_targets(&mut self, posts: &[Post]) {
+        let edge = self.extra.unread;
+        if edge == 0 || self.navigator.channel != self.current {
+            return;
+        }
+        let mut batch = Vec::new();
+        for p in posts {
+            if p.channel_id == self.current
+                && p.create_at > edge
+                && !p.kind.starts_with("system_")
+                && p.delete_at == 0
+                && p.user_id != self.me.id
+                && (p.root_id.is_empty() || self.inline(&self.current))
+                && !self.removals.contains(&p.id)
+            {
+                batch.push(Target::new(
+                    p,
+                    false,
+                    self.signals.accepts(self.classify(p)),
+                ));
             }
         }
         self.navigator.merge(batch);
@@ -146,9 +189,12 @@ impl Chat{
 }
 impl Navigator {
     #[cfg(test)]
-    pub(crate) fn qa_targets(&mut self,unread:&Post,mention:&Post){
-        self.channel=unread.channel_id.clone();
-        self.merge(vec![Target::new(unread,false,false),Target::new(mention,false,true)]);
+    pub(crate) fn qa_targets(&mut self, unread: &Post, mention: &Post) {
+        self.channel = unread.channel_id.clone();
+        self.merge(vec![
+            Target::new(unread, false, false),
+            Target::new(mention, false, true),
+        ]);
     }
     pub fn counts(&self) -> (usize, usize) {
         (
@@ -158,8 +204,10 @@ impl Navigator {
     }
     pub(super) fn merge(&mut self, mut targets: Vec<Target>) {
         let mut ids: HashSet<_> = self.pane.iter().map(|t| t.id.clone()).collect();
-        for t in targets.iter().filter(|t|t.mention&&ids.contains(&t.id)){
-            if let Some(old)=self.pane.iter_mut().find(|x|x.id==t.id){old.mention=true}
+        for t in targets.iter().filter(|t| t.mention && ids.contains(&t.id)) {
+            if let Some(old) = self.pane.iter_mut().find(|x| x.id == t.id) {
+                old.mention = true
+            }
         }
         targets.retain(|t| !self.seen.contains(&t.id) && ids.insert(t.id.clone()));
         self.pane.extend(targets);
@@ -249,13 +297,6 @@ impl Controller {
             links::Destination::Profile(name)
         })
     }
-    pub(super) fn remember_mention(&mut self, id: &str) {
-        let q = &mut self.chat.navigator.confirmed;
-        if q.len() >= 4096 {
-            q.pop_front();
-        }
-        q.push_back(id.to_owned());
-    }
     pub(super) fn arriving(&mut self, p: &Post) {
         if p.user_id == self.chat.me.id
             || p.delete_at != 0
@@ -266,24 +307,12 @@ impl Controller {
         }
         let thread =
             !p.root_id.is_empty() && self.chat.active().is_some_and(|ch| self.chat.collapsed(ch));
-        let direct = self.chat.active().is_some_and(|ch| ch.kind == "D");
+        let mention = self.chat.signals.accepts(self.chat.classify(p))
+            || self.chat.signals.dm_at && self.chat.active().is_some_and(|v| v.kind == "D");
         let nav = &mut self.chat.navigator;
         if nav.channel != p.channel_id || p.create_at <= nav.snapshot {
             return;
         }
-        let mention = if direct {
-            Rules {
-                me: String::new(),
-                login: self.chat.me.username.to_lowercase(),
-                wide: false,
-                groups: HashSet::new(),
-                known: HashSet::new(),
-                direct: true,
-            }
-            .matched(p)
-        } else {
-            self.chat.extra.mention.as_ref() == Some(&p.id)
-        };
         if !thread || mention {
             nav.merge(vec![Target::new(p, thread, mention)])
         }
@@ -321,16 +350,28 @@ impl Controller {
         let rules = Rules {
             me: c.me.id.clone(),
             login: c.me.username.to_lowercase(),
-            wide: member.is_none_or(|m| {
-                m.notify_props["ignore_channel_mentions"] != "on"
-                    && m.notify_props["ignore_channel_mentions"] != "true"
-            }) && c.me.notify_props["channel"] != "false",
-            groups: nav.member.clone(),
-            known: if ch.kind == "D" {
-                HashSet::new()
+            keys: if c.signals.keywords_at {
+                c.me.notify_props["mention_keys"]
+                    .as_str()
+                    .unwrap_or("")
+                    .into()
             } else {
-                nav.confirmed.iter().cloned().collect()
+                String::new()
             },
+            dm_at: c.signals.dm_at,
+            thread_at: c.signals.thread_at,
+            wide: c.signals.wide_at
+                && member.is_none_or(|m| {
+                    m.notify_props["ignore_channel_mentions"] != "on"
+                        && m.notify_props["ignore_channel_mentions"] != "true"
+                })
+                && c.me.notify_props["channel"] != "false",
+            groups: if c.signals.group_at {
+                nav.member.clone()
+            } else {
+                HashSet::new()
+            },
+            known: HashSet::new(),
             direct: ch.kind == "D",
         };
         self.cancel("missed");
@@ -390,7 +431,7 @@ impl Controller {
                         {
                             continue;
                         }
-                        list.push(Target::new(p, thread, m > 0 && rules.matched(p)));
+                        list.push(Target::new(p, thread, rules.matched(p)));
                     }
                     if oldest.is_none()
                         || cursor == oldest
@@ -402,7 +443,7 @@ impl Controller {
                     }
                     cursor = oldest;
                 }
-                select(&mut list, n, m, &rules.known);
+                select(&mut list, n, if thread { m } else { n }, &rules.known);
                 if thread {
                     list.retain(|v| v.mention)
                 }
@@ -487,6 +528,9 @@ mod tests {
     fn mention_rules_and_code() {
         let mut rules = Rules {
             me: "u".into(),
+            keys: String::new(),
+            dm_at: false,
+            thread_at: true,
             login: "me".into(),
             groups: HashSet::from(["design".into()]),
             wide: false,

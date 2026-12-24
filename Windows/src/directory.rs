@@ -99,6 +99,7 @@ fn layout(s: &str) -> String {
 }
 #[derive(Default, Clone)]
 pub struct Identity {
+    pub manual:bool,
     pub label: String,
     index: String,
     pub original: String,
@@ -266,6 +267,7 @@ impl Person {
             .join(" "),
         );
         Identity {
+            manual: !alias.is_empty(),
             label,
             index,
             original,

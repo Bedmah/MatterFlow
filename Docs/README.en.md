@@ -7,7 +7,7 @@
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/MatterFlow-0.2.3-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.3 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.2 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
@@ -22,7 +22,7 @@ If your server requires it, enable it on the Mattermost sign-in screen. No syste
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
 </div>
 
-## Windows 0.2.2 Beta
+## Windows 0.2.3 Beta
 
 ![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
@@ -61,7 +61,7 @@ One installer for Intel and Apple Silicon. Active Directory sync is unavailable.
 
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
+| Windows x64 | [0.2.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/SBOM.json) |
 | Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
 | macOS 12+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.2) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/SHA256SUMS.txt) |
 
@@ -71,7 +71,9 @@ One installer for Intel and Apple Silicon. Active Directory sync is unavailable.
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Accounts and connections.
 
-To switch to 0.2.2 Beta, exit the previous version from the system tray and run the installer manually. Starting with 0.2.2, you can [install future Windows updates in MatterFlow](Windows/UPDATING.md) or download them from GitHub.
+On 0.2.2, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
+
+**After upgrading to 0.2.3**, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
 
 The updater verifies the signed manifest and the SHA-256 digest. The application and installer have no Authenticode signature. For manual installs, check the SHA-256 digest using the table above.
 
@@ -90,14 +92,21 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 Stop if the file is damaged or macOS reports malware. For managed devices, contact your administrator. [Apple’s guidance](https://support.apple.com/en-us/102445)
 
-## What to try in 0.2.2 Beta
+## What to try in 0.2.3 Beta
 
-- **Graphite.** Try the new theme with seven accent colors. Switching themes keeps your chat wallpaper.
+- **Badges.** Right-click a folder and select **Notifications and sounds**. Red counts direct messages and mentions, blue counts regular activity. You can choose separate taskbar and tray indicators.
+- **Pins.** Pin a chat just in the current folder or sync it with Mattermost favorites. Drag pinned chats to reorder them.
+- **Threads.** Find replies by author, channel or text. Filter unread threads or mentions and jump to the original message.
+- **Names.** Set the order of Active Directory, on-device Cyrillic conversion and Mattermost in the convenience settings. Manual names take priority.
+
+[Notification settings](Screenshots/Windows/notifications.png) · [Threads](Screenshots/Windows/discussions.png) · [Badge rules in Russian](Windows/NOTIFICATIONS.md)
+
+## More Windows features
+
+- **Graphite.** Try the theme with seven accent colors. Switching themes keeps your chat wallpaper.
 - **Video.** Select a thumbnail to start watching supported videos while they download.
 - **System messages.** Open the chat’s three-dot menu to choose which events to show. Select a membership event to view the participant’s profile when available.
 - **Direct messages.** Hover over the check marks next to the time of your last outgoing message to see its status.
-
-## More Windows features
 
 - **Channels.** Select the member count to see channel admins and add teammates. Links in the channel description now open when you click their labels.
 - **Forwarding.** Right-click a channel or group message and choose Forward. A link goes into the destination chat draft so you can add a comment before sending.

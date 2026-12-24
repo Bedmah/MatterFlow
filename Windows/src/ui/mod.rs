@@ -37,6 +37,7 @@ mod media;
 mod motion;
 mod travel;
 mod nav;
+mod notify;
 mod panel;
 mod paste;
 mod uploads;
@@ -542,7 +543,7 @@ impl App {
             self.dock.cfg.names,
             self.dock.cfg.transliterate,
         );
-        display_names(mode, local, full);
+        set_name_rules((mode, local, full),self.dock.cfg.rules_for_display());
         if !self.state.paused {
             self.media.poll(ctx, &self.state);
         }

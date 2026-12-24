@@ -26,6 +26,7 @@ impl Page {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub signals: crate::controller::alerts::Config,
     pub ad:matterflow::directory::Settings,
     pub ad_seen:HashSet<String>,
     pub hide_jira_tab:bool,pub mute_jira:bool,
@@ -71,6 +72,7 @@ pub struct Prefs {
     pub names: u8,
     names_chosen: bool,
     pub transliterate: bool,
+    #[serde(default)] pub name_rules: matterflow::model::NameRules,
     pub classic: bool,
     pub classic_nav: bool,
     pub narrow_folders: bool,
@@ -109,6 +111,9 @@ pub struct Prefs {
     m_max: bool,
 }
 impl Prefs {
+    pub fn rules_for_display(&self)->matterflow::model::NameRules{
+        matterflow::model::NameRules{directory:!self.ad.hide_names,..self.name_rules.valid()}
+    }
     pub(crate) fn sync_quick(&mut self, s: &mut Controller) {
         s.chat.hide_quick=self.hide_quick;
         let q = &mut s.chat.quick;
@@ -156,7 +161,7 @@ impl Default for Prefs {
             channel_notice: HashMap::new(),
             animations: true,
             jira: Default::default(),
-            jira_resume: Default::default(),ad:Default::default(),ad_seen:Default::default(),hide_jira_tab:false,mute_jira:false,hide_jira_badges:false,hide_jira_cards:false,
+            signals:Default::default(),jira_resume: Default::default(),ad:Default::default(),ad_seen:Default::default(),hide_jira_tab:false,mute_jira:false,hide_jira_badges:false,hide_jira_cards:false,
             deferred_folders: false,
             setup_skip: false,
             link_cards: true,
@@ -172,6 +177,7 @@ impl Default for Prefs {
             names: 1,
             names_chosen: false,
             transliterate: false,
+            name_rules: Default::default(),
             classic: false,
             classic_nav: false,
             narrow_folders: false,
@@ -2244,7 +2250,8 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                         s.chat.online,
                         false,
                     );
-                    ui.collapsing(t("Экран блокировки", "Lock screen"), |ui| {
+                    super::notify::overrides(ui,language,&mut d.cfg.signals,&s.chat);
+ super::notify::group(ui,"locked","lock",t("Экран блокировки", "Lock screen"),"",|ui| {
                         self.desktop.alert_settings(
                             ui,
                             language,
@@ -2254,6 +2261,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                             true,
                         );
                     });
+                    self.desktop.alert_reset(ui,language,&mut d.cfg);
                 });
             }
 

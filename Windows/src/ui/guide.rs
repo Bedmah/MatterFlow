@@ -4,6 +4,10 @@ enum Intro {
     Again,
     News,
 }
+// Keep stable page identifiers for skip/commit and the deferred folder-only guide.
+fn guide_order(web:bool,folders_only:bool)->&'static [usize]{
+    if web{&[4,0]}else if folders_only{&[2,3]}else{&[4,0,1,2,3]}
+}
 fn preview_box(ui: &mut Ui, show: impl FnOnce(&mut Ui)) {
     Frame::NONE
         .fill(field_color())
@@ -25,64 +29,27 @@ impl App {
         commit: &mut bool,
         active: bool,
     ) {
-        let l = self.lang;
+        let l = if g.skipped[4] && g.step!=4 {self.lang}else{g.language};
         let t = |a, b| l.t(a, b);
         let web = g.page.web();
         kit::sheet(ctx, ui, 526.);
-        let heading = match g.intro {
-            Intro::News => t("Что нового в MatterFlow", "What's new in MatterFlow"),
-            Intro::Again => t("Настройки сохранены", "Settings preserved"),
-            Intro::Full => [
-                t("Внешний вид", "Appearance"),
+        let heading = [
+                        t("Внешний вид", "Appearance"),
                 t("Сообщения и переписки", "Messages and chats"),
                 t("Папки и уведомления", "Folders and notifications"),
                 t("Корпоративные сервисы", "Integrations"),
                 t("Удобства", "Convenience"),
-            ][g.step],
-        };
+        ][g.step];
         let (_, close) = kit::heading(ui, l, heading, false);
         *skip |= close;
-        if g.intro != Intro::Full {
-            let news = g.intro == Intro::News;
-            kit::scroll(ctx,"intro",170.).show(ui,|ui|{
-   if news{
-    ui.label(small(concat!("MatterFlow ", env!("CARGO_PKG_VERSION"))));
-    if !web{
-     for (icon,name,hint) in [
-      ("folder-open",t("Заявки Jira рядом с чатами","Jira issues alongside chats"),t("Открывайте заявки с аватарки и группируйте переписки по их номерам.","Open issues from avatars or group conversations by issue.")),
-      ("users-round",t("Поиск сотрудников","Employee search"),t("Подключите Active Directory для поиска по русскому имени.","Connect Active Directory to find people by Russian name.")),
-      ("messages-square",t("Орфография без облака","Offline spelling"),t("Для исправления нажмите на слово правой кнопкой мыши.","Right-click an underlined word to correct it.")),
-      ("file-text",t("Файлы между чатами","Files between chats"),t("Перетащите файл на чат. Он останется в черновике до отправки.","Drop on a chat to attach the original to a draft."))]{
-      ui.add_space(5.);ui.horizontal_top(|ui|{let(r,_)=ui.allocate_exact_size(vec2(34.,32.),Sense::hover());kit::tile(ui,r.center(),icon);ui.vertical(|ui|{ui.label(title(name,15.));ui.label(small(hint));});});
-     }
-    }else{ui.label(t("Настройте оформление приложения и панель сервисов.","Customize app appearance and service bar."));}
-   }else{ui.label(t("Оформление и параметры остались прежними. Можно пройти настройку ещё раз или продолжить работу.","Your preferences have been kept. You can review them or continue."));}
-   ui.add_space(8.);
-  });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(primary(t("Настроить", "Customize"))).clicked() {
-                    g.intro = Intro::Full;
-                }
-                if ui.add(button(t("Продолжить", "Continue"))).clicked() {
-                    *skip = true
-                }
-            });
-            return;
-        }
-        let first = if g.folders_only { 2 } else { 0 };
-        let end = if web {
-            0
-        } else if g.folders_only {
-            3
-        } else {
-            4
-        };
-        let count = end + 1 - first;
+        let pages=guide_order(web,g.folders_only);
+        let count=pages.len();
+        let index=pages.iter().position(|&id|id==g.step).expect("guide page");
+        let end=pages[count-1];
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.), Sense::hover());
         let w = (r.width() - 55. - 4. * count as f32) / count as f32;
         for j in 0..count {
-            let on = j + first <= g.step;
+            let on = j <= index;
             let amount = if g.animations && ctx.style().animation_time > 0. {
                 ctx.animate_bool_with_time(ui.id().with(("progress", j)), on, 0.13)
             } else {
@@ -97,7 +64,7 @@ impl App {
         ui.painter().text(
             r.right_center(),
             Align2::RIGHT_CENTER,
-            format!("{} / {}", g.step + 1 - first, count),
+            format!("{} / {}", index + 1, count),
             semibold(13.),
             dim_color(),
         );
@@ -149,6 +116,7 @@ impl App {
  ui.horizontal_wrapped(|ui|{for (v,label) in g.flags.iter_mut().zip(labels){
   if ui.selectable_label(*v,label).clicked(){*v=!*v}
  }});
+ if !g.flags[0] {kit::toggle(ui,&mut g.transfer_counts,t("Показывать счётчики «Новых» на «Все»","Show Unread counters on All"));}
  ui.horizontal_wrapped(|ui|{
   for (i,key) in ["inbox","bell","at-sign","message-circle","users-round","hash"].into_iter().enumerate(){
     if i>0&&!g.flags[i-1]{continue}
@@ -173,7 +141,9 @@ impl App {
  }
  3=>{
  if g.integration==1{
+ let was_hidden=self.dock.cfg.ad.hide_names;
  ad::settings(ui,&mut self.dock,&mut self.state,l);
+ if self.dock.cfg.ad.hide_names!=was_hidden {g.employee_names.rules.directory=!self.dock.cfg.ad.hide_names;}
  }else if g.integration==2{
  let opts=jira::accounts(&self.dock,&self.state);
  let d=&mut self.dock;
@@ -207,6 +177,29 @@ impl App {
  }
  }
  _=>{
+ ui.horizontal_wrapped(|ui|{
+    ui.label(title(t("Язык интерфейса","Interface language"),15.));
+    ui.selectable_value(&mut g.language.0,false,"Русский");
+    ui.selectable_value(&mut g.language.0,true,"English");
+ });
+ if g.intro==Intro::News{
+    ui.collapsing(t("Что нового в MatterFlow","What's new in MatterFlow"),|ui|{
+        ui.label(small(t("Независимые счётчики на панели задач и в трее. Выбор источника имён. Обновлённые уведомления и обсуждения.","Independent taskbar and tray badges, name priorities, updated notifications and threads.")));
+    });
+ }else if g.intro==Intro::Again{
+    ui.label(small(t("Ваши настройки сохранены. Можно оставить их без изменений.","Your settings were preserved. You can leave them unchanged.")));
+ }
+ if web{ui.label(small(t("Имена в eXpress задаются в самом сервисе.","Names in eXpress are managed by that service.")));return;}
+ ui.add_space(5.);
+ ui.label(title(t("Имена сотрудников","Employee names"),16.));
+ let owner=self.dock.controller(&self.state,g.page);
+ let restricted=owner.is_some_and(|s|{
+    let conf=&s.chat.extra.cfg;
+    !conf.is_null() && (conf["LockTeammateNameDisplay"]==true || conf["LockTeammateNameDisplay"]=="true" || conf["ShowFullName"]==false || conf["ShowFullName"]=="false")
+ });
+ name_sources(ui,&mut g.employee_names,l,owner.is_some_and(|s|s.ad.active()),restricted,true);
+ ui.separator();
+ ui.collapsing(t("Орфография, быстрые реакции и подсказки","Spelling, quick reactions and tips"),|ui|{
  kit::toggle(ui,&mut g.spell.enabled,t("Проверять орфографию на устройстве","Check spelling on this device"));
  if g.spell.enabled{
  ui.horizontal_wrapped(|ui|{ui.checkbox(&mut g.spell.ru,t("Русский","Russian"));ui.checkbox(&mut g.spell.en,t("Английский","English"));});
@@ -216,10 +209,11 @@ impl App {
  kit::toggle(ui,&mut g.quick,t("Быстрые реакции в меню сообщения","Quick reactions in message menu"));
  ui.separator();
  ui.label(title(t("Попробуйте в чате","Try in chat"),16.));
- ui.label(small(t("Перетащите файл на другой чат, чтобы добавить его в черновик. Для отправки позже нажмите календарь у поля ввода.","Drag a file onto a chat to attach it to the draft. Use the calendar to schedule a message.")));
+ ui.label(small(t("Перетащите файл на другой чат, чтобы добавить его в черновик. Для отправки позже нажмите правой кнопкой на кнопку отправки.","Drag a file onto a chat to attach it to the draft. Right-click Send to schedule a message.")));
  kit::shortcut(ui,t("Глобальный поиск","Global search"),"Ctrl+K");
  kit::shortcut(ui,t("Сменить папку","Switch folder"),"Alt+↑ / ↓");
  kit::shortcut(ui,t("Новая строка","New line"),"Shift+Enter");
+ });
  }
  }
  });
@@ -235,10 +229,10 @@ impl App {
                 return;
             }
             if ui
-                .add_enabled(g.step > first, button(t("Назад", "Back")))
+                .add_enabled(index>0, button(t("Назад", "Back")))
                 .clicked()
             {
-                g.step -= 1;
+                g.step=pages[index-1];
             }
             if ui
                 .add(Button::new(small(t("Пропустить всё", "Skip all"))).frame(false))
@@ -262,7 +256,7 @@ impl App {
                 if g.step == end {
                     *commit = true
                 } else {
-                    g.step += 1;
+                    g.step=pages[index+1];
                 }
             }
         });

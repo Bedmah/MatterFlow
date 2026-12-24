@@ -29,103 +29,109 @@ pub struct User {
 }
 // The UI and desktop alerts share the same per-UI-thread display policy.
 // No replacement ever enters a server payload, mention or account identifier.
-thread_local! { static NAMES: std::cell::Cell<(u8,bool,bool)> = const { std::cell::Cell::new((1,false,true)) }; }
-pub fn display_names(mode: u8, transliterate: bool, full: bool) {
-    NAMES.set((mode, transliterate, full))
+type NamePolicy = (u8,bool,bool);
+#[derive(Clone,Copy,serde::Serialize,serde::Deserialize)]
+#[serde(default)]
+pub struct NameRules {
+    pub order: [u8;3], // Directory, local transliteration, server
+    #[serde(skip)] pub directory: bool,
+    #[serde(rename="extended")] pub force: bool,
 }
-fn russian(first: &str, last: &str) -> Option<String> {
-    // Deliberately small allow-list. A romanized spelling rarely has a unique inverse.
-    let first = match first.trim().to_ascii_lowercase().as_str() {
-        "ivan" => "Иван",
-        "alexey" | "aleksei" | "aleksey" => "Алексей",
-        "dmitry" | "dmitriy" | "dmitrii" => "Дмитрий",
-        "andrey" | "andrei" => "Андрей",
-        "sergey" | "sergei" => "Сергей",
-        "pavel" => "Павел",
-        "alexander" | "aleksandr" => "Александр",
-        "nikolay" | "nikolai" => "Николай",
-        "anna" => "Анна",
-        "daria" | "darya" => "Дарья",
-        "maria" | "mariya" => "Мария",
-        "olga" => "Ольга",
-        "elena" => "Елена",
-        "ekaterina" => "Екатерина",
-        "natalia" | "natalya" => "Наталья",
-        "irina" => "Ирина",
-        "vera" => "Вера",
-        "svetlana" => "Светлана",
-        "tatiana" | "tatyana" => "Татьяна",
-        _ => return None,
-    };
-    let lower = last.trim().to_ascii_lowercase();
-    let (surname, suffix) = lower
-        .strip_suffix('a')
-        .map_or((lower.as_str(), ""), |s| (s, "а"));
-    let surname = match surname {
-        "ivanov" => "Иванов",
-        "petrov" => "Петров",
-        "smirnov" => "Смирнов",
-        "sidorov" => "Сидоров",
-        "popov" => "Попов",
-        "volkov" => "Волков",
-        "orlov" => "Орлов",
-        "novikov" => "Новиков",
-        "pavlov" => "Павлов",
-        "morozov" => "Морозов",
-        "sokolov" => "Соколов",
-        "kuznetsov" => "Кузнецов",
-        "lebedev" => "Лебедев",
-        "kozlov" => "Козлов",
-        "nikolaev" => "Николаев",
-        "frolov" => "Фролов",
-        "vasiliev" => "Васильев",
-        "egorov" => "Егоров",
-        "makarov" => "Макаров",
-        "alekseev" => "Алексеев",
-        "andreev" => "Андреев",
-        "mikhailov" => "Михайлов",
-        _ => return None,
-    };
-    Some(format!("{first} {surname}{suffix}"))
+impl Default for NameRules {
+    fn default()->Self {Self{order:[0,1,2],directory:true,force:true}}
+}
+impl NameRules {
+    pub fn valid(mut self)->Self {
+        let mut keys=self.order;
+        keys.sort_unstable();
+        if keys!=[0,1,2]{self.order=[0,1,2];}
+        self
+    }
+}
+thread_local! {
+    static NAMES: std::cell::Cell<(NamePolicy,NameRules)> = std::cell::Cell::new(((1,false,true),NameRules::default()));
+    // Pure spelling pairs only. No account IDs, directory data or messages.
+    static SPELLINGS: std::cell::RefCell<std::collections::HashMap<(String,String,bool),Option<String>>> = Default::default();
+}
+pub fn display_names(mode:u8, transliterate:bool, full:bool) {
+    display_names_with_force((mode,transliterate,full),false);
+}
+pub fn display_names_with_force(policy:NamePolicy,force:bool){
+    set_name_rules(policy,NameRules{force,..Default::default()});
+}
+pub fn set_name_rules(policy:NamePolicy,rules:NameRules) {
+    NAMES.set((policy,rules.valid()))
+}
+pub fn with_name_rules<T>(policy:NamePolicy,rules:NameRules, f:impl FnOnce()->T)->T{
+    let old=NAMES.replace((policy,rules.valid()));
+    let result=f();
+    NAMES.set(old);
+    result
+}
+mod russian_names;
+pub fn preview_russian_name(input:&str)->Option<String>{localized_name(input,"",false)}
+pub fn localized_name(first:&str,last:&str,force:bool)->Option<String>{
+    if first.len()+last.len()>512 || first.is_empty()&&last.is_empty(){return None}
+    SPELLINGS.with_borrow_mut(|cache|{
+        let key=(first.to_owned(),last.to_owned(),force);
+        if let Some(result)=cache.get(&key){return result.clone()}
+        let result=russian_names::russian(first,last,force)
+            .or_else(||force.then(||russian_names::forced(first,last)).flatten());
+        if cache.len()>=4096{cache.clear()}
+        cache.insert(key,result.clone());
+        result
+    })
 }
 impl User {
     pub fn title(&self) -> String {
-        if let Some(v)=self.local.as_ref().filter(|v|!v.label.is_empty()){return v.label.clone()}
-        self.standard()
+        let ((mode,local,full),rules)=NAMES.get();
+        if !full || mode==3 {return self.standard()}
+        let identity=self.local.as_ref().filter(|v|!v.label.trim().is_empty());
+        if let Some(v)=identity.filter(|v|v.manual){return v.label.clone()}
+        if self.is_bot || (mode==2&&!self.nickname.trim().is_empty()){
+            return self.standard();
+        }
+        for source in rules.order {
+            match source {
+                0 if rules.directory => if let Some(v)=identity{return v.label.clone()},
+                1 if local => if let Some(v)=localized_name(&self.first_name,&self.last_name,rules.force){return v},
+                2 if !self.first_name.trim().is_empty()||!self.last_name.trim().is_empty()=>return self.full_name(),
+                _=>{}
+            }
+        }
+        self.full_name()
     }
-    pub fn standard(&self) -> String {
-        let (mode, local, full) = NAMES.get();
-        if mode == 2 && !self.nickname.trim().is_empty() {
-            return self.nickname.trim().to_owned();
-        }
-        if mode == 3 || !full {
-            return self.username.clone();
-        }
-        if local && let Some(s) = russian(&self.first_name, &self.last_name) {
-            return s;
-        }
+    pub fn standard(&self)->String {
+        let (policy,rules)=NAMES.get();
+        self.standard_with_force(policy,rules.force)
+    }
+    pub fn standard_for(&self,policy:NamePolicy)->String{self.standard_with_force(policy,false)}
+    pub fn standard_with_force(&self,(mode,local,full):NamePolicy,force:bool)->String{
+        if mode==2&&!self.nickname.trim().is_empty(){return self.nickname.trim().into()}
+        if mode==3||!full{return self.username.clone()}
+        if local&&!self.is_bot&&let Some(s)=localized_name(&self.first_name,&self.last_name,force){return s}
         self.full_name()
     }
     pub fn contactable(&self)->bool{!self.id.is_empty()&&!self.username.is_empty()&&self.delete_at==0&&!self.is_bot}
     pub fn matches_local(&self, lower: &str) -> bool {
-        if self.local.as_ref().is_some_and(|v|v.matches(lower)){return true}
-        let (mode, _, full) = NAMES.get();
-        let title=self.title().to_lowercase();
-        let login=self.username.to_lowercase();
-        let name=if full && mode!=3 {self.full_name().to_lowercase()}else{String::new()};
-        let test=|q:&str|q.split_whitespace().all(|w|login.contains(w)||title.contains(w)||name.contains(w));
-        let q=lower.trim_start_matches('@');
-        !q.is_empty() && (test(q)||crate::directory::latin(q).is_some_and(|s|test(&s)))
+        let ((mode,local,full),rules)=NAMES.get();
+        let allowed=full&&mode!=3;
+        if allowed&&self.local.as_ref().is_some_and(|v|(rules.directory||v.manual)&&v.matches(lower)){return true}
+        let current=fold(&self.title());
+        let login=fold(&self.username);
+        let name=if allowed{fold(&self.full_name())}else{String::new()};
+        let ru=if allowed&&local&&!self.is_bot&&!(mode==2&&!self.nickname.trim().is_empty()){
+            self.standard_with_force((mode,true,full),rules.force)
+        }else{String::new()};
+        let ru=fold(&ru);
+        let test=|q:&str|q.split_whitespace().all(|w|login.contains(w)||current.contains(w)||name.contains(w)||ru.contains(w));
+        let q=fold(lower.trim_start_matches('@'));
+        !q.is_empty() && (test(&q)||crate::directory::latin(&q).is_some_and(|s|test(&s)))
     }
     pub fn original_spelling(&self) -> Option<String> {
-        if let Some(v)=self.local.as_ref().filter(|v|!v.label.is_empty() && v.label!=v.original){return Some(v.original.clone())}
-        let (mode, local, full) = NAMES.get();
-        (mode != 3
-            && full
-            && local
-            && self.title() != self.full_name()
-            && russian(&self.first_name, &self.last_name).is_some())
-        .then(|| self.full_name())
+        let ((mode,_,full),_)=NAMES.get();
+        (full && mode!=3 && !(mode==2&&!self.nickname.trim().is_empty()) && !self.is_bot &&
+            self.title()!=self.full_name()).then(||self.full_name())
     }
     pub fn full_name(&self) -> String {
         let name = format!("{} {}", self.first_name, self.last_name);
@@ -617,6 +623,48 @@ pub fn swap_layout(term: &str) -> Option<String> {
         })
         .collect();
     (result != term).then_some(result)
+}
+#[test]
+fn fio23_priority_fallback_alias_and_rules(){
+    use crate::directory::{Person,Settings};
+    let mut u=User{username:"demo".into(),first_name:"Alexey".into(),last_name:"Petrov".into(),..Default::default()};
+    let dir=Person{russian:"Петров Алексей Иванович".into(),..Default::default()};
+    let cfg=Settings{format:1,..Default::default()};
+    let rules=NameRules::default();
+    let policy=(1,true,true);
+    assert_eq!(with_name_rules(policy,rules,||u.title()),"Алексей Петров");
+    u.local=Some(std::sync::Arc::new(dir.identity(&cfg,&u,"")));
+    for (order,expected) in [
+        ([0,1,2],"Петров Алексей Иванович"),([0,2,1],"Петров Алексей Иванович"),
+        ([1,0,2],"Алексей Петров"),([1,2,0],"Алексей Петров"),
+        ([2,1,0],"Alexey Petrov"),([2,0,1],"Alexey Petrov")]{
+        let r=NameRules{order,..rules};
+        with_name_rules(policy,r,||{
+            assert_eq!(u.title(),expected);
+            assert!(u.matches_local("петров алексей")&&u.matches_local("@demo")&&u.matches_local("Alexey Pe"));
+        })
+    }
+    assert_eq!(with_name_rules(policy,NameRules{directory:false,..rules},||u.title()),"Алексей Петров");
+    assert_eq!(with_name_rules((3,false,false),rules,||u.title()),"demo");
+    u.local=Some(std::sync::Arc::new(dir.identity(&cfg,&u,"Личная подпись")));
+    assert_eq!(with_name_rules(policy,NameRules{order:[2,0,1],..rules},||u.title()),"Личная подпись");
+    with_name_rules((3,false,false),rules,||{
+        assert_eq!(u.title(),"demo");
+        assert!(!u.matches_local("подпись"));
+    });
+    assert_eq!(NameRules{order:[1,1,255],..rules}.valid().order,[0,1,2]);
+}
+#[test]
+fn fio23_only_visible_person_names(){
+    let mut u=User{username:"bot".into(),is_bot:true,first_name:"Chris".into(),last_name:"Black".into(),..Default::default()};
+    let rules=NameRules{force:true,..Default::default()};
+    assert_eq!(with_name_rules((1,true,true),rules,||u.title()),"Chris Black");
+    u.is_bot=false;
+    assert_eq!(with_name_rules((1,true,true),rules,||u.title()),"Крис Блэк");
+    assert_eq!(with_name_rules((1,false,true),rules,||u.title()),"Chris Black");
+    with_name_rules((3,false,false),rules,||{
+        assert_eq!(u.title(),"bot");assert!(!u.matches_local("Chris"));assert!(u.original_spelling().is_none());
+    });
 }
 #[test]
 fn local_display_names_never_guess_a_login() {

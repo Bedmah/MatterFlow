@@ -726,6 +726,12 @@ mod tests {
         let info: ReleaseInfo = serde_json::from_str(&env.payload).unwrap();
         assert_eq!(info.version, v);
         assert!(!info.manual);
+        // Verify the exact signed package through the Windows client gate.
+        let accepted = authenticate(&r, PIN, v, &info.minimum, info.build).unwrap();
+        assert_eq!(accepted.sha256, info.sha256);
+        assert!(matches!(authenticate(&r, PIN, v, v, info.build), Err(Failure::Untrusted)));
+        assert!(matches!(authenticate(&r, PIN, v, "999.0.0", info.build), Err(Failure::Untrusted)));
+        assert!(matches!(authenticate(&r, PIN, v, &info.minimum, info.build - 1), Err(Failure::Manual)));
         let f = lock_and_verify(&dir.join(filename(v)), &info).unwrap();
         assert_eq!(f.metadata().unwrap().len(), info.bytes);
     }

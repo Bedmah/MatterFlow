@@ -37,7 +37,7 @@ try{
    $components.Add([ordered]@{type='library';'bom-ref'=$ref;name=$p.name;version=$p.version;purl=$ref;licenses=@(@{license=@{name=$license}})})
  }
  if($components.Count+1 -ne $normal.Count){throw 'incomplete dependency list'}
- foreach($item in @(@('Microsoft.Web.WebView2.Loader.x64','1.0.3800.47','Microsoft WebView2 SDK'),@('lucide-static','1.91.0','ISC AND MIT'),@('Hunspell','1.7.3','MPL-1.1'),@('FrequencyWords RU + EN','2018','CC-BY-SA-4.0'),@('LibreOffice en_US','2020.12.07','SCOWL'),@('LibreOffice ru_RU','2012.08.24','BSD-style'))){
+ foreach($item in @(@('Microsoft.Web.WebView2.Loader.x64','1.0.3800.47','Microsoft WebView2 SDK'),@('lucide-static','1.91.0','ISC AND MIT'),@('Hunspell','1.7.3','MPL-1.1'),@('FrequencyWords RU + EN','2018','CC-BY-SA-4.0'),@('LibreOffice en_US','2020.12.07','SCOWL'),@('LibreOffice ru_RU','2012.08.24','BSD-style'),@('danakt/russian-words','d68c007','MIT'),@('words/russian-given-names','4ac756f','MIT'),@('artemmarus/translit-names','1073730','MIT'),@('open-dict-data/wikidict-ru','4d88a4a','CC0-1.0'))){
    $components.Add(@{type='library';name=$item[0];version=$item[1];licenses=@(@{license=@{name=$item[2]}})})
  }
  if($NsisVersion){$components.Add(@{type='application';name='NSIS installer runtime';version=$NsisVersion;licenses=@(@{license=@{name='zlib/libpng (NSIS core)'}})})}

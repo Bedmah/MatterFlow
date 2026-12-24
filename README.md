@@ -7,7 +7,7 @@
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows и macOS также доступен eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.2 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/MatterFlow-0.2.3-Setup-x64.exe"><img src="Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.3 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip"><img src="Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.2 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
@@ -22,7 +22,7 @@
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Суммарные загрузки файлов всех выпусков" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=%D0%97%D0%B0%D0%B3%D1%80%D1%83%D0%B7%D0%BA%D0%B8%20%D1%84%D0%B0%D0%B9%D0%BB%D0%BE%D0%B2&amp;color=187a68"></a></p>
 </div>
 
-## Windows 0.2.2 Beta
+## Windows 0.2.3 Beta
 
 ![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/Screenshots/Windows/chat.png)
 
@@ -61,7 +61,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
+| Windows x64 | [0.2.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/SBOM.json) |
 | Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
 | macOS 12+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.2) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/SHA256SUMS.txt) |
 
@@ -71,7 +71,9 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Аккаунты и подключения».
 
-При переходе на 0.2.2 Beta закройте прежнюю версию через значок в трее и запустите установщик вручную. Начиная с 0.2.2, следующие выпуски Windows можно будет [устанавливать из приложения](Docs/Windows/UPDATING.md) или скачивать с GitHub.
+В установленной 0.2.2 нажмите кнопку справа вверху и выберите [«Обновить»](Docs/Windows/UPDATING.md). Если у вас 0.2.1 или более ранняя версия, закройте приложение через значок в трее и запустите установщик вручную.
+
+**После перехода на 0.2.3** проверьте уведомления и звук. Локальные правила оповещений для всех аккаунтов однократно возвращаются к значениям по умолчанию. Настройки приватности и заглушение в Mattermost сохраняются.
 
 Клиент проверяет подпись манифеста обновления и SHA-256 файла. У приложения и установщика нет подписи Authenticode. При ручной установке сверьте SHA-256 с таблицей выше.
 
@@ -99,14 +101,21 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 В macOS 12 нужная кнопка находится в разделе «Защита и безопасность» → «Основные».
 Если Mac сообщает об угрозе или повреждении файла, не открывайте его.
 
-## Что попробовать в 0.2.2 Beta
+## Что попробовать в 0.2.3 Beta
 
-- **Графит.** Выберите новую тему и один из семи акцентов. Фон переписки сохранится при смене темы.
+- **Счётчики.** Нажмите правой кнопкой на папку и откройте «Уведомления и звуки». Красным отмечены личные сообщения и упоминания, синим — обычные сообщения. Для панели задач и трея можно выбрать разные режимы.
+- **Закрепления.** Закрепите чат только в выбранной папке или добавьте его в избранное Mattermost через «Закрепить во „Все“». Перетащите закреплённые чаты в удобном порядке.
+- **Обсуждения.** Найдите ответ по автору, каналу или тексту. Оставьте только новые ответы или упоминания и перейдите к исходному сообщению.
+- **Имена.** В разделе «Удобства → Имена сотрудников» перетащите выше нужный источник. Локальная кириллица работает без интернета и Active Directory. Ручное имя всегда в приоритете.
+
+[Настройки уведомлений](Docs/Screenshots/Windows/notifications.png) · [Обсуждения](Docs/Screenshots/Windows/discussions.png) · [Как считаются непрочитанные](Docs/Windows/NOTIFICATIONS.md)
+
+## Ещё возможности Windows
+
+- **Графит.** Выберите тему и один из семи акцентов. Фон переписки сохранится при смене темы.
 - **Видео.** Откройте ролик по обложке. Воспроизведение поддерживаемых файлов начинается, пока видео ещё загружается.
 - **Служебные сообщения.** Откройте меню «…» в чате и выберите, какие события показывать. По нажатию на событие можно перейти в профиль участника.
 - **Личные чаты.** Наведите указатель на галочки рядом со временем последнего исходящего сообщения, чтобы увидеть доступное подтверждение.
-
-## Ещё возможности Windows
 
 - **Каналы.** Нажмите на число участников, чтобы увидеть администраторов и добавить коллег. В описании канала ссылки открываются по нажатию на подпись.
 - **Пересылка.** Нажмите правой кнопкой на сообщение в канале или группе и выберите «Переслать». Ссылка появится в черновике выбранного чата. Перед отправкой можно дописать комментарий.

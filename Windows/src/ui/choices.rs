@@ -46,6 +46,14 @@ pub(super) fn notifications(ui: &mut Ui, c: &Chat, ch: &Channel, l: Lang, popup:
         }
     }
 }
+#[cfg(test)]
+pub(super) fn qa_alert_sheet(ctx:&Context,c:&Chat,ch:&str,expanded:bool){
+    let id=token(c);
+    ctx.data_mut(|d|{
+        d.insert_temp(id,(Choice::Notify(ch.into()),false));
+        if expanded{d.insert_temp(id.with(ch).with("server"),true);}
+    });
+}
 impl App {
     pub(super) fn choice_sheet(&mut self, ctx: &Context) {
         let s = &mut self.state;
@@ -155,28 +163,51 @@ impl App {
                     return;
                 };
                 kit::scroll(ctx, "chat-alerts", 143.).show(ui, |ui| {
+                    super::notify::chat(ui,l,&mut self.dock.cfg.signals,&c.dm_scope,ch);
+                    let mut mute=m.notify_props["mark_unread"]=="mention";
+                    let active = m.notify_props["desktop"].as_str().filter(|v|!v.is_empty()).unwrap_or("default");
+                    let server_sound=m.notify_props["desktop_sound"].as_str().unwrap_or("default");
+                    let disabled=mute||active=="none";
+                    let current=self.dock.cfg.signals.get(&c.dm_scope,ch);
+                    let mut sound=self.desktop.chat_sound(&c.dm_scope,ch);
+                    let sound_hint=if disabled{t("Уведомления отключены в Mattermost","Disabled in Mattermost")}
+                        else if server_sound=="off"{t("Звук выключен в Mattermost","Sound disabled in Mattermost")}
+                        else if current.mode==3 || current.paused(crate::controller::alerts::now()){t("Сейчас уведомления без звука","Notifications are currently silent")}
+                        else{""};
+                    if ui.add_enabled_ui(!disabled && server_sound!="off" && !busy,|ui|{
+                        kit::setting(ui,"volume-2",t("Звук","Sound"),sound_hint,&mut sound)
+                    }).inner.clicked(){
+                        self.desktop.set_chat_sound(&c.dm_scope,ch,sound);
+                    }
                     let pref=self.desktop.folders().entry(key.clone()).or_default();
-                        let mut show=!pref.skip_new.contains(ch);
-                        if kit::setting(ui,"inbox",t("Показывать в «Новых»","Show in Unread"),
-                            t("Только для этой папки. Уведомления не изменятся.","Only affects this folder, not notifications."),&mut show).clicked(){
+                    let mut show=!pref.skip_new.contains(ch);
+                        let all=pref.inbox_in_all();
+ if kit::setting(ui,"inbox",if all{t("Учитывать в счётчике «Все»","Count in All")}else{t("Показывать в «Новых»","Show in Unread")},
+ if pref.suppress_all(){t("Счётчик скрыт. Включить его можно через ПКМ по «Все».","The counter is hidden. Right-click All to enable it.")}else if all{t("Пока «Новые» скрыты, их счётчик находится на «Все».","All carries the Unread counter while Unread is hidden.")}else{""},&mut show).clicked(){
                             if show {pref.skip_new.remove(ch);} else {pref.skip_new.insert(ch.clone());}
                         }
                         ui.separator();
-                        let mut mute=m.notify_props["mark_unread"]=="mention";
+                        let base=id.with(ch);
+                    super::notify::exceptions(ui,l,&mut self.dock.cfg.signals,&c.dm_scope,ch,base.with("exceptions"));
+                    let state=if mute{t("Заглушён","Muted")}else{match active{
+                        "all"=>t("Все сообщения","All messages"),
+                        "none"=>t("Выкл.","Off"),
+                        "mention"=>t("Упоминания","Mentions"),
+                        _=>t("По умолчанию","Default")
+                    }};
+                    if super::notify::disclosure(ui,base.with("server"),"settings-2","Mattermost",state){
+                    ui.label(small(t("Синхронизируется с другими клиентами Mattermost.","Synced with your other Mattermost clients.")));
                     ui.add_enabled_ui(!busy,|ui|{
                         if kit::setting(ui,"bell-off",t("Заглушить в Mattermost","Mute in Mattermost"),
                             t("В непрочитанных — только упоминания","Only mentions count as unread"), &mut mute).clicked(){
                             cmd=Some(Command::Mute(ch.clone(),mute))
                         }
                     });
-                    ui.separator();
-                    kit::section(ui, t("Уведомления Windows", "Windows notifications"));
-                    if mute {ui.label(small(t("Чат заглушён. Настройки ниже снова заработают после включения уведомлений в Mattermost.","Muted in Mattermost. Unmute to use your saved Windows alerts.")));}
-                    let active = m.notify_props["desktop"]
-                        .as_str()
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or("default");
-                    ui.add_enabled_ui(!busy && !mute, |ui| {
+                    ui.add_enabled_ui(!busy && !mute,|ui|{
+                        ui.label(small(t("Уведомления на компьютере","Desktop notifications")));
+                        egui::ComboBox::from_id_salt(("desktop-mode",base)).width((ui.available_width()-8.).max(90.)).selected_text(match active{
+                            "all"=>t("Все сообщения","All messages"),"mention"=>t("Только упоминания","Mentions only"),"none"=>t("Отключены","Off"),_=>t("По умолчанию","Default")
+                        }).show_ui(ui,|ui|{
                         for (mode, ico, caption) in [
                             (
                                 "default",
@@ -208,11 +239,12 @@ impl App {
                                 b.rect,
                             );
                             if b.clicked() {
+                                ui.close();
                                 cmd = Some(Command::ChatAlerts(ch.clone(), mode.into()))
                             }
                         }
-                        ui.separator();
-                        kit::section(ui, t("Звук в Mattermost", "Mattermost sound"));
+                        });
+                        ui.label(small(t("Звук в Mattermost","Mattermost sound")));
                         let sound_mode = m.notify_props["desktop_sound"]
                             .as_str()
                             .filter(|v| matches!(*v, "off" | "on"))
@@ -240,20 +272,17 @@ impl App {
                             }
                         });
                     });
-                    let mut sound = self.desktop.chat_sound(&c.dm_scope, ch);
-                    if ui.add_enabled_ui(!mute && active!="none" && !busy,|ui|kit::setting(
-                        ui,
-                        "volume-2",
-                        t("Звук на этом устройстве", "Sound on this device"),
-                        t(
-                            "С учётом настроек Mattermost и режима тишины",
-                            "Respects Mattermost sound and Do not disturb",
-                        ),
-                        &mut sound,
-                    )).inner
-                    .clicked()
-                    {
-                        self.desktop.set_chat_sound(&c.dm_scope, ch, sound)
+                    }
+                    if self.dock.cfg.signals.get(&c.dm_scope,ch)!=Default::default() || !show || !sound{
+                        ui.separator();
+                        let reset=ui.button(t("Сбросить настройки на этом устройстве","Reset local settings"))
+                            .on_hover_text(t("Настройки Mattermost сохранятся.","Mattermost settings are unchanged."));
+                        qa_rect(ui,s,"qa_local_reset",reset.rect);
+                        if reset.clicked(){
+                            self.dock.cfg.signals.set(&c.dm_scope,ch,Default::default());
+                            pref.skip_new.remove(ch);
+                            self.desktop.set_chat_sound(&c.dm_scope,ch,true);
+                        }
                     }
                     if busy {
                         ui.spinner();
@@ -327,4 +356,33 @@ impl App {
             s.command(cmd);
         }
     }
+}
+
+#[test]
+fn notify23_change_disclose_reset(){
+    let ctx=Context::default();
+    let mut a=App::new(&ctx,false);
+    let ch="a".repeat(26);
+    let c=&mut a.state.chat;
+    c.dm_scope="sample".into();
+    c.channels.push(Channel{id:ch.clone(),kind:"O".into(),display_name:"Demo".into(),..Default::default()});
+    c.members.insert(ch.clone(),Membership{channel_id:ch.clone(),notify_props:serde_json::json!({"desktop":"mention"}),..Default::default()});
+    let server=token(c).with(&ch).with("server");
+    qa_alert_sheet(&ctx,c,&ch,false);
+    let frame=|a:&mut App,events:Vec<Event>|{
+        let _=ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(640.,850.))),events,..Default::default()},|ctx|a.choice_sheet(ctx));
+    };
+    let click=|a:&mut App,key:Id|{
+        for _ in 0..6{frame(a,vec![]);}
+        let p=ctx.data(|d|d.get_temp::<Rect>(key).unwrap().center());
+        for pressed in [true,false]{frame(a,vec![Event::PointerMoved(p),Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Default::default()}]);}
+    };
+    click(&mut a,Id::new(("qa_local_alert",2usize)));
+    assert_eq!(a.dock.cfg.signals.get("sample",&ch).mode,2);
+    click(&mut a,server.with("rect"));
+    assert_eq!(ctx.data(|d|d.get_temp::<bool>(server)),Some(true));
+    click(&mut a,server.with("rect"));
+    click(&mut a,Id::new("qa_local_reset"));
+    assert_eq!(a.dock.cfg.signals.get("sample",&ch).mode,0);
+    assert_eq!(a.state.chat.members[&ch].notify_props["desktop"],"mention");
 }

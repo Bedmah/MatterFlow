@@ -161,6 +161,7 @@ impl Directory {
         self.job.is_some() || self.check
     }
     pub fn want(&mut self, uid: &str) {
+        if self.cfg.hide_names && self.profile != uid {return}
         if !self.active()
             || uid.is_empty()
             || self.queue.len() >= 12

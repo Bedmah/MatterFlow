@@ -102,6 +102,12 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+#[cfg(any(feature = "lab", test))]
+fn next_fixture_version() -> String {
+    format!("{}.{}.{}", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH").parse::<u64>().unwrap() + 1)
+}
+
 impl Manager {
     pub fn new(enabled: bool) -> Self {
         let policy = Policy::read();
@@ -318,7 +324,7 @@ impl Manager {
     #[allow(dead_code)]
     pub fn fixture(&mut self) {
         assert!(!self.enabled);
-        self.offer = Some(("0.2.3".into(), String::new()));
+        self.offer = Some((next_fixture_version(), String::new()));
         self.policy.updates = true;
         self.policy.in_app_updates = true;
     }
@@ -843,17 +849,18 @@ mod tests {
             m.offer = Some((version.into(), String::new()));
             assert!(m.available().is_none());
         }
-        m.offer = Some(("0.2.3".into(), String::new()));
-        assert_eq!(m.available(), Some("0.2.3"));
+        let future = next_fixture_version();
+        m.offer = Some((future.clone(), String::new()));
+        assert_eq!(m.available(), Some(future.as_str()));
         m.opts.later = now() + 1800;
         assert!(m.available().is_none());
         m.opts.later = 0;
-        m.opts.skip = "0.2.3".into();
+        m.opts.skip = future.clone();
         assert!(m.available().is_none());
         m.opts.skip.clear();
         m.policy.updates = false;
         assert!(m.available().is_none());
-        assert!(!m.visit("0.2.3"));
+        assert!(!m.visit(&future));
         assert_eq!(
             updates::release("0.2.3").unwrap(),
             "https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3"

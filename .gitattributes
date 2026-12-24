@@ -3,6 +3,7 @@
 *.ico binary
 # Preserve the bytes of the frequency tables embedded in the EXE.
 Windows/assets/spell/frequency-*.txt -text
+Windows/assets/names/trigrams.bin binary
 Windows/assets/spell/hunspell/** linguist-vendored=true
 Android/app/src/main/assets/spell/** -text
 Android/app/src/main/assets/names/trigrams.bin binary

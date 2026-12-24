@@ -1,0 +1,279 @@
+[
+  {
+    "name": "Два чата в Работе",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 21,
+        "explicit": 1,
+        "muted": false
+      },
+      {
+        "id": "b",
+        "type": "G",
+        "unread": 50,
+        "explicit": 0,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 2,
+      "total": 2,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Личное без тега при серверном mention_count = 3",
+    "options": {},
+    "rows": [
+      {
+        "id": "d",
+        "type": "D",
+        "unread": 3,
+        "explicit": 0,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 0,
+      "total": 1,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Личное с тегом и обычным сообщением",
+    "options": {},
+    "rows": [
+      {
+        "id": "d",
+        "type": "D",
+        "unread": 2,
+        "explicit": 1,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 0,
+      "total": 1,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Только тег в канале",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "P",
+        "unread": 1,
+        "explicit": 1,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 0,
+      "total": 1,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Канал с двумя тегами и прочим",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 8,
+        "explicit": 2,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 1,
+      "total": 1,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Повтор чата в Jira",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "D",
+        "unread": 5,
+        "explicit": 0,
+        "muted": false
+      },
+      {
+        "id": "a",
+        "type": "D",
+        "unread": 5,
+        "explicit": 0,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 0,
+      "total": 1,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Тишина без упоминаний",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 20,
+        "explicit": 0,
+        "muted": true
+      }
+    ],
+    "expected": {
+      "red": 0,
+      "blue": 0,
+      "total": 0,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Тишина с выделением обращения",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 20,
+        "explicit": 1,
+        "muted": true
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 0,
+      "total": 1,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Заглушено полностью",
+    "options": {
+      "muted_at": false
+    },
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 20,
+        "explicit": 1,
+        "muted": true
+      }
+    ],
+    "expected": {
+      "red": 0,
+      "blue": 0,
+      "total": 0,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Учитывать заглушённое целиком",
+    "options": {
+      "muted": true,
+      "muted_at": false
+    },
+    "rows": [
+      {
+        "id": "a",
+        "type": "G",
+        "unread": 5,
+        "explicit": 1,
+        "muted": true
+      }
+    ],
+    "expected": {
+      "red": 0,
+      "blue": 1,
+      "total": 1,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Единица — сообщение",
+    "options": {
+      "messages": true
+    },
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 21,
+        "explicit": 1,
+        "muted": false
+      },
+      {
+        "id": "b",
+        "type": "G",
+        "unread": 50,
+        "explicit": 0,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 70,
+      "total": 71,
+      "tags": 1
+    }
+  },
+  {
+    "name": "Всё прочитано",
+    "options": {},
+    "rows": [
+      {
+        "id": "a",
+        "type": "O",
+        "unread": 0,
+        "explicit": 0,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 0,
+      "blue": 0,
+      "total": 0,
+      "tags": 0
+    }
+  },
+  {
+    "name": "Личные одного цвета с остальными",
+    "options": {
+      "direct_red": false
+    },
+    "rows": [
+      {
+        "id": "a",
+        "type": "D",
+        "unread": 3,
+        "explicit": 1,
+        "muted": false
+      }
+    ],
+    "expected": {
+      "red": 1,
+      "blue": 1,
+      "total": 1,
+      "tags": 1
+    }
+  }
+]

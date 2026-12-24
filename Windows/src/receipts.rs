@@ -847,7 +847,7 @@ impl Controller {
         }
     }
     /// Invoked only for rows intersecting the actual native viewport.
-    pub fn visible_posts(&mut self, thread: bool, indices: &[usize], focused: bool, bottom: bool) {
+    pub fn visible_posts(&mut self, thread: bool, indices: &[usize], focused: bool, bottom: bool, rendered_tail:Option<usize>) {
         let Some(api) = self.api.clone() else { return };
         let now = Instant::now();
         let c = &self.chat;
@@ -857,7 +857,7 @@ impl Controller {
             if !thread
                 && focused
                 && bottom
-                && posts.is_empty()
+                && (posts.is_empty() || (rendered_tail.is_none()&&posts.iter().all(Post::system_notice)))
                 && c.extra.viewer.is_none()
                 && !c.lookup.active
                 && matches!(c.panel, Panel::Closed | Panel::Thread(_))
@@ -878,7 +878,7 @@ impl Controller {
             && c.extra.viewer.is_none()
             && !c.lookup.active
             && matches!(c.panel, Panel::Closed | Panel::Thread(_))
-            && c.desk.page == Shelf::Chat;
+            && (c.desk.page == Shelf::Chat || thread && c.desk.page==Shelf::Discussion);
         let dm_idle = !self.running("receipt-dm");
         let lists_idle = !self.running("receipt-read");
         let panel_ready=!self.running("panel");
@@ -961,7 +961,9 @@ impl Controller {
                 );
                 continue;
             }
-            if bottom && posts.last().is_some_and(|last| last.id == p.id) {
+            // The last raw post may be a filtered join/leave notice. A visible
+            // bubble still needs the normal dwell time and a real bottom.
+            if bottom && rendered_tail.and_then(|i|posts.get(i)).is_some_and(|last|last.id==p.id) {
                 ready = true
             }
             if b.share
@@ -1093,7 +1095,78 @@ mod contract {
         }
     }
     #[test]
-    fn events22_visible_preview_refresh_is_read_only(){
+    fn live23_incoming_while_view_pending(){
+        use std::{io::{Read,Write},net::TcpListener};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut s=setup();
+        s.isolated=true;
+        s.foreground=true;
+        let id=s.chat.current.clone();
+        s.chat.members.insert(id.clone(),Membership{channel_id:id.clone(),..Default::default()});
+        s.chat.reading.loaded=true;
+        let incoming=|n,t|{
+            let mut p=post(n,t);
+            p.user_id=ident('b');p.message="hi".into();
+            Event::Post(Box::new(p),true)
+        };
+        s.live_event(incoming('p',100));
+        s.api=Some(Api::new(&format!("http://{}",listener.local_addr().unwrap())).unwrap());
+        for left in [1,0] {
+            s.mark_read(true);
+            assert!(s.running("view"));
+            // Inject the second event only once the first request reaches the mock server.
+            let start=Instant::now();
+            let mut calls=0;
+            loop {
+                assert!(start.elapsed()<Duration::from_secs(5));
+                if let Ok((mut stream,_))=listener.accept(){
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut buf=[0;4096];let len=stream.read(&mut buf).unwrap();
+                    let req=String::from_utf8_lossy(&buf[..len]);
+                    assert!(req.starts_with("POST /api/v4/channels/members/me/view "),"{req}");
+                    if left==1{
+                        // Isolate ancillary profile and receipt lookups from the /view fixture.
+                        let api=s.api.take();
+                        s.live_event(incoming('q',200));
+                        s.api=api;
+                    }
+                    let body=serde_json::json!({"status":"OK","last_viewed_at_times":{(id.clone()):300}}).to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                    calls+=1;
+                }
+                if let Ok((key,_,reply))=s.rx.try_recv(){
+                    assert_eq!(key,"view");
+                    s.jobs.remove(key);s.apply(reply.unwrap());break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            assert_eq!(calls,1);
+            assert_eq!(s.chat.unread_count(&s.chat.channels[0]),left);
+        }
+        s.mark_read(true);assert!(!s.running("view"));
+    }
+    #[test]
+    fn live23_filtered_tail_and_focus(){
+ let mut s=setup();
+ s.api=Some(Api::new("http://127.0.0.1:1").unwrap());
+ let id=s.chat.current.clone();
+ s.chat.members.insert(id.clone(),Membership{channel_id:id.clone(),..Default::default()});
+ s.chat.channels[0].total_msg_count=2;s.chat.channels[0].last_post_at=200;
+ s.chat.reading.loaded=true;
+ let mut p=post('p',100);p.user_id=ident('b');p.message="hi".into();
+ let mut sys=post('s',200);sys.kind="system_join_channel".into();
+ s.chat.feed.page(vec![p.clone(),sys]);
+ s.foreground=true;
+ s.visible_posts(false,&[0],true,true,Some(0));assert!(!s.running("view"));
+ s.receipts.visibility[0].insert(p.id.clone(),Instant::now()-Duration::from_secs(1));
+ s.visible_posts(false,&[0],true,false,Some(0));assert!(!s.running("view"));
+ s.visible_posts(false,&[0],true,true,Some(1));assert!(!s.running("view"));
+ s.visible_posts(false,&[0],true,true,Some(0));assert!(s.running("view"));
+ }
+ #[test]
+ fn events22_visible_preview_refresh_is_read_only(){
         use std::{net::TcpListener,io::{Read,Write}};
         for plugin in [false,true] {
             let listener=TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1280,7 +1353,7 @@ mod contract {
         s.chat.results.push(p);
         s.chat.panel = Panel::Thread(ident('r'));
         s.receipts.visibility[1].insert(ident('p'), Instant::now() - Duration::from_secs(5));
-        s.visible_posts(true, &[0], false, true);
+        s.visible_posts(true, &[0], false, true,Some(0));
         assert!(!s.running("receipt-mark") && s.receipts.visibility[1].is_empty());
         for e in [
             Error::Forbidden,

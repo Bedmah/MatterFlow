@@ -672,6 +672,11 @@ impl Api {
                 .await
         }
     }
+    pub async fn own_membership(&self, channel:&str, user:&str)->Result<Membership>{
+        let row:Membership=self.get(&format!("channels/{}/members/{}",id(channel)?,id(user)?)).await?;
+        if row.channel_id!=channel{return Err(Error::Protocol)}
+        Ok(row)
+    }
     pub async fn members(&self, team: &str) -> Result<Vec<Membership>> {
         if team.is_empty() {
             Ok(vec![])

@@ -9,12 +9,14 @@ pub mod navigation;
 pub mod planner;
 #[path = "previews.rs"]
 mod previews;
+#[path="alerts.rs"] pub mod alerts;
 #[path = "quick.rs"]
 pub mod quick;
 #[path = "quote.rs"]
 pub mod quote;
 #[path = "reading.rs"]
 mod reading;
+#[path="read_sync.rs"] mod read_sync;
 use planner::*;
 #[path = "actions.rs"]
 mod actions;
@@ -175,6 +177,8 @@ pub struct ThreadUi {
 }
 #[derive(Default)]
 pub struct Chat {
+    pub signals: alerts::Config,
+    pub evidence: alerts::Index,
     pub room_stats:HashMap<String,(u64,Option<u64>,Instant)>,
     pub channel_admins:HashSet<String>,
     pub forward:Option<(String,String)>,
@@ -380,7 +384,8 @@ impl Chat {
         self.arrival_motion = Default::default();
     }
     fn remove(&mut self, id: &str) {
-        self.removals.forget(id);
+        self.evidence.remove(id);
+ self.removals.forget(id);
         self.parked_threads.remove(id);
         self.reminder = None;
         self.pending_edit = None;
@@ -497,6 +502,7 @@ impl Chat {
         self.deleted_at(pos);
     }
     fn deleted_at(&mut self,mut pos:matterflow::removals::Position){
+ self.evidence.forget(&pos.id);
         if (pos.author.is_empty() || pos.create_at <= 0)
             && let Some(p) = self.feed.posts.iter().chain(&self.results)
                 .chain(self.extra.cache.get(&pos.channel_id).into_iter().flat_map(|f| f.posts.iter()))
@@ -567,6 +573,8 @@ const LOOKUPS: [&str; 4] = [
     "lookup-files",
 ];
 enum Reply {
+    ReadSync(String,HashMap<String,read_sync::Edge>,Result<Vec<Membership>>),
+    Evidence(String,String,Option<Vec<Post>>),
     RoomStats(String,u64,Option<u64>),
     UnreadTail(String,Membership),
     RemovedSince(String,i64,Option<Vec<matterflow::removals::Position>>),
@@ -643,6 +651,7 @@ pub struct Controller {
     live: Option<(mpsc::Receiver<Event>, JoinHandle<()>)>,
     refresh_at: Option<Instant>,
     list_at: Option<Instant>,
+    read_sync: read_sync::ReadSync,
     check_at: Instant,
     pub remote_logout_failed: bool,
     pub saved_ok: bool,
@@ -696,6 +705,7 @@ impl Controller {
             live: None,
             refresh_at: None,
             list_at: None,
+            read_sync: Default::default(),
             check_at: Instant::now(),
             remote_logout_failed: false,
             saved_ok: false,
@@ -1003,6 +1013,7 @@ impl Controller {
         self.typing = None;
         self.refresh_at = None;
         self.list_at = None;
+        self.read_sync=Default::default();
         self.reset_receipts();
         self.chat = Chat::default();
         self.api = None;
@@ -1055,6 +1066,7 @@ impl Controller {
         }
     }
     pub fn team(&mut self, id: String) {
+ self.cancel("alert-evidence");if self.chat.team!=id{self.chat.evidence=Default::default();}else{self.chat.evidence.reconnect();}
         self.close_invite();
         for key in ["restorepoint", "room-stats", "photo", "callstate", "older-unread", "removed-since"] {
             self.cancel(key);
@@ -1096,6 +1108,8 @@ impl Controller {
         self.cancel("categories");
         self.chat.folder_ack = None;
         self.cancel("tracked");
+        self.cancel("read-sync");
+        self.read_sync=Default::default();
         self.chat.team = id;
         self.fetch_groups();
         self.chat.channels.clear();
@@ -1939,7 +1953,11 @@ impl Controller {
             }
             "page" => {
                 self.chat.history_failed = true;
-                self.chat.reading.loaded = false;
+                // Only a failed request for the current tail invalidates that boundary.
+                // A failed prepend must not block reading fresh websocket arrivals.
+                if self.chat.reading.fetching.take().is_some() {
+                    self.chat.reading.loaded = false;
+                }
                 self.chat.loading = false;
                 if matches!(e, Error::Forbidden | Error::Missing) {
                     let id = self.chat.current.clone();
@@ -2040,9 +2058,14 @@ impl Controller {
                     }
                 }
             }
-            Reply::Groups(team, groups, mine) => {
+            Reply::Evidence(scope,id,posts)=>{if scope==self.chat.dm_scope {
+ if let Some(posts)=posts{for p in posts{if self.chat.members.contains_key(&p.channel_id){self.chat.track_signal(&p)}}}
+ else{self.chat.evidence.failed(&id)}
+ }}
+ Reply::Groups(team, groups, mine) => {
                 if team == self.chat.team {
-                    self.chat.navigator.member = mine;
+                    if self.chat.navigator.member!=mine {self.chat.evidence.clear_checks();}
+ self.chat.navigator.member = mine;
                     self.chat.navigator.groups = groups
                         .into_iter()
                         .filter(|g| g.allow_reference)
@@ -2115,6 +2138,7 @@ impl Controller {
                     self.team(id)
                 }
             }
+            Reply::ReadSync(team,pending,rows)=>self.apply_reads(team,pending,rows),
             Reply::Channels(team, mut channels, members) => {
                 if self.chat.team != team {
                     return;
@@ -2211,7 +2235,18 @@ impl Controller {
                         m.mention_count_root = old.mention_count_root;
                         m.last_viewed_at = old.last_viewed_at;
                     }
-                    if self.chat.just_opened && let Some(m)=incoming.get(&self.chat.current)
+                    if !self.chat.just_opened && let Some(m)=incoming.get(&self.chat.current)
+                    && self.chat.members.get(&self.chat.current).is_some_and(|old|m.last_viewed_at>old.last_viewed_at)
+                    && let Some(ch)=channels.iter().find(|c|c.id==self.chat.current) {
+                    self.chat.navigator.read_through(m.last_viewed_at,false);
+                    let done=if self.chat.collapsed(ch){ch.total_msg_count_root<=m.msg_count_root}else{ch.total_msg_count<=m.msg_count};
+                    if done && self.chat.extra.unread>0 {
+                        self.chat.extra.unread=0;
+                        self.chat.feed.version+=1;
+                    }
+                    if done { self.chat.keep_unread=false; }
+                }
+                if self.chat.just_opened && let Some(m)=incoming.get(&self.chat.current)
                         && self.chat.members.get(&self.chat.current).is_some_and(|old|m.last_viewed_at>old.last_viewed_at)
                         && let Some(ch)=channels.iter().find(|c|c.id==self.chat.current){
                         let pending=if self.chat.collapsed(ch){ch.total_msg_count_root>m.msg_count_root}else{ch.total_msg_count>m.msg_count};
@@ -2360,7 +2395,8 @@ impl Controller {
                     feed.before = window.before;
                 }
                 self.chat.reconcile(&posts);
-                self.chat.feed.page(posts);
+                for p in &posts{self.chat.track_signal(p);}
+ self.chat.feed.page(posts);
                 self.receipts.progress.wake(false);
                 self.replay_reactions();
                 self.profiles()
@@ -2815,11 +2851,13 @@ impl Controller {
                 self.teams()
             }
             Event::Categories => self.categories(),
-            Event::Viewed(ref id) if !id.is_empty() && id == &self.chat.current => {
-                // This is only an invalidation, never evidence of a peer read.
-                self.receipts.progress.wake(false);
-                self.list_at
-                    .get_or_insert(Instant::now() + Duration::from_millis(650));
+            Event::Viewed(id) if id.is_empty() || self.chat.members.contains_key(&id) => {
+                if !id.is_empty() && self.chat.current==id {self.receipts.progress.wake(false);}
+                // A websocket event only invalidates our own view of the counters.
+                // Never assume a channel was read on the basis of its ID alone.
+                if id.is_empty() || self.chat.channels.iter().any(|ch|ch.id==id && self.chat.unread_count(ch)>0) {
+                    self.read_sync.invalidate(Instant::now());
+                }
             }
             Event::Reload | Event::Viewed(_) => {
                 self.list_at
@@ -2881,7 +2919,7 @@ impl Controller {
             Event::Settings => self.settings(),
             Event::Threads => self.tracked(),
             Event::Mention(p) => {
-                self.remember_mention(&p);
+                // The server hint also covers ordinary direct messages.
                 self.chat.extra.mention = Some(p)
             }
         }
@@ -2972,7 +3010,8 @@ impl Controller {
             else{self.ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))}
         }
         if self.saved_ok && !self.isolated && let Some(delay)=self.chat.removals.flush(self.slot,&self.chat.dm_scope,false){self.ctx.request_repaint_after(delay);}
-        if self.chat.online&&!self.running("removed-since")&&!self.chat.current.is_empty()
+        self.check_mentions();
+ if self.chat.online&&!self.running("removed-since")&&!self.chat.current.is_empty()
             && let Some(a)=self.api.clone() && let Some(at)=self.chat.removals.since(&self.chat.current){
             let ch=self.chat.current.clone();
             self.run("removed-since",async move{let result=a.removed_since(&ch,at).await.ok();Ok(Reply::RemovedSince(ch,at,result))});
@@ -3016,6 +3055,7 @@ impl Controller {
         }
         if let Some(api) = self.api.clone() {
             let now = Instant::now();
+            self.sync_reads(now);
             if self.check_at <= now {
                 self.check_at = now + Duration::from_secs(240);
                 let user = self.chat.me.id.clone();

@@ -49,6 +49,7 @@ try {
     [void]$output.AppendLine("Hunspell 1.7.3 (MPL 1.1), modified FileMgr for embedded data. Source included in Windows/assets/spell/hunspell. https://github.com/hunspell/hunspell/releases/tag/v1.7.3")
     [void]$output.AppendLine("Unmodified dictionaries from https://github.com/LibreOffice/dictionaries (ru_RU, en/en_US)")
     foreach($part in 'COPYING.MPL','README_ru_RU.txt','README_en_US.txt','FREQUENCY.txt'){[void]$output.AppendLine((Get-Content "assets/spell/$part" -Raw))}
+    $null=$output.AppendLine([IO.File]::ReadAllText((Join-Path $PWD 'assets/names/NAMES-LICENSE.txt')))
     Set-Content -LiteralPath "$OutDir/THIRD_PARTY_NOTICES.txt" -Value $output.ToString() -Encoding utf8NoBOM
 } finally {
     Pop-Location

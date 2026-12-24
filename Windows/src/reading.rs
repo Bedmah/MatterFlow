@@ -240,22 +240,24 @@ impl Controller {
         {
             return;
         }
+        let unread = c.unread_count(ch) > 0;
         let r = &mut self.chat.reading;
         if r.last.as_ref().is_some_and(|known| {
-            known.at >= stamp.at
-                && known.epoch == stamp.epoch
-                && known.total >= stamp.total
-                && known.roots >= stamp.roots
+            known.at >= stamp.at && known.epoch == stamp.epoch
+                && known.total >= stamp.total && known.roots >= stamp.roots
         }) {
-            return;
+            // A delayed membership snapshot can restore a nonzero count without
+            // changing channel totals. Only repair it while the tail is visible.
+            if !bottom_seen || !unread { return }
+            if let Some(wait) = r.acknowledged.and_then(|at| Duration::from_secs(15).checked_sub(at.elapsed())) {
+                self.ctx.request_repaint_after(wait);
+                return;
+            }
         }
-        if r.attempts >= 4 {
-            return;
-        }
-        if let Some(t) = r
-            .retry
-            .and_then(|t| t.checked_duration_since(Instant::now()))
-        {
+        // Terminal failures have no retry deadline. After the initial burst a
+        // transient error permits one probe per minute at a visible unread tail.
+        if r.attempts >= 4 && (!unread || !bottom_seen || r.retry.is_none()) {return}
+        if let Some(t) = r.retry.and_then(|t| t.checked_duration_since(Instant::now())) {
             self.ctx.request_repaint_after(t);
             return;
         }
@@ -332,20 +334,22 @@ impl Controller {
     }
     fn retry_view(&mut self, result: &Result<Option<i64>>) {
         let r = &mut self.chat.reading;
-        r.attempts += 1;
-        if matches!(result, Err(Error::Forbidden | Error::Missing)) {
-            r.attempts = 4
+        r.attempts = r.attempts.saturating_add(1).min(4);
+        r.retry=None;
+        if matches!(result, Err(e) if !e.uncertain() && !matches!(e,Error::Rate(_))) {
+            r.attempts=4;
+            return;
         }
-        if r.attempts < 4 {
-            let seconds = match result {
-                Err(Error::Rate(s)) => *s,
-                _ => [1, 4, 15][r.attempts as usize - 1],
-            };
-            let d = Duration::from_secs(seconds.clamp(1, 3600));
-            r.retry = Some(Instant::now() + d);
-            self.ctx.request_repaint_after(d);
-        } else {
-            self.list_at = Some(Instant::now() + Duration::from_millis(650));
+        let seconds = [1,4,15,60][r.attempts as usize-1];
+        let seconds = match result {
+            Err(Error::Rate(s)) => (*s).max(seconds),
+            _=>seconds,
+        };
+        let d = Duration::from_secs(seconds.clamp(1,3600));
+        r.retry=Some(Instant::now()+d);
+        self.ctx.request_repaint_after(d);
+        if r.attempts == 4 {
+            self.list_at.get_or_insert(Instant::now()+Duration::from_millis(650));
         }
     }
 }
@@ -386,7 +390,61 @@ mod tests {
             ..Default::default()
         }
     }
-    fn push(s: &mut Controller, p: Post) {
+    fn active_room()->Controller{
+ let mut s=session();
+ s.api=Some(Api::new("http://127.0.0.1:1").unwrap());
+ push(&mut s,item("one",100,""));
+ s.chat.reading.loaded=true;
+ s.foreground=true;
+ s
+}
+#[test]
+fn live23_retry_after_network_recovers(){
+ let mut s=active_room();
+ for _ in 0..4{s.viewed(s.chat.activity("room").unwrap(),Err(Error::Network));}
+ s.mark_read(true);
+ assert!(!s.running("view"),"respect the backoff");
+ s.chat.reading.retry=Some(Instant::now()-Duration::from_secs(1));
+ s.mark_read(false);
+ assert!(!s.running("view"),"reading older messages");
+ s.mark_read(true);
+ assert!(s.running("view"),"visible messages can recover without reopening");
+}
+#[test]
+fn live23_stale_members_after_view(){
+ let mut s=active_room();
+ let stamp=s.chat.activity("room").unwrap();
+ s.viewed(stamp,Ok(Some(100)));
+ s.chat.reading.acknowledged=Some(Instant::now()-Duration::from_secs(60));
+ let channels=s.chat.channels.clone();
+ s.apply(Reply::Channels(String::new(),channels,Some(vec![Membership{
+ channel_id:"room".into(),mention_count:1,mention_count_root:Some(1),..Default::default()
+ }])));
+ s.mark_read(false);
+ assert!(!s.running("view"));
+ s.mark_read(true);
+ assert!(s.running("view")||s.chat.unread_count(s.chat.active().unwrap())==0,
+ "a stale list must not leave the badge stuck");
+}
+#[test]
+fn live23_older_page_failure_keeps_loaded_tail(){
+ let mut s=active_room();
+ s.chat.feed.before=Some("older".into());
+ s.error("page",Error::Network);
+ assert!(s.chat.history_failed);
+ s.mark_read(true);
+ assert!(s.running("view"),"older history error must not block reading the visible tail");
+}
+#[test]
+fn live23_retry_respects_manual_unread_and_background(){
+ let mut s=active_room();
+ s.foreground=false;s.mark_read(true);assert!(!s.running("view"));
+ s.foreground=true;s.chat.keep_unread=true;s.mark_read(true);assert!(!s.running("view"));
+ s.chat.keep_unread=false;s.chat.extra.context=true;s.mark_read(true);assert!(!s.running("view"));
+ s.chat.extra.context=false;s.chat.reading.loaded=false;s.mark_read(true);assert!(!s.running("view"));
+ s.chat.reading.loaded=true;s.mark_read(true);assert!(s.running("view"));
+}
+fn push(s: &mut Controller, p: Post) {
         s.live_event(Event::Post(Box::new(p), true));
     }
     #[test]
