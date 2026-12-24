@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="104" height="20" role="img" aria-label="Windows: 101">
+<title>Windows: 101</title>
+<rect width="104" height="20" rx="3" fill="#555"/>
+<rect x="68" width="36" height="20" rx="3" fill="#187a68"/>
+<path fill="#187a68" d="M68 0h4v20h-4z"/>
+<g fill="white" text-anchor="middle" font-family="Verdana,DejaVu Sans,sans-serif" font-size="11">
+<text x="34" y="14">Windows</text>
+<text x="86" y="14">101</text></g></svg>
