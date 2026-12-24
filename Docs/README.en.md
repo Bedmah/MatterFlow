@@ -17,9 +17,11 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-022-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-002-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-023-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-002-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for macOS across all releases" title="Package downloads for macOS across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a></p>
 </div>
 
 ## Windows 0.2.3 Beta
