@@ -7,8 +7,8 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleExecutable</key><string>MatterFlow</string>
 <key>CFBundleIconFile</key><string>MatterFlow.icns</string>
-<key>CFBundleShortVersionString</key><string>0.0.1</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.0.2</string>
+<key>CFBundleVersion</key><string>2</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>LSMultipleInstancesProhibited</key><true/>
 <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>

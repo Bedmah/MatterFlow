@@ -36,12 +36,12 @@ fn trust_option(
             ui.add_space(2.);
             ui.separator();
         }
-        let switch=ui.add_enabled_ui(available,|ui|kit::wrapped_toggle(ui,&mut value,t("Сертификат Минцифры РФ","Russian Trusted Root CA"))).inner;
+        let switch=ui.add_enabled_ui(available,|ui|kit::wrapped_toggle(ui,&mut value,t("Сертификаты Минцифры РФ","Russian Trusted CA certificates"))).inner;
         if switch.changed(){*enabled=value;}
         ui.label(small(if !allowed {t("Функция отключена администратором.","Disabled by your administrator.")}
             else if !https {t("Доступно для адресов HTTPS", "Available for HTTPS addresses")}
             else if !value {t(desktop_text!("Только доверенные сертификаты Windows","Только доверенные сертификаты macOS"),desktop_text!("Use Windows trust only","Use macOS trust only"))}
-            else {t(desktop_text!("Сначала Windows. При отсутствии корня — только для этого сервера и аккаунта.","Если в macOS нет этого сертификата, используется встроенный. Только для этого сервера и аккаунта."),desktop_text!("Windows first. Only for this account and server if the root is missing.","If macOS lacks the root certificate, the built-in copy applies only to this server and account."))}));
+            else {t(desktop_text!("Сначала Windows. При отсутствии корня — только для этого сервера и аккаунта.","Сначала проверяет macOS. Если нужно, клиент дополнит цепочку для этого сервера и аккаунта."),desktop_text!("Windows first. Only for this account and server if the root is missing.","macOS checks first. The client can complete the chain for this server and account."))}));
     });
     verified
 }

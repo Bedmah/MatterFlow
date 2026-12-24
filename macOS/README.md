@@ -1,19 +1,19 @@
-# MatterFlow 0.0.1 Beta для macOS
+# MatterFlow 0.0.2 Beta для macOS
 
 Сборка Universal 2 для Apple Silicon и Intel x86_64. Целевая система — macOS 12 и новее. Для автозапуска нужна macOS 13, для сохранения изолированных профилей WebKit между запусками — macOS 14.
 
 ## Запуск
 
-[Скачайте ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [SHA-256 архива](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
+[Скачать ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip) · [Контрольная сумма ZIP](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.pkg)
 
 1. Откройте скачанный ZIP двойным щелчком.
 2. Если MatterFlow запущен, закройте его клавишами ⌘Q.
-3. Откройте `MatterFlow-0.0.1-universal.pkg` и нажмите «Продолжить» → «Установить».
+3. Откройте `MatterFlow-0.0.2-universal.pkg` и нажмите «Продолжить» → «Установить».
 4. После установки откройте Finder → «Программы» → MatterFlow.
 
 **Если Mac не может проверить разработчика**
 
-Продолжайте, только если скачали файл с GitHub проекта MatterFlow и доверяете ему.
+Установщик без подписи Developer ID и нотариализации Apple. Продолжайте, только если доверяете файлу из официального выпуска MatterFlow.
 
 1. Закройте предупреждение. Файл оставьте на диске.
 2. Откройте  → «Системные настройки» → «Конфиденциальность и безопасность».
@@ -23,6 +23,8 @@
 Если Mac сообщает об угрозе или повреждении файла, не открывайте его.
 
 ## Первый запуск
+
+Если ваш сервер использует сертификаты Минцифры РФ, оставьте включённым переключатель «Сертификаты Минцифры РФ» на экране входа.
 
 1. Выберите Mattermost или eXpress и укажите адрес сервера.
 2. Если нужны уведомления, разрешите их в системном запросе. Проверка доступна в настройках уведомлений.
@@ -56,7 +58,9 @@
 
 Клиент основан на версии Windows 0.2.2. Вся сборка macOS находится в этом каталоге. В `src/ui/mac` реализована интеграция с macOS. Мост `native.m` связывает Rust с AppKit, WebKit, AVFoundation, UserNotifications и ServiceManagement. Словари и Hunspell встроены в исполняемый файл.
 
-Настройки расположены в `~/Library/Application Support/MatterFlow`. Сессии, токен Jira и ключ шифрования локальных данных хранятся в Связке ключей под именем `io.matterflow.desktop`. Автоматического импорта прежних сборок нет. Корневой сертификат Минцифры применяется только для подключения Mattermost при разрешённой настройке и проверке цепочки. В системное хранилище он не устанавливается.
+Настройки расположены в `~/Library/Application Support/MatterFlow`. Сессии, токен Jira и ключ шифрования локальных данных хранятся в Связке ключей под именем `io.matterflow.desktop`. Автоматического импорта прежних сборок нет. Если macOS не смогла установить соединение, при включённой настройке «Сертификаты Минцифры РФ» клиент может использовать встроенный корневой сертификат для этого сервера Mattermost. Два промежуточных сертификата из [набора Matterleast](https://github.com/Ri0n/matterleast/blob/716b564/certificates/matterleast-ruca-bundle.pem) помогают собрать цепочку. Доверие к ним проверяется через корневой сертификат. Системное хранилище остаётся без изменений.
+
+Поддерживаются прямое подключение и туннель CONNECT через HTTP-прокси. Если само соединение с прокси использует HTTPS, действуют только системные сертификаты. Для внешнего браузера входа, Jira и eXpress правила доверия не меняются.
 
 Корпоративный профиль устройства читается из `/Library/Managed Preferences/io.matterflow.desktop.plist`. Поддерживаются логические поля `Managed`, `AllowUpdates`, `AllowEmbeddedRoot` и списки HTTPS-источников `ServiceOrigins`, `TrustedOrigins`, разделённые точкой с запятой.
 

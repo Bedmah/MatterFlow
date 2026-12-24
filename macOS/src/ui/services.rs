@@ -1955,8 +1955,8 @@ ui.collapsing(t("Сертификаты и ссылки","Certificates and links
                      if signed{
 let prev=use_ca;
  if !ca_possible{use_ca=false}
- ui.label(small(if active_ca {t("Используется встроенный сертификат","Using the built-in root certificate")}else{t("Используются системные сертификаты","Using system certificates")}));
-ui.add_enabled_ui(ca_possible||use_ca,|ui|{kit::toggle(ui,&mut use_ca,t("Сертификат Минцифры РФ","Russian Trusted Root CA"));});
+ ui.label(small(if active_ca {t("Используются встроенные сертификаты","Using the built-in root certificate")}else{t("Используются системные сертификаты","Using system certificates")}));
+ui.add_enabled_ui(ca_possible||use_ca,|ui|{kit::toggle(ui,&mut use_ca,t("Сертификаты Минцифры РФ","Russian Trusted CA certificates"));});
 ui.label(small(if ca_possible{t(desktop_text!("Только для этого сервера. Windows и браузер входа используют своё хранилище.","Только для этого сервера. macOS и браузер входа используют своё хранилище."),desktop_text!("This server only. Windows and the sign-in browser retain their trust settings.","This server only. macOS and the sign-in browser retain their trust settings."))}else{t("Нужен HTTPS и разрешение политики организации.","Requires HTTPS and permission from your organization.")}));
 if ca_possible&&prev!=use_ca&&let Some(v)=d.controller_mut(s,p){v.set_ca(use_ca);}
 }

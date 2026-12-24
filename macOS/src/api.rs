@@ -237,6 +237,8 @@ pub struct Api {
     pub embedded_root: bool,
     pub base: String,
     bound_base: Arc<str>,
+    tls_report: tls_root::Report,
+    connect_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) http: Client,
     pub(crate) token: Arc<Zeroizing<String>>,
     cooldown: Arc<Mutex<Option<Instant>>>,
@@ -285,14 +287,17 @@ impl Api {
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(22))
             .http1_only();
+        let tls_report = tls_root::Report::default();
         if embedded_root {
-            builder = tls_root::attach(builder, &base)?;
+            builder = tls_root::attach(builder, &base, tls_report.clone())?;
         }
         if base.starts_with("http://") {
             builder = builder.no_proxy()
         }
         Ok(Self {
             bound_base: Arc::from(base.as_str()),
+            tls_report,
+            connect_failed: Default::default(),
             base,
             http: builder.build()?,
             embedded_root,
@@ -302,7 +307,10 @@ impl Api {
         })
     }
     pub async fn diagnose_tls(&self) -> Option<CertificateIssue> {
-        tls_root::diagnose_failure(self.base.clone(), self.embedded_root).await
+        if self.embedded_root {
+            return *self.tls_report.lock().unwrap();
+        }
+        tls_root::diagnose_failure(self.base.clone()).await
     }
     pub async fn with_system_first<T>(
         mut self,
@@ -313,20 +321,22 @@ impl Api {
             self = self.change_trust(false).map_err(|e| (e, None))?
         }
         self.system_only = system_only;
+        self.connect_failed = Default::default();
         match request(&self).await {
             Ok(t) => Ok((self, t)),
-            Err(Error::Network) => {
-                let why = self.diagnose_tls().await;
-                if system_only || why != Some(CertificateIssue::EmbeddedRoot) {
-                    return Err((Error::Network, why));
+            Err(Error::Network) if self.connect_failed.load(std::sync::atomic::Ordering::Relaxed) => {
+                if system_only {
+                    return Err((Error::Network, self.diagnose_tls().await));
                 }
-                let candidate = self.change_trust(true).map_err(|e| (e, None))?;
+                // Retry only connection establishment. Validation happens on the
+                // real connection, including HTTP CONNECT, before any HTTP data.
+                let candidate = self.change_trust(true).map_err(|_| (Error::Network, None))?;
                 if !candidate.embedded_root {
-                    return Err((Error::Network, Some(CertificateIssue::Blocked)));
+                    return Err((Error::Network, None));
                 }
                 match request(&candidate).await {
                     Ok(t) => Ok((candidate, t)),
-                    Err(e) => Err((e, None)),
+                    Err(e) => Err((e, *candidate.tls_report.lock().unwrap())),
                 }
             }
             Err(e) => Err((e, None)),
@@ -424,7 +434,11 @@ impl Api {
         if !tls_root::same_origin(&self.base, request.url()) {
             return Err(Error::Address);
         }
-        self.check(self.http.execute(request).await?).await
+        let read_only = request.method() == reqwest::Method::GET;
+        let response = self.http.execute(request).await.inspect_err(|err| {
+            self.connect_failed.store(read_only && err.is_connect(), std::sync::atomic::Ordering::Relaxed);
+        })?;
+        self.check(response).await
     }
     async fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
         decode(self.request(self.http.get(self.url(p))).await?).await

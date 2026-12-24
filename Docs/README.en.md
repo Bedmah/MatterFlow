@@ -8,7 +8,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.1 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.2 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a>
 </p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
@@ -17,7 +17,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#macos-001-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#macos-002-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
 </div>
@@ -47,9 +47,11 @@ This update fixes a crash when signing out. Expand a notification to see recent 
 
 <p align="center"><img src="Screenshots/Android/chats.png" width="30%" alt="Chat list"> <img src="Screenshots/Android/conversation.png" width="30%" alt="Conversation"> <img src="Screenshots/Android/folders.png" width="30%" alt="Moving a chat"></p>
 
-## macOS 0.0.1 Beta
+## macOS 0.0.2 Beta
 
-One installer for Intel and Apple Silicon. Organize Mattermost chats in folders, filter the menu bar counter and display names in Cyrillic offline. Active Directory sync is unavailable.
+Fixed Mattermost connections through HTTP proxies. If your server uses Russian Trusted CA certificates, keep the corresponding switch on at sign-in. Two bundled intermediate certificates can now complete an incomplete chain.
+
+One installer for Intel and Apple Silicon. Active Directory sync is unavailable.
 
 ![MatterFlow for macOS](Screenshots/macOS/chat.png)
 
@@ -59,7 +61,7 @@ One installer for Intel and Apple Silicon. Organize Mattermost chats in folders,
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
 | Android 9+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SBOM.json) |
-| macOS 12+ | [0.0.1 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.1) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt) |
+| macOS 12+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.2) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/SHA256SUMS.txt) |
 
 ### Windows x64
 
@@ -77,9 +79,9 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### macOS 12+
 
-[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/MatterFlow-0.0.1-universal.pkg)
+[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.pkg)
 
-1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.1/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
+1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
 2. Open the PKG and follow the installer. Administrator approval may be required. Launch MatterFlow from Applications.
 
 **If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.

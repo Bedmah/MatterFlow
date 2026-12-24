@@ -43,7 +43,7 @@ for name, version, license_name in [
     components[name] = dict(type="library",name=name,version=version,
                             licenses=[{"license":{"id":license_name}}])
 for f in sorted(Path("assets/spell").glob("*.*")) + sorted(Path("assets/names").glob("*")) + [
-    Path("assets/russian-trusted-root.der"), Path("private/yadro.a8")
+    *sorted(Path("assets").glob("russian-trusted-*.der")), Path("private/yadro.a8")
 ]:
     if f.is_file() and f.suffix in {".aff",".dic",".a8",".der",".tsv",".bin",".txt"} and not f.name.startswith(("README","NAMES-LICENSE","FREQUENCY")):
         components[str(f)] = dict(type="file",name=f.name,
