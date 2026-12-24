@@ -722,7 +722,7 @@ impl App {
                         "messages-square",
                         t("Обсуждения", "Threads"),
                         s.chat.desk.page == Shelf::Discussion,
-                        s.chat.thread_unread(),
+                        s.chat.topic_count(),
                     );
                     qa_rect(ui, s, "qa_discussions", res.rect);
                     if res.clicked() {
@@ -793,7 +793,7 @@ impl App {
                         rows.push((Some(k), None))
                     }
                     for idx in list {
-                        if !used.insert(idx) {
+                        if !used.insert(idx) && (cat.is_none() || !term.is_empty() || !prefs.pinned_here("all",&c.channels[idx].id)) {
                             continue;
                         }
                         let ch = &c.channels[idx];
@@ -826,7 +826,7 @@ impl App {
                 for (k, cat) in cats.iter().enumerate() {
                     let mut list: Vec<_> = cat
                         .channel_ids
-                        .iter()
+                        .iter().chain(prefs.projected(cat))
                         .filter_map(|id| by.get(id.as_str()).copied())
                         .collect();
                     nav::sort_key(&cat.id, Some(k), c, prefs, &mut list);
@@ -855,7 +855,7 @@ impl App {
                             let r = if let Some(idx) = entry {
                                 ui.interact(
                                     rect,
-                                    ui.make_persistent_id(("channel", &c.channels[idx].id)),
+                                    ui.make_persistent_id(("channel",k.map(|i|&cats[i].id), &c.channels[idx].id)),
                                     Sense::click_and_drag(),
                                 )
                             } else {
@@ -874,12 +874,9 @@ impl App {
                                     && ch.id == c.current
                                     && c.desk.page == Shelf::Chat;
                                 let name = ch.title(&c.me.id, &c.users);
-                                let m = c.members.get(&ch.id);
-                                let mentions = c.mentions(ch);
-                                let muted = m.is_some_and(|m| {
-                                    m.muted()
-                                });
-                                let new = unread(c, ch);
+                                let info=c.signals_for(ch);
+ let muted=info.muted;
+ let new = unread(c, ch);
                                 if active || r.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
@@ -927,10 +924,17 @@ impl App {
                                 if let Some(user) = peer.and_then(|id|c.users.get(id)) {
                                     self.dock.jira.avatar_button(ui,s,user,center,14.,l);
                                 }
-                                let mut reserved=if muted {98.}else{79.};
+                                let bw=if !c.policy(&ch.id).hide_badge{nav::pair(ui,pos2(rect.right()-6.,mid),info,&c.signals,None)}else{0.};
+ let mut reserved=if muted {98.}else{79.}+bw;
+                            let folder=cat.map_or("all",|v|v.id.as_str());
+
                                 if rect.width()>reserved+50. && nav::receipt_at(ui,&r,
-                                    pos2(rect.right()-if muted{60.}else{41.},mid),s,ch,c.preview_post(ch),l) {
+                                    pos2(rect.right()-bw-if muted{60.}else{41.},mid),s,ch,c.preview_post(ch),l) {
                                     reserved+=19.;
+                                }
+                                if prefs.pinned_here(folder,&ch.id){
+                                    mark(ui,pos2(rect.right()-reserved+31.,mid),"pin",14.,dim_color());
+                                    reserved+=17.;
                                 }
                                 super::status::list_name(
                                     ui,
@@ -951,7 +955,7 @@ impl App {
                                 if muted {
                                     mark(
                                         ui,
-                                        pos2(rect.right() - 41., mid),
+                                        pos2(rect.right() - 20.-bw, mid),
                                         "bell-off",
                                         15.,
                                         dim_color(),
@@ -965,34 +969,8 @@ impl App {
                                         acc_color(),
                                     );
                                 }
-                                if mentions > 0 || new && peer.is_some() {
-                                    let count = if mentions > 0 {
-                                        mentions
-                                    } else {
-                                        c.unread_count(ch)
-                                    };
-                                    ui.painter().rect_filled(
-                                        Rect::from_center_size(end, vec2(25., 20.)),
-                                        9,
-                                        button_color(),
-                                    );
-                                    ui.painter().text(
-                                        end,
-                                        Align2::CENTER_CENTER,
-                                        count.min(99).to_string(),
-                                        semibold(12.),
-                                        Color32::WHITE,
-                                    );
-                                } else if c.drafts.has(&ch.id) {
-                                    mark(ui, end, "pencil", 16., bad_color());
-                                } else if new || muted {
-                                    ui.painter().circle_filled(
-                                        end,
-                                        if muted { 2. } else { 4. },
-                                        if muted { dim_color() } else { acc_color() },
-                                    );
-                                }
-                                if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
+                                if bw==0. && c.drafts.has(&ch.id){mark(ui,end,"pencil",16.,bad_color());}
+ if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
                                 if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
                                 if r.clicked() && carry.is_none() {
                                     if let Some(uid) = peer
@@ -1025,38 +1003,7 @@ impl App {
                                         mark_read = Some((ch.id.clone(),read));
                                         ui.close();
                                     }
-                                    if let Some(fav) = cats.iter().find(|v| v.kind == "favorites") {
-                                        let yes = fav.channel_ids.contains(&ch.id);
-                                        let target = if yes {
-                                            cats.iter().find(|v| {
-                                                v.kind
-                                                    == if matches!(ch.kind.as_str(), "G" | "D") {
-                                                        "direct_messages"
-                                                    } else {
-                                                        "channels"
-                                                    }
-                                            })
-                                        } else {
-                                            Some(fav)
-                                        };
-                                        if let Some(target) = target
-                                            && kit::command(
-                                                ui,
-                                                if yes { "star-off" } else { "star" },
-                                                if yes {
-                                                    t("Убрать из избранного", "Unfavorite")
-                                                } else {
-                                                    t("В избранное", "Favorite")
-                                                },
-                                                false,
-                                                false,
-                                            )
-                                            .clicked()
-                                        {
-                                            action = Some(c.extra.moved(&ch.id, &target.id, None));
-                                            ui.close()
-                                        }
-                                    }
+                                    prefs.pin_menu(ui,l,c,folder,ch,s.running("command")||s.running("categories"),&mut action);
                                     kit::submenu(
                                         ui,
                                         "folder-open",
@@ -1165,7 +1112,7 @@ impl App {
                                 && term.is_empty()
                                 && allowed(target, ch)
                             {
-                                let same = target.channel_ids.contains(&id);
+                                let same = target.channel_ids.contains(&id) || prefs.projected(target).any(|x|x==id.as_ref());
                                 let to = entry.map(|i| c.channels[i].id.as_str());
                                 if !same
                                     || to.is_some_and(|dest| {
@@ -1281,7 +1228,7 @@ pub(super) fn list_handle(ui:&mut Ui, width:&mut f32, folded:&mut bool, window:f
     let id=ui.make_persistent_id("chat_divider");
     let hold=id.with("fold_transition");
     let mut next=if *folded {66.}else{*width};
-    grip(ui,&mut next,66.,max+48.,0.,false);
+    grip(ui,&mut next,66.,max,0.,false);
     if next==0. && *folded {return}
     if ui.ctx().is_being_dragged(id){
         let began_folded=ui.data_mut(|d|*d.get_temp_mut_or_insert_with(hold,||*folded));
@@ -1289,7 +1236,7 @@ pub(super) fn list_handle(ui:&mut Ui, width:&mut f32, folded:&mut bool, window:f
             if next>82. {*folded=false;*width=if next<min{if *width>0.{*width}else{default}}else{next.min(max)};}
             else {*folded=true;}
         } else {
-            *folded=next<min-30. || next>=max+18.;
+            *folded=next<min-30.;
             if !*folded {*width=next.clamp(min,max);}
         }
     }else{
@@ -1425,7 +1372,9 @@ fn beta21_divider_gesture(){
         folded
     };
     frame(290.,None);frame(290.,Some(true));frame(315.,None);
-    assert!(frame(450.,None));assert!(frame(450.,Some(false)));
+    assert!(!frame(450.,None));assert!(!frame(910.,None));assert!(!frame(910.,Some(false)));
+    frame(394.,None);frame(394.,Some(true));
+    assert!(!frame(251.,None));assert!(frame(142.,None));assert!(frame(142.,Some(false)));
     frame(64.,None);frame(64.,Some(true));frame(100.,None);
     assert!(!frame(242.,None));assert!(!frame(242.,Some(false)));
 }

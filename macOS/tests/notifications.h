@@ -50,6 +50,19 @@ static BOOL checkResponse(MFMockCenter *mock, NSString *kind, int expected) {
 }
 
 static BOOL checkNotifications(void) {
+    if (noticePhoto(NULL, 1, 1) || noticePhoto((const uint8_t *)"bad", 4096, 1)) return NO;
+    const uint8_t pixels[16] = {255,0,0,255,0,255,0,255,0,0,255,255,255,255,255,255};
+    NSURL *file = noticePhoto(pixels, 2, 2);
+    if (!file) return NO;
+    UNNotificationAttachment *photo = [UNNotificationAttachment attachmentWithIdentifier:@"sender" URL:file options:nil error:nil];
+    [NSFileManager.defaultManager removeItemAtURL:file error:nil];
+    if (!photo) return NO;
+    mf_badge(-1, 3);
+    if (![NSApp.dockTile.badgeLabel isEqualToString:@"•"]) return NO;
+    mf_badge(7, -1);
+    if (![NSApp.dockTile.badgeLabel isEqualToString:@"7"]) return NO;
+    mf_badge(0, 0);
+    if (NSApp.dockTile.badgeLabel.length) return NO;
     MFMockCenter *mock = [MFMockCenter new];
     UNUserNotificationCenter *center = (id)mock;
     UNNotificationRequest *silent = makeNotice("Test","Silent",2,41);

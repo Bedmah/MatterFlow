@@ -2,6 +2,7 @@
 use super::chats::{allowed, category_title, stamp};
 use super::*;
 use crate::controller::Chat;
+use crate::controller::alerts::{Tally,Counts,Config};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 pub(super) type Folders = HashMap<String, Prefs>;
@@ -11,7 +12,12 @@ pub(super) struct Prefs {
     #[serde(default = "legacy_folders")]
     legacy: bool,
     pub(super) hide_filed: bool,
+    pub(super) styles: HashMap<String,u8>,
     pub(super) skip_new: HashSet<String>,
+    // Existing 0.2.3 configurations keep the previous transfer behaviour.
+    pub(super) no_inbox_badge: bool,
+    #[serde(skip)]
+    ask_inbox: bool,
     #[serde(skip_serializing_if="Option::is_none")]
     pub(super) jira_by_issue:Option<bool>,
     #[serde(skip)] jira_folded:HashSet<Id>,
@@ -24,6 +30,8 @@ pub(super) struct Prefs {
     icons: HashMap<String, usize>,
     sort_version: u8,
     pin_order: Vec<String>,
+    folder_pins: HashMap<String,Vec<String>>,
+    favorite_home: HashMap<String,(String,usize)>,
     order: Vec<String>,
     sort: HashMap<String, String>,
     manual: HashMap<String, Vec<String>>,
@@ -35,6 +43,11 @@ fn legacy_folders() -> bool {
 }
 #[path="jira_groups.rs"] mod jira_groups;
 impl Prefs {
+    #[cfg(test)]
+    pub(super) fn qa_work(&mut self){
+        self.active="work".into();
+        self.show_folder("work",true);
+    }
     pub(super) fn grouped(&self)->bool{self.jira_by_issue.unwrap_or(true)}
     pub(super) fn has_jira(&self)->bool{self.enabled.contains("jira")&&!self.hidden.contains("jira")}
     pub(super) fn toggle_jira(&mut self,on:bool){if on{self.add_jira()}else{self.hidden.insert("jira".into());self.enabled.remove("jira");}}
@@ -53,6 +66,7 @@ impl Prefs {
         self.sort.remove(k);
         self.icons.remove(k);
         self.manual.remove(k);
+        self.folder_pins.remove(k);
         if self.active == k {
             self.active = "all".into()
         }
@@ -115,6 +129,7 @@ impl Smart {
 }
 #[derive(Default)]
 pub(super) struct State {
+    open_notifications: bool,
     pub(super) pending_team: Option<(String, String, String)>,
     list_position: Option<(Id, Vec<String>, usize)>,
     change: travel::FolderChange,
@@ -129,6 +144,7 @@ pub(super) struct State {
     category: Option<Category>,
     selected: HashSet<String>,
     held: String,
+    inbox_row: Option<(String,usize)>,
     editor: Option<Smart>,
     search: String,
     pub(super) manage: bool,
@@ -208,7 +224,7 @@ fn bits(c: &Chat, ch: &Channel, fav: bool) -> u16 {
     row_info(c, ch, fav).0
 }
 fn row_info(c: &Chat, ch: &Channel, fav: bool) -> (u16, i64) {
-    let (n, mentions, muted) = c.unread_summary(ch);
+    let info=c.signals_for(ch); let (n,mentions,muted)=(info.total(),info.at,info.muted);
     let bot = ch
         .peer(&c.me.id)
         .and_then(|u| c.users.get(u))
@@ -231,6 +247,131 @@ fn row_info(c: &Chat, ch: &Channel, fav: bool) -> (u16, i64) {
             | (fav as u16) << 7,
         n,
     )
+}
+// Centre the visible glyphs, not the font line box with its descender space.
+fn badge_origin(rect: Rect, ink: Rect, scale: f32) -> Pos2 {
+    let origin=rect.center()-ink.center().to_vec2();
+    pos2((origin.x*scale).round()/scale,(origin.y*scale).round()/scale)
+}
+pub(super) fn pill(ui:&Ui,pos:Pos2,n:i64,red:bool,tag:bool,gray:bool,tiny:bool)->f32{
+ if n<=0{return 0.}
+ let label=format!("{}{}",if tag{"@"}else{""},if n>99{"99+".into()}else{n.to_string()});
+ let g=ui.painter().layout_no_wrap(label,semibold(if tiny{10.}else{11.}),Color32::WHITE);
+ let h=if tiny{16.}else{18.};
+ let w=(g.size().x+if tiny{4.}else{8.}).max(h);
+ let scale=ui.ctx().pixels_per_point();
+ let snap=|v:f32|(v*scale).round()/scale;
+ let rect=Rect::from_min_max(pos2(snap(pos.x-w),snap(pos.y-h*0.5)),pos2(snap(pos.x),snap(pos.y+h*0.5)));
+ let bg=if gray{Color32::from_rgb(89,105,124)}else if red{Color32::from_rgb(184,49,78)}else{Color32::from_rgb(28,101,178)};
+ ui.painter().rect_filled(rect,9,bg);
+ ui.painter().galley(badge_origin(rect,g.mesh_bounds,scale),g,Color32::WHITE);rect.width()
+}
+fn avatar_badge_end(row:Rect)->Pos2{
+    pos2(row.right()-2.,row.top()+10.)
+}
+fn regular_badge_end(row:Rect)->Pos2{
+    pos2(row.center().x.min(row.left()+28.),row.bottom()-10.)
+}
+pub(super) fn pair(ui:&Ui,end:Pos2,mut v:Counts,cfg:&Config,avatar:Option<Rect>)->f32{
+ let compact=avatar.is_some();
+ if !cfg.badges||v.total()==0{return 0.}
+ if v.muted&&!cfg.gray{v.regular=0}
+ if !cfg.split{return pill(ui,end,v.total(),v.at>0||v.dm&&cfg.direct_red,false,v.muted&&v.at==0,compact)}
+ let a=pill(ui,end,v.at,true,true,false,compact);
+ let offset=if a>0.&&v.regular>0{a+2.}else{a};
+ let b=pill(ui,if let Some(row)=avatar && a>0.{regular_badge_end(row)}else{end-vec2(offset,0.)},v.regular,v.dm&&cfg.direct_red,false,v.muted,compact);
+ offset+b
+}
+impl Prefs {
+    pub(super) fn inbox_in_all(&self) -> bool {
+        self.hidden.contains("unread")
+    }
+    pub(super) fn suppress_all(&self) -> bool {
+        self.hidden.contains("unread") && self.no_inbox_badge
+    }
+    pub(super) fn show_folder(&mut self, key: &str, visible: bool) {
+        if key == "unread" {
+            self.ask_inbox = !visible;
+            if !visible { return }
+        }
+        if visible {
+            self.hidden.remove(key);
+            self.enabled.insert(key.to_owned());
+        } else {
+            self.hidden.insert(key.to_owned());
+            self.enabled.remove(key);
+        }
+    }
+    pub(super) fn resolve_inbox(&mut self, choice: Option<bool>) {
+        self.ask_inbox = false;
+        if let Some(transfer) = choice {
+            self.no_inbox_badge = !transfer;
+            self.hidden.insert("unread".into());
+            self.enabled.remove("unread");
+            if self.active == "unread" { self.active = "all".into(); }
+        }
+    }
+    fn inbox_dialog(&mut self, ctx: &Context, l: Lang) {
+        if !self.ask_inbox { return }
+        let t = |a,b| l.t(a,b);
+        let mut answer = None;
+        let modal = kit::modal("hide-inbox").show(ctx, |ui| {
+            kit::sheet(ctx, ui, 366.);
+            ui.label(title(t("Скрыть папку «Новые»?", "Hide Unread?"), 18.));
+            ui.add_space(4.);
+            ui.label(t("Показывать её счётчики на папке «Все»?", "Show its counters on All?"));
+            ui.label(small(t("Звуки и значки чатов сохранятся. Изменить выбор можно правой кнопкой мыши по папке «Все».", "Chats and sounds are kept. Right-click All to change this later.")));
+            ui.add_space(6.);
+            ui.separator();
+            if kit::command(ui,"inbox",t("Показывать на «Все»","Show on All"),false,false).clicked() {answer=Some(true);}
+            if kit::command(ui,"eye-off",t("Скрыть счётчики","Hide counters"),false,false).clicked() {answer=Some(false);}
+            ui.separator();
+            if kit::command(ui,"x",t("Отмена","Cancel"),false,false).clicked() {self.ask_inbox=false;}
+        });
+        if answer.is_some() || modal.should_close() {self.resolve_inbox(answer);}
+    }
+    fn inbox_host(&self) -> &'static str {
+        if self.inbox_in_all() { "all" } else { "unread" }
+    }
+    fn counter_key<'a>(&self, key:&'a str) -> &'a str {
+        if key == self.inbox_host() { "unread" } else { key }
+    }
+}
+
+impl State {
+    // The pinned row belongs only to the list presentation, never to the
+    // filter, badge, drag payload of a folder, or the bulk mark-read action.
+    fn keep_open_row(&mut self,c:&Chat,p:&Prefs,ids:&mut Vec<usize>) {
+        let Some((id,position))=&self.inbox_row else {return};
+        if c.current!=*id || c.parked_chat || p.skip_new.contains(id)
+            || !c.members.contains_key(id) || c.desk.page!=Shelf::Chat {
+            self.inbox_row=None;
+            return;
+        }
+        let Some(index)=c.channels.iter().position(|ch|ch.id==*id && ch.delete_at==0)else{
+            self.inbox_row=None;return;
+        };
+        if let Some(i)=ids.iter().position(|&i|i==index){
+            if p.inbox_in_all(){return}
+            ids.remove(i);
+        }
+        ids.insert((*position).min(ids.len()),index);
+    }
+}
+fn rail_counts(ui:&Ui,r:Rect,f:&Folder,p:&Prefs,cfg:&Config){
+ let a=f.tally;
+ if a.total==0 || f.key=="all" && p.suppress_all(){return}
+ let key=p.counter_key(&f.key);
+ let style=p.styles.get(key).copied().unwrap_or(if key=="all"&&!cfg.all{3}else{cfg.style});
+ let pos=r.right_top()+vec2(-2.,10.);
+ match style{
+ 3=>{},
+ 2=>{ui.painter().circle_filled(pos-vec2(6.,0.),4.,if a.red>0{Color32::from_rgb(193,53,80)}else{button_color()});},
+ 1=>{pill(ui,pos,a.total,a.red>0,false,false,true);},
+ _=>{let w=pill(ui,pos,a.blue,false,false,false,true);
+ if a.red>0{pill(ui,pos-vec2(if w>0.{w+1.}else{0.},0.),a.red,true,false,false,true);}
+ }
+ }
 }
 pub(super) fn badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool) -> f32 {
     draw_badge(ui, pos, n, mention, muted, false)
@@ -273,7 +414,7 @@ fn draw_badge(ui: &Ui, pos: Pos2, n: i64, mention: bool, muted: bool, rail: bool
         },
     );
     ui.painter()
-        .galley(rect.center() - g.size() * 0.5, g, Color32::WHITE);
+        .galley(badge_origin(rect,g.mesh_bounds,ui.ctx().pixels_per_point()), g, Color32::WHITE);
     w
 }
 pub(super) fn time(ms: i64) -> String {
@@ -288,6 +429,7 @@ pub(super) fn time(ms: i64) -> String {
     }
 }
 struct Folder {
+    tally:Tally,
     key: String,
     title: String,
     icon: usize,
@@ -303,7 +445,7 @@ impl Folder {
             title: title.into(),
             icon,
             server: None,
-            items: vec![],
+            items: vec![],tally:Default::default(),
             unread: 0,
             mentioned: false,
         }
@@ -316,33 +458,6 @@ impl Folder {
 }
 #[cfg(test)]
 fn views(c: &Chat, l: Lang, p: &Prefs) -> Vec<Folder> { with_jira(c,l,p,None) }
-fn unread_threads(c: &Chat) -> HashSet<&str> {
-    let mut threads = HashSet::new();
-    if c.extra.crt {
-        for thread in c.extra.unread_topics() {
-            if let Some(root) = &thread.post
-                && !c.inline(&root.channel_id)
-                && (thread.unread_mentions > 0 || thread.unread_replies > 0)
-            {
-                threads.insert(root.channel_id.as_str());
-            }
-        }
-    }
-    threads
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn unread_chats(c: &Chat, prefs: Option<&Prefs>) -> i64 {
-    let threads = unread_threads(c);
-    let mut seen = HashSet::new();
-    c.channels.iter().filter(|ch| {
-        let (n, _, muted) = c.unread_summary(ch);
-        !muted && (n > 0 || threads.contains(ch.id.as_str()))
-            && !prefs.is_some_and(|p| p.skip_new.contains(&ch.id))
-            && seen.insert(ch.id.as_str())
-    }).count() as i64
-}
-
 fn with_jira(c:&Chat,l:Lang,p:&Prefs,jira:Option<&matterflow::jira::Board>)->Vec<Folder>{
     let names = labels(l);
     let mut v = vec![
@@ -367,12 +482,12 @@ fn with_jira(c:&Chat,l:Lang,p:&Prefs,jira:Option<&matterflow::jira::Board>)->Vec
                 f.icon = 9
             }
             "direct_messages" => {
-                dialogs.extend(cat.channel_ids.iter().map(String::as_str));
+                dialogs.extend(cat.channel_ids.iter().chain(p.projected(cat)).map(String::as_str));
                 continue;
             }
             _ => {}
         }
-        for id in &cat.channel_ids {
+        for id in cat.channel_ids.iter().chain(p.projected(cat)) {
             let slots = map.entry(id.as_str()).or_insert_with(Vec::new);
             if slots.last() != Some(&v.len()) {
                 slots.push(v.len())
@@ -384,99 +499,69 @@ fn with_jira(c:&Chat,l:Lang,p:&Prefs,jira:Option<&matterflow::jira::Board>)->Vec
     for s in &p.smart {
         v.push(Folder::new(&s.id, &s.title, 14))
     }
-    let threads = unread_threads(c);
-    let mut alerts = 0;
-    let mut skipped = 0;
-    let mut unique = HashSet::with_capacity(c.channels.len());
-    for (i, ch) in c.channels.iter().enumerate() {
-        if !unique.insert(ch.id.as_str()) {
-            continue;
-        }
-        let slots = map.get(ch.id.as_str()).map_or(&[][..], Vec::as_slice);
-        let (b, n) = row_info(c, ch, slots.iter().any(|k| v[*k].icon == 7));
-        let hidden = match ch.peer(&c.me.id) {
-            Some(u) => c.extra.pref("direct_channel_show", u) == Some("false"),
-            None => ch.kind == "G" && c.extra.pref("group_channel_show", &ch.id) == Some("false"),
-        };
-        if hidden && b & 16 == 0 && !threads.contains(ch.id.as_str()) && ch.id != c.current {
-            continue;
-        }
-        let filed = p.hide_filed
-            && slots.iter().any(|k| {
-                v[*k]
-                    .server
-                    .is_some_and(|j| c.extra.categories[j].kind == "custom")
-            });
-        let muted = b & 64 != 0;
-        if !muted && (n > 0 || threads.contains(ch.id.as_str())) {
-            alerts += 1;
-            if p.skip_new.contains(&ch.id){skipped+=1;}
-        }
-        if filed && !muted {
-            v[0].mentioned |= b & 32 != 0;
-        }
-        let mut add = |k: usize| {if k!=1 || !p.skip_new.contains(&ch.id){v[k].push(i, if muted { 0 } else { n }, !muted && b & 32 != 0);}};
-        if !filed {
-            add(0);
-        }
-        if n == 0 && threads.contains(ch.id.as_str()) {
-            add(1);
-        }
-        for (k, flag) in [16, 32, 1 | 8, 2, 4, 8, 64].into_iter().enumerate() {
-            if b & flag != 0 {
-                add(k + 1)
-            }
-        }
-        // Union with the server dialog category, keeping each conversation once.
-        if ch.kind == "G" && dialogs.contains(ch.id.as_str()) {
-            add(3)
-        }
-        for k in slots {
-            add(*k)
-        }
-        for (k, s) in p.smart.iter().enumerate() {
-            if s.matches(&ch.id, b) {
-                add(start + k)
-            }
-        }
-    }
-    v[1].unread = alerts - skipped;
-    v[0].unread = alerts;
-    v[1].mentioned = false;
-    if c.extra.crt {
-        let mut f = Folder::new("threads", l.t("Обсуждения", "Threads"), 8);
-        let muted_thread = |t: &matterflow::model::Thread| {
-            t.post.as_ref().is_some_and(|p| {
-                c.members.get(&p.channel_id).is_some_and(|m| {
-                    m.muted()
-                })
-            })
-        };
-        f.unread = (c.thread_unread()
-            - c.extra
-                .tracked
-                .iter()
-                .filter(|t| {
-                    t.unread_replies > 0
-                        && muted_thread(t)
-                        && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
-                })
-                .count() as i64)
-            .max(0);
-        f.mentioned = c.extra.tracked.iter().any(|t| {
-            t.unread_mentions > 0
-                && !muted_thread(t)
-                && !t.post.as_ref().is_some_and(|p| c.inline(&p.channel_id))
-        });
-        v.insert(1, f)
-    }
-    if let Some(board)=jira {
+    let cfg=&c.signals;
+let threads=c.thread_totals();
+let mut unique=HashSet::with_capacity(c.channels.len());
+for (i,ch) in c.channels.iter().enumerate(){
+ if !unique.insert(ch.id.as_str()){continue}
+ let slots=map.get(ch.id.as_str()).map_or(&[][..],Vec::as_slice);
+ let (mut b,n)=row_info(c,ch,slots.iter().any(|k|v[*k].icon==7));
+ let root=c.signals_for(ch);
+ let mut combined=root;
+ if let Some(t)=threads.get(ch.id.as_str()){combined.combine(*t)}
+ if combined.at>0{b|=32}
+ let hidden=match ch.peer(&c.me.id){
+ Some(u)=>c.extra.pref("direct_channel_show",u)==Some("false"),
+ None=>ch.kind=="G"&&c.extra.pref("group_channel_show",&ch.id)==Some("false")
+ };
+ if hidden&&combined.total()==0&&ch.id!=c.current{continue}
+ let filed=p.hide_filed&&!p.pinned(&ch.id)&&slots.iter().any(|k|v[*k].server.is_some_and(|j|c.extra.categories[j].kind=="custom"));
+ let local=c.policy(&ch.id);
+ let mut add=|k:usize|{
+ let mut counts=if k==1&&!cfg.thread_new{root}else{combined};
+ if k==2{counts.regular=0}
+ let visible=counts.visible(cfg);
+ if k==1&&(p.skip_new.contains(&ch.id)||visible.total()==0){return}
+ if !local.skip_counts {
+ let f=&mut v[k];
+ f.tally.add(visible,cfg);
+ f.unread+=i64::from(visible.total()>0);
+ f.mentioned|=visible.at>0;
+ }
+ if k!=0||!filed{v[k].items.push(i);}
+ };
+ add(0);
+ if n>0||combined.total()>0{add(1)}
+ // The All tab keeps its own sort even when it hosts the inbox.
+ for(k,flag)in [32,1|8,2,4,8,64].into_iter().enumerate(){if b&flag!=0{add(k+2)}}
+ if ch.kind=="G"&&dialogs.contains(ch.id.as_str()){add(3)}
+ for k in slots{add(*k)}
+ for(k,s)in p.smart.iter().enumerate(){if s.matches(&ch.id,b){add(start+k)}}
+ if filed && p.inbox_in_all() && v[1].items.last()==Some(&i) {v[0].items.push(i);}
+}
+if p.inbox_in_all(){
+    v[0].tally=v[1].tally;
+    v[0].unread=v[1].unread;
+    v[0].mentioned=v[1].mentioned;
+}
+if c.extra.crt{
+ let mut f=Folder::new("threads",l.t("Обсуждения","Threads"),8);
+ let mut seen=HashSet::new();
+ for t in c.extra.unread_topics(){
+ if let Some(post)=&t.post && c.members.contains_key(&post.channel_id)&& !c.inline(&post.channel_id)&&seen.insert(&t.id)&&!c.policy(&post.channel_id).skip_counts{
+ let r=c.thread_signals(t).visible(cfg);
+ f.tally.add(r,cfg); f.unread+=i64::from(r.total()>0);f.mentioned|=r.at>0;
+ }}
+ v.insert(1,f)
+}
+if let Some(board)=jira {
         let mut f=Folder::new("jira","Jira",usize::MAX);
         let mut seen=HashSet::new();
         for (i,ch) in c.channels.iter().enumerate(){
             let Some(user)=ch.peer(&c.me.id).and_then(|id|c.users.get(id)) else{continue};
             if user.contactable() && user.id!=c.me.id && board.index.contains_key(&user.username.to_ascii_lowercase())&&seen.insert(&user.id){
                let (bits,n)=row_info(c,ch,false);
+ if !c.policy(&ch.id).skip_counts{let mut v=c.signals_for(ch);if let Some(t)=threads.get(ch.id.as_str()){v.combine(*t)}f.tally.add(v.visible(cfg),cfg);}
                f.push(i,if bits&64==0{n}else{0},bits&32!=0 && bits&64==0);
             }
         }
@@ -640,9 +725,12 @@ impl Prefs {
         // Keep legacy local pins until explicitly removed or confirmed by MM.
         let favorites = c.extra.categories.iter().find(|f| f.kind == "favorites");
         let ids = favorites.map_or(&[][..], |v| v.channel_ids.as_slice());
-        if ids.len() != self.server_pins.len()
-            || !ids.iter().all(|id| self.server_pins.contains(id))
+        if favorites.is_some() && !c.extra.category_stale && (ids.len() != self.server_pins.len()
+            || !ids.iter().all(|id| self.server_pins.contains(id)))
         {
+            if favorites.is_some() && !c.extra.category_stale {
+                self.favorite_home.retain(|id,_|!self.server_pins.contains(id)||ids.contains(id));
+            }
             self.server_pins = ids.iter().cloned().collect();
             self.pins.retain(|id| !self.server_pins.contains(id));
         }
@@ -660,6 +748,9 @@ impl Prefs {
             }
         }
         if self.sort_version != 0 {
+            if favorites.is_some() && !c.extra.category_stale && (self.pin_order.len()!=self.pins.len()+self.server_pins.len() || self.pin_order.iter().any(|id|!self.pinned(id))){
+                self.sync_pin_order(ids);
+            }
             return;
         }
         // The old release wrote "manual" on drop only in local lists. Server
@@ -686,6 +777,12 @@ impl Prefs {
         rest.sort();
         self.pin_order.extend(rest);
         self.sort_version = 1;
+        self.sync_pin_order(ids);
+    }
+    fn sync_pin_order(&mut self,ids:&[String]){
+        let mut seen=HashSet::new();
+        self.pin_order.retain(|id|(self.pins.contains(id)||self.server_pins.contains(id))&&seen.insert(id.clone()));
+        self.pin_order.extend(ids.iter().filter(|id|seen.insert((*id).clone())).cloned());
     }
     pub(super) fn use_recent(&mut self){self.sort.remove("all");}
     pub(super) fn enable_jira_default(&mut self){if !self.hidden.contains("jira"){self.add_jira()}}
@@ -709,11 +806,83 @@ impl Prefs {
             self.pin_order.push(id.into());
         }
     }
+    pub(super) fn pinned_here(&self,key:&str,id:&str)->bool{
+        if key=="all"{self.pinned(id)}
+        else{self.folder_pins.get(key).is_some_and(|ids|ids.iter().any(|v|v==id))}
+    }
+    fn toggle_here(&mut self,key:&str,id:&str){
+        if key=="all" {return}
+        let order=self.folder_pins.entry(key.to_owned()).or_default();
+        if order.iter().any(|v|v==id){order.retain(|v|v!=id)}else{order.push(id.to_owned())}
+        if order.is_empty(){self.folder_pins.remove(key);}
+    }
+    // A server favorite occupies its own category. Keep its former membership
+    // locally only while the server actually reports it as a favorite.
+    pub(super) fn projected<'a>(&'a self,cat:&'a Category)->impl Iterator<Item=&'a String>{
+        self.favorite_home.iter().filter_map(move |(id,(folder,_))|{
+            (folder==&cat.id && self.server_pins.contains(id) && !cat.channel_ids.contains(id)).then_some(id)
+        })
+    }
+    fn favorite_command(&mut self,c:&Chat,ch:&Channel)->Option<Command>{
+        let id=&ch.id;
+        let fav=c.extra.categories.iter().find(|f| f.kind=="favorites")?;
+        if !fav.channel_ids.contains(id){
+            self.favorite_home.remove(id);
+            if let Some((folder,index))=c.extra.categories.iter().filter(|a|allowed(a,ch)&&a.kind!="favorites")
+                .find_map(|a|a.channel_ids.iter().position(|v|v==id).map(|pos|(a.id.clone(),pos))){
+                self.favorite_home.insert(id.clone(),(folder,index));
+            }
+            return Some(c.extra.moved(id,&fav.id,None));
+        }
+        // Do not remove another physical membership if a server permits both.
+        if c.extra.categories.iter().any(|a|a.kind!="favorites"&&allowed(a,ch)&&a.channel_ids.contains(id)){
+            let mut list=fav.clone();
+            list.channel_ids.retain(|v|v!=id);
+            return Some(Command::Move(vec![list]));
+        }
+        if let Some((home,pos))=self.favorite_home.get(id)
+            && let Some(dest)=c.extra.categories.iter().find(|a|&a.id==home && a.kind!="favorites"&&allowed(a,ch)){
+            let mut src=fav.clone();
+            src.channel_ids.retain(|v|v!=id);
+            let mut restored=dest.clone();
+            restored.channel_ids.insert((*pos).min(restored.channel_ids.len()),id.clone());
+            return Some(Command::Move(vec![src,restored]));
+        }
+        unfile(c,std::slice::from_ref(id))
+    }
+    pub(super) fn pin_menu(&mut self,ui:&mut Ui,l:Lang,c:&Chat,key:&str,ch:&Channel,busy:bool,cmd:&mut Option<Command>){
+        let t=|a,b|l.t(a,b);
+        let id=&ch.id;
+        if key!="all" {
+            let yes=self.pinned_here(key,id);
+            let pin=kit::command(ui,"pin",if yes{t("Открепить","Unpin")}else{t("Закрепить","Pin")},false,false)
+                .on_hover_text(t("Только в этой папке на этом устройстве","Only in this folder on this device"));
+            #[cfg(test)]
+            ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_local_pin"),pin.rect));
+            if pin.clicked(){self.toggle_here(key,id);ui.close();}
+        }
+        let server=self.server_pins.contains(id);
+        let legacy=self.pins.contains(id);
+        let available=c.extra.categories.iter().any(|a|a.kind=="favorites");
+        if available{
+            let enabled=!busy&&!c.extra.category_stale;
+            let b=ui.add_enabled_ui(enabled,|ui|{
+                kit::command(ui,"star",if server{t("Открепить из «Все»","Unpin from All")}else{t("Закрепить во «Все»","Pin in All")},false,false)
+            }).inner.on_hover_text(t("Синхронизируется с избранным Mattermost","Sync with Mattermost Favorites"));
+            #[cfg(any(test,feature="lab"))]
+            ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_pin"),b.rect));
+            if b.clicked(){*cmd=self.favorite_command(c,ch);ui.close();}
+        }
+        if legacy || (!available && key=="all"){
+            let local=kit::command(ui,"pin",if legacy{t("Снять локальное закрепление во «Все»","Remove local pin from All")}else{t("Закрепить локально","Pin locally")},false,false);
+            if local.clicked(){self.pin(id);ui.close();}
+        }
+    }
     pub(super) fn can_move(&self, key: &str, group: &[String], to: &str) -> bool {
-        let pinned = self.pinned(to);
+        let pinned = self.pinned_here(key,to);
         (pinned || self.mode(key) == "manual")
             && !group.is_empty()
-            && group.iter().all(|id| id != to && self.pinned(id) == pinned)
+            && group.iter().all(|id| id != to && self.pinned_here(key,id) == pinned)
     }
     pub(super) fn move_rows(
         &mut self,
@@ -727,20 +896,15 @@ impl Prefs {
         if !self.can_move(key, group, to) {
             return;
         }
-        let pins = self.pinned(to);
-        let order = if pins {
-            &mut self.pin_order
-        } else {
-            self.manual.entry(key.into()).or_default()
-        };
-        for &i in ids {
-            let id = &c.channels[i].id;
-            if (self.pins.contains(id) || self.server_pins.contains(id)) == pins
-                && !order.contains(id)
-            {
-                order.push(id.clone())
-            }
-        }
+        if !ids.iter().any(|&i|c.channels[i].id==to) ||
+            group.iter().any(|id|!ids.iter().any(|&i|&c.channels[i].id==id)){return}
+        let pins=self.pinned_here(key,to);
+        let visible=ids.iter().map(|&i|&c.channels[i].id)
+            .filter(|id|self.pinned_here(key,id)==pins).cloned().collect::<Vec<_>>();
+        let order=if !pins {self.manual.entry(key.into()).or_default()}
+            else if key=="all"{&mut self.pin_order}
+            else{self.folder_pins.entry(key.into()).or_default()};
+        for id in visible {if !order.contains(&id){order.push(id)}}
         order.retain(|id| !group.contains(id));
         if let Some(at) = order.iter().position(|v| v == to) {
             order.splice(
@@ -769,6 +933,10 @@ fn fixed(key: &str) -> bool {
     matches!(key, "unread" | "jira")
 }
 pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, ids: &mut [usize]) {
+    sort_base(key,server,c,p,ids);
+    apply_pins(key,c,p,ids);
+}
+fn sort_base(key:&str,server:Option<usize>,c:&Chat,p:&Prefs,ids:&mut [usize]){
     match p.mode(key) {
         "alpha" => ids.sort_by_cached_key(|&i| {
             (
@@ -801,21 +969,23 @@ pub(super) fn sort_key(key: &str, server: Option<usize>, c: &Chat, p: &Prefs, id
             )
         }),
     }
-    if key!="jira" && (!p.pins.is_empty() || !p.server_pins.is_empty()) {
-        let rank: HashMap<_, _> = p
-            .pin_order
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (id, i))
-            .collect();
-        ids.sort_by_cached_key(|i| {
-            let id = &c.channels[*i].id;
-            (!p.pinned(id), rank.get(id).copied().unwrap_or(usize::MAX))
-        })
     }
+fn apply_pins(key:&str,c:&Chat,p:&Prefs,ids:&mut [usize]){
+    let order=if key=="all"{
+        if p.pins.is_empty()&&p.server_pins.is_empty(){return}
+        &p.pin_order
+    }else if let Some(v)=p.folder_pins.get(key){v}else{return};
+    let ranks:HashMap<_,_>=order.iter().enumerate().map(|(i,k)|(k,i)).collect();
+    ids.sort_by_key(|&i|{
+        let id=&c.channels[i].id;
+        if key=="all" && !p.pinned(id){return usize::MAX}
+        ranks.get(id).copied().unwrap_or(if key=="all"{usize::MAX-1}else{usize::MAX})
+    });
 }
 fn sort(f: &Folder, c: &Chat, p: &Prefs, ids: &mut [usize]) {
-    sort_key(&f.key, f.server, c, p, ids)
+    sort_key(&f.key, f.server, c, p, ids);
+ if f.key=="unread"{let threads=c.thread_totals(); ids.sort_by_cached_key(|&i|{let ch=&c.channels[i];let a=c.signals_for(ch);
+ (!(a.at>0||c.signals.thread_new&&threads.get(ch.id.as_str()).is_some_and(|t|t.at>0)),!a.dm,std::cmp::Reverse(c.row_time(ch)))});apply_pins(&f.key,c,p,ids)}
 }
 fn mode_name(l: Lang, k: &str) -> &'static str {
     match k {
@@ -854,7 +1024,7 @@ pub(super) fn sort_choices(
             if !fixed(key) {
                 if k == "manual" && !p.manual.contains_key(key) {
                     let mut ids = items.to_vec();
-                    sort_key(key, server, c, p, &mut ids);
+                    sort_base(key, server, c, p, &mut ids);
                     p.manual.insert(
                         key.into(),
                         ids.iter().map(|&i| c.channels[i].id.clone()).collect(),
@@ -1069,6 +1239,13 @@ fn rail_menu(ui: &mut Ui, l: Lang, p: &mut Prefs, nav: &mut State) {
             ui.close();
         }
     }
+    let alerts = kit::command(ui, "bell", t("Уведомления и звуки", "Notifications and sounds"), false, false);
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("qa_folder_alerts"), alerts.rect));
+    if alerts.clicked() {
+        nav.open_notifications = true;
+        ui.close();
+    }
 }
 fn folder_menu(
     ui: &mut Ui,
@@ -1085,6 +1262,20 @@ fn folder_menu(
     ui.add(Label::new(title(&f.title, 14.)).truncate())
         .on_hover_text(&f.title);
     rail_menu(ui, l, p, nav);
+ if f.key=="all" && p.hidden.contains("unread") {
+    let mut show=!p.suppress_all();
+    if kit::toggle(ui,&mut show,t("Счётчики «Новых»","Unread counters")).clicked(){
+        p.no_inbox_badge=!show;
+    }
+ }
+ let counter=p.counter_key(&f.key);
+ if !(f.key=="all" && p.suppress_all()){ui.menu_button(t("Счётчик папки","Folder badge"),|ui|{
+ for (i,name) in [t("Раздельный","Split"),t("Общий","Combined"),t("Точка","Dot"),t("Скрыть","Hide"),t("По умолчанию","Default")].iter().enumerate(){
+ if ui.selectable_label(p.styles.get(counter).copied().unwrap_or(4)==i as u8,*name).clicked(){
+ if i==4{p.styles.remove(counter);}else{p.styles.insert(counter.to_owned(),i as u8);}ui.close();
+ }}
+ });
+    }
     ui.separator();
     if !f.items.is_empty()
         && cat.is_none_or(|a| a.kind != "managed")
@@ -1183,7 +1374,7 @@ fn folder_menu(
         )
         .clicked()
     {
-        p.hidden.insert(f.key.clone());
+        if f.key=="unread"{p.show_folder(&f.key,false)}else{p.hidden.insert(f.key.clone());}
         ui.close()
     }
     if own {
@@ -1471,7 +1662,7 @@ fn editor(
  ui.label(t("Чаты останутся на месте.","Chats will be kept."));
  if ui.add(button(t("Подтвердить удаление","Confirm deletion"))).clicked(){
  p.smart.retain(|a|a.id!=smart.id);p.order.retain(|k|k!=&smart.id);
- p.manual.remove(&smart.id);p.sort.remove(&smart.id);p.icons.remove(&smart.id);p.hidden.remove(&smart.id);
+ p.manual.remove(&smart.id);p.folder_pins.remove(&smart.id);p.sort.remove(&smart.id);p.icons.remove(&smart.id);p.hidden.remove(&smart.id);
  if p.active==smart.id{p.active="all".into()}
  close=true;ui.close();}
  });}
@@ -1519,6 +1710,7 @@ fn row(
     l: Lang,
     ch: &Channel,
     p: &Prefs,
+    folder: &str,
     selected: bool,
     avatar: bool,
     cards: bool,
@@ -1553,8 +1745,15 @@ fn row(
         qa_rect(ui, s, "qa_channel", r)
     }
     let active = primary && !c.parked_chat && ch.id == c.current;
-    let (flags, mut n) = row_info(c, ch, false);
-    let muted = flags & 64 != 0;
+    let mut info=c.signals_for(ch); let muted=info.muted;
+ if c.extra.crt&&(!unread_view||c.signals.thread_new)&&!c.inline_channel(ch){
+ let mut seen = HashSet::new();
+        for t in c.extra.unread_topics().filter(|t|t.post.as_ref().is_some_and(|p|p.channel_id==ch.id)) {
+            if seen.insert(&t.id) { info.combine(c.thread_signals(t)) }
+        }
+ }
+ let n=info.total();
+ if c.policy(&ch.id).hide_badge{info=Counts::default();}
     if selected {
         ui.painter().rect_filled(r.shrink2(vec2(4., 1.)), 8, selected_color());
     } else {
@@ -1596,23 +1795,9 @@ fn row(
     if let Some(user)=peer.and_then(|id|c.users.get(id)) {
         jira.avatar_button(ui,s,user,at,radius,l);
     }
-    if unread_view && n == 0 {
-        n = c
-            .extra
-            .unread_topics()
-            .filter(|t| t.post.as_ref().is_some_and(|p| p.channel_id == ch.id))
-            .map(|t| t.unread_replies.max(t.unread_mentions))
-            .sum();
-    }
     if avatar {
-        badge(
-            ui,
-            pos2(r.right() - 4., mid + 13.),
-            n,
-            flags & 32 != 0,
-            muted,
-        );
-        return b.on_hover_text(title);
+ if primary{pair(ui,avatar_badge_end(r),info,&c.signals,Some(r));}
+ return b.on_hover_text(title);
     }
     let x = r.left() + 62.;
     let end = r.right() - 14.;
@@ -1645,7 +1830,7 @@ fn row(
     if right-x>=40. && receipt_at(ui,&b,pos2(right-6.,y),s,ch,last,l) {
         right-=19.;
     }
-    for (flag, key) in [(muted, "bell-off"), (p.pinned(&ch.id), "pin")] {
+    for (flag, key) in [(muted, "bell-off"), (p.pinned_here(folder,&ch.id), "pin")] {
         if flag {
             right -= 16.;
             mark(ui, pos2(right + 7., y), key, 13., dim_color())
@@ -1664,7 +1849,7 @@ fn row(
         txt_color(),
         right - x,
     );
-    let w = if primary {badge(ui, pos2(end, mid + 11.), n, flags & 32 != 0, muted)}else{0.};
+    let w = if primary {pair(ui,pos2(end,mid+11.),info,&c.signals,None)}else{0.};
     let draft = c.drafts.get(&ch.id);
     let preview = if !draft.is_empty() {
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
@@ -1840,6 +2025,7 @@ impl App {
         let mut visible_chats = Vec::new();
         let mut receipt_rows=Vec::new();
         let mut unread_root = None;
+ let mut mention_jump=None;
         let mut mark_read = None;
         let mut transfer = None;
         let mut new_folder = None;
@@ -1863,6 +2049,7 @@ impl App {
         }
         let mut carry = s.relay.drag.take();
         let p = folders.entry(scope).or_default();
+        let prompt_was_open = p.ask_inbox;
         p.migrate(&s.chat);
         if let Some((key, id)) = s.chat.folder_ack.take()
             && let Some(smart) = p.smart.iter_mut().find(|f| f.id == key)
@@ -1917,6 +2104,7 @@ impl App {
         let before = p.order.clone();
         let board=self.dock.jira.for_user(s);
         let views = with_jira(&s.chat,l,p,board.map(|b|b.as_ref()));
+ if p.active!=p.inbox_host() || s.chat.desk.page!=Shelf::Chat || s.chat.parked_chat || nav.inbox_row.as_ref().is_some_and(|(id,_)|id!=&s.chat.current){nav.inbox_row=None;}
         if board.is_none(){nav.jira_layout=Default::default();nav.jira_focus=None;}
         let mut jira_direct=None;
         let mut jira_check=Vec::new();
@@ -2230,14 +2418,7 @@ impl App {
                                 needs_tip=g.elided;
                                 ui.painter().galley(at + vec2(-g.size().x / 2., 12.), g, fg);
                             }
-                            draw_badge(
-                                ui,
-                                pos2(r.right() - 3., r.top() + 10.),
-                                f.unread,
-                                f.mentioned,
-                                false,
-                                true,
-                            );
+                            rail_counts(ui,r,f,p,&c.signals);
                             if f.key == "unread" {
                                 qa_rect(ui, s, "qa_unread", r)
                             }
@@ -2312,11 +2493,7 @@ impl App {
                             }
                             b.context_menu(|ui| folder_menu(ui, l, (f, c), p, nav, m, &mut cmd));
                             if needs_tip && nav.drag.is_none() && payload.is_none() {
-                                b.on_hover_text(if f.key == "threads" {
-                                    t("Обсуждения", "Threads")
-                                } else {
-                                    &f.title
-                                });
+                                b.on_hover_text(f.title.clone());
                             }
                         }
                         if let Some((from, to)) = movement
@@ -2559,7 +2736,7 @@ if nav.recommended {
  ui.painter().text(badge.center(),Align2::CENTER_CENTER,if narrow{if active{"✓"}else{"+"}}else{caption},semibold(13.),acc_color());
  if f.key=="mention"{qa_rect(ui,s,"qa_rec_mention",r);}
  if b.on_hover_text(format!("{tip} · {}",if active{t("Убрать с панели","Remove from sidebar")}else{caption})).clicked(){
- if active{p.hidden.insert(f.key.clone());p.enabled.remove(&f.key);}else{p.hidden.remove(&f.key);p.enabled.insert(f.key.clone());}
+ p.show_folder(&f.key,!active);
  }
 
  }
@@ -2679,13 +2856,7 @@ let yes=movable(&f.key)&&!s.running("command")&&!s.running("categories");
                                     .on_hover_text(t("Показывать на панели", "Show on sidebar"))
                                     .clicked()
                                 {
-                                    if p.visible(f, &s.chat) {
-                                        p.hidden.insert(f.key.clone());
-                                        p.enabled.remove(&f.key);
-                                    } else {
-                                        p.hidden.remove(&f.key);
-                                        p.enabled.insert(f.key.clone());
-                                    }
+                                    p.show_folder(&f.key,!p.visible(f,&s.chat));
                                 }
                                 let menu = tool(ui, "ellipsis", t("Ещё", "More"), 30.);
                             if f.server.is_some_and(|j|s.chat.extra.categories[j].kind=="custom"){qa_rect(ui,s,"qa_folder_menu",menu.rect);qa_rect(ui,s,"qa_folder_grip",grip);}
@@ -2731,8 +2902,8 @@ if !focused{nav.list_drag=None;}
                         t("Скрывать пустые категории", "Hide empty categories"),
                     );
                     ui.label(small(t(
-                        "Alt + ↑ / ↓   Переключение папок",
-                        "Alt + ↑ / ↓   Switch folders",
+                        "⌥ + ↑ / ↓   Переключение папок",
+                        "⌥ + ↑ / ↓   Switch folders",
                     )));
                 });
             });
@@ -2757,6 +2928,7 @@ if !focused{nav.list_drag=None;}
             }
             nav.selected.clear();
             nav.held.clear();
+            if key!=p.active || key=="threads"{nav.inbox_row=None;}
             s.close_lookup();
             if key == "threads" {
                 if !threads {
@@ -2981,6 +3153,7 @@ if !focused{nav.list_drag=None;}
                         ids.push(i)
                     }
                     sort(f, c, p, &mut ids);
+ if q.is_empty() && f.key==p.inbox_host() && p.active==f.key && preview.is_none() && carry.is_none(){nav.keep_open_row(c,p,&mut ids);if nav.inbox_row.is_some(){apply_pins(&f.key,c,p,&mut ids);}}
                     let grouped=f.key=="jira" && q.is_empty() && p.grouped() && !avatar && board.is_some();
                     let mut contacts=Vec::new();
                     let mut roster=Vec::new();
@@ -3045,7 +3218,8 @@ if !focused{nav.list_drag=None;}
                     let mut folding=false;
                     let mut focus=nav.jira_focus;
                     let groups=if let Some(board)=board.filter(|_|grouped){
-                        if let Some(y)=nav.jira_layout.refresh(board,&cfg.jira,&roster,&mut p.jira_folded,h){
+                        let pinned=ids.iter().take_while(|&&idx|p.pinned_here("jira",&c.channels[idx].id)).count();
+                        if let Some(y)=nav.jira_layout.refresh(board,&cfg.jira,&roster,&mut p.jira_folded,h,pinned){
                             area=area.vertical_scroll_offset(y);
                         }
                         Some(&nav.jira_layout)
@@ -3091,11 +3265,12 @@ if !focused{nav.list_drag=None;}
                                     l,
                                     ch,
                                     p,
+                                    &f.key,
                                     selected,
                                     avatar,
                                     cfg.link_cards,
                                     h,
-                                    f.key == "unread",role,primary,
+                                    f.key == p.inbox_host(),role,primary,
                                     &self.dock.jira,
                                 )).inner;
                                 if !avatar && ch.kind=="D" && ui.is_rect_visible(b.rect){receipt_rows.push(ids[j])}
@@ -3129,7 +3304,20 @@ if !focused{nav.list_drag=None;}
                                         nav.anchor = ch.id.clone();
                                         if grouped{focus=Some(gid);}
                                         open = Some(ch.id.clone());
-                                        if f.key == "unread"
+ if f.key==p.inbox_host() && q.is_empty(){
+    nav.inbox_row=Some((ch.id.clone(),j));
+ }
+ let hit_tag=b.interact_pointer_pos().is_some_and(|p|{
+ let end=if avatar{avatar_badge_end(b.rect)}else{pos2(b.rect.right()-14.,b.rect.center().y+11.)};
+ let count=c.signals_for(ch).at.saturating_add(c.thread_totals().get(ch.id.as_str()).map_or(0,|t|t.at));
+ let label=if count>99{"@99+".into()}else{format!("@{count}")};
+ let width=ui.painter().layout_no_wrap(label,semibold(if avatar{10.}else{11.}),Color32::WHITE).size().x+if avatar{5.}else{9.};
+ count>0&&place(end.x-width,end.y-9.,width,18.).contains(p)
+ });
+ if f.key=="mention"||hit_tag&&c.signals.split&&c.signals.badges&&!c.policy(&ch.id).hide_badge{
+ mention_jump=c.mention_target(ch);
+ }
+ if (f.key==p.inbox_host() || f.key=="mention") && (f.key=="mention" || c.signals.thread_new&&!p.skip_new.contains(&ch.id))
                                             && q.is_empty()
                                             && c.unread_count(ch) == 0
                                         {
@@ -3142,7 +3330,7 @@ if !focused{nav.list_drag=None;}
                                                         .is_some_and(|p| p.channel_id == ch.id)
                                                 })
                                                 .min_by_key(|v| {
-                                                    (v.unread_mentions == 0, v.last_reply_at)
+                                                    (c.thread_signals(v).at == 0, v.last_reply_at)
                                                 })
                                                 .map(|v| v.id.clone());
                                         }
@@ -3187,29 +3375,13 @@ if !focused{nav.list_drag=None;}
                                     ui.set_width(276_f32.min((ui.ctx().content_rect().width()-28.).max(156.)));
                                     ui.spacing_mut().item_spacing.y=2.;
                                     if let Some(read)=chats::read_menu(ui,l,c,ch){mark_read=Some((ch.id.clone(),read));ui.close();}
-                                    let fav=c.extra.categories.iter().find(|a|a.kind=="favorites");
-                                    let on_server=p.server_pins.contains(&ch.id);
-                                    let legacy=p.pins.contains(&ch.id);
-                                    let pin=kit::command(ui,"pin",if on_server{t("Открепить","Unpin")}else if legacy{t("Снять локальное закрепление","Remove local pin")}else if fav.is_some(){t("Закрепить в избранном","Pin to Favorites")}else{t("Закрепить локально","Pin locally")},false,false)
-                                        .on_hover_text(if fav.is_some() && !legacy { t("Переместить в избранное Mattermost или вернуть в основную категорию","Move to Mattermost Favorites or return to the default category") }else{t("Только на этом устройстве","On this device only")});
-                                    #[cfg(feature="lab")]
-                                    ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_pin"),pin.rect));
-                                    if pin.clicked(){
-                                        if on_server {cmd=unfile(c,std::slice::from_ref(&ch.id))}
-                                        else if let Some(dest)=fav.filter(|_|!legacy){cmd=Some(c.extra.moved(&ch.id,&dest.id,None))}
-                                        else {p.pin(&ch.id)}
-                                        ui.close()
-                                    }
-                                    if kit::command(ui,"check",t("Выбрать  ·  Ctrl", "Select  ·  Ctrl"),false,nav.selected.contains(&ch.id))
+                                    p.pin_menu(ui,l,c,&f.key,ch,s.running("command")||s.running("categories"),&mut cmd);
+                                    if kit::command(ui,"check",t("Выбрать  ·  ⌘", "Select  ·  ⌘"),false,nav.selected.contains(&ch.id))
                                         .clicked()
                                     {
                                         toggle(&mut nav.selected, &ch.id);
                                         cfg.avatars = false;
                                         ui.close()
-                                    }
-                                    if let Some(dest)=fav.filter(|_|legacy)
-                                        && kit::command(ui,"star",t("Перенести в избранное Mattermost","Move to Mattermost Favorites"),false,false).clicked(){
-                                        cmd=Some(c.extra.moved(&ch.id,&dest.id,None));ui.close()
                                     }
                                     move_menu(ui, l, c, p, &group, &mut cmd, &mut new_folder);
                                     if let Some(smart) = p.smart.iter_mut().find(|a| a.id == f.key)
@@ -3272,11 +3444,17 @@ if !focused{nav.list_drag=None;}
         }
         if let Some((id,read)) = mark_read {s.set_read(&id,read);
         }
-        if let Some(root) = unread_root {
+        if let Some(post)=mention_jump{s.jump(post);}else if let Some(root) = unread_root {
             s.thread(root);
         }
         if let Some(id) = profile {
             s.profile(&id)
+        }
+        if std::mem::take(&mut nav.open_notifications) {
+            nav.manage = false;
+            nav.list_drag = None;
+            self.settings_page = 6;
+            panel_to = Some(Panel::Settings);
         }
         if let Some(a) = panel_to {
             s.collection(a)
@@ -3298,6 +3476,7 @@ if !focused{nav.list_drag=None;}
         }
         if ctx.input(|i|i.pointer.primary_released()) && let Some(d)=&carry && d.target.is_some() && let Some(key)=&d.preview{p.active=key.clone();}
         s.relay.drag=carry;
+        if prompt_was_open {p.inbox_dialog(ctx,l);} else if p.ask_inbox {ctx.request_repaint();}
         if let Some(Command::Order(ids)) = &cmd {
             let order = std::mem::replace(&mut p.order, before);
             if !s.running("command") {
@@ -3420,7 +3599,149 @@ mod tests {
         c
     }
     #[test]
-    fn merge_dialogs_and_keep_sort_payload() {
+    fn live23_selected_read_row_survives_without_count(){
+ let mut c=chat();c.current="b".into();
+ let p=Prefs{active:"unread".into(),..Default::default()};
+ let mut n=State{inbox_row:Some(("b".into(),1)),..Default::default()};
+ c.members.get_mut("b").unwrap().msg_count=3;
+ let v=views(&c,Lang(false),&p);let f=&v[1];assert_eq!(f.items,[0,2]);assert_eq!(f.tally.total,2);
+ let mut ids=f.items.clone();n.keep_open_row(&c,&p,&mut ids);assert_eq!(ids,[0,1,2]);
+ n.keep_open_row(&c,&p,&mut ids);assert_eq!(ids,[0,1,2]);
+ c.current="c".into();let mut ids=f.items.clone();n.keep_open_row(&c,&p,&mut ids);
+ assert_eq!(ids,[0,2]);assert!(n.inbox_row.is_none());
+}
+#[test]
+fn live23_last_row_keeps_context_menu_and_expires_on_loss(){
+ let mut c=chat();c.current="a".into();
+ let p=Prefs::default();
+ let mut n=State{inbox_row:Some(("a".into(),4)),..Default::default()};
+ let mut ids=Vec::new();n.keep_open_row(&c,&p,&mut ids);assert_eq!(ids,[0]);
+ c.members.remove("a");ids.clear();n.keep_open_row(&c,&p,&mut ids);
+ assert!(n.inbox_row.is_none()&&ids.is_empty());
+}
+#[test]
+fn live23_confirm_inbox_and_restore(){
+    let mut p=Prefs{active:"unread".into(),..Default::default()};
+    p.show_folder("unread",false);
+    assert!(p.ask_inbox && p.guide_flags()[0]);
+    p.resolve_inbox(None);
+    assert!(!p.ask_inbox && p.guide_flags()[0]);
+    p.show_folder("unread",false);p.resolve_inbox(Some(false));
+    assert!(p.suppress_all() && p.inbox_in_all());
+    // Hiding only the badge must not lose filed unread channels.
+    p.hide_filed=true;
+    let c=chat();
+    let hidden=views(&c,Lang(false),&p);
+    p.no_inbox_badge=false;
+    let visible=views(&c,Lang(false),&p);
+    assert_eq!(hidden[0].items,visible[0].items);
+    assert_eq!(hidden[0].tally,visible[0].tally);
+    p.no_inbox_badge=true;
+    let mut p:Prefs=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+    assert!(p.suppress_all() && !p.ask_inbox && p.active=="all");
+    p.show_folder("unread",true);
+    assert!(!p.suppress_all() && p.guide_flags()[0]);
+    p.show_folder("unread",false);p.resolve_inbox(Some(true));
+    assert!(p.inbox_in_all() && !p.suppress_all());
+}
+#[test]
+fn live23_dialog_clicks(){
+    for (label,expected) in [("Показывать на «Все»",Some(true)),("Скрыть счётчики",Some(false)),("Отмена",None)] {
+        let ctx=Context::default();
+        let _app=App::new(&ctx,false);
+        let mut p=Prefs::default();
+        p.show_folder("unread",false);
+        let draw=|p:&mut Prefs,events|ctx.run(RawInput{
+            screen_rect:Some(place(0.,0.,560.,510.)),events,..Default::default()
+        },|ctx|p.inbox_dialog(ctx,Lang(false)));
+        for _ in 0..4{draw(&mut p,vec![]);}
+        let frame=draw(&mut p,vec![]);
+        let pos=frame.shapes.iter().find_map(|s|match &s.shape{
+            Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.size()*0.5),
+            _=>None
+        }).expect(label);
+        for pressed in [true,false]{
+            draw(&mut p,vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Default::default()}]);
+        }
+        assert!(!p.ask_inbox);
+        assert_eq!(p.inbox_in_all(),expected.is_some());
+        assert_eq!(p.suppress_all(),expected==Some(false));
+    }
+}
+#[test]
+fn live23_ink_is_centered(){
+    let ctx=Context::default();
+    let _app=App::new(&ctx,false);
+    for scale in [1.,1.25,1.5,1.75,2.] {
+        ctx.set_pixels_per_point(scale);
+        let _=ctx.run(RawInput::default(),|ctx|{
+            CentralPanel::default().show(ctx,|ui|{
+                for label in ["1","2","8","12","99+","@1","@99+"] {
+                    let g=ui.painter().layout_no_wrap(label.into(),semibold(11.),Color32::WHITE);
+                    let r=place(41.3,20.2,g.size().x+8.,18.);
+                    let origin=badge_origin(r,g.mesh_bounds,scale);
+                    let error=(origin+g.mesh_bounds.center().to_vec2()-r.center())*scale;
+                    assert!(error.x.abs()<=0.501 && error.y.abs()<=0.501);
+                }
+            });
+        });
+    }
+}
+#[test]
+fn live23_all_inherits_new_rules_without_losing_sort(){
+ let mut c=chat();c.me.id="self".into();c.me.username="demo".into();
+ c.track_signal(&Post{id:"p1".into(),channel_id:"a".into(),user_id:"other".into(),create_at:1,message:"@demo".into(),..Default::default()});
+ let mut p=Prefs{active:"unread".into(),..Default::default()};
+ p.sort.insert("all".into(),"alpha".into());p.skip_new.insert("b".into());p.styles.insert("unread".into(),2);
+ let baseline=views(&c,Lang(false),&p);assert_eq!(baseline[1].tally.total,2);
+ p.apply_flags([false,true,true,false,false]);
+ let hidden=views(&c,Lang(false),&p);
+ assert_eq!(p.active,"all");assert_eq!(p.mode("all"),"alpha");
+ assert_eq!(hidden[0].tally,baseline[1].tally);assert_eq!(p.styles[p.counter_key("all")],2);
+ assert_eq!(hidden[0].items,[0,1,2]);
+ p.hide_filed=true;assert_eq!(views(&c,Lang(false),&p)[0].items,[0,2]);
+ p.apply_flags([true,true,true,false,false]);assert_eq!(p.counter_key("all"),"all");
+ let restored=views(&c,Lang(false),&p);assert!(restored[0].items.is_empty());
+ assert_eq!(restored[1].tally,baseline[1].tally);assert_eq!(restored[1].items,[0,2]);
+}
+#[test]
+fn live23_threads_fallback(){
+ let mut c=chat(); c.extra.crt=true;c.members.values_mut().for_each(|v|v.mention_count=0);
+ c.extra.tracked.push(matterflow::model::Thread{id:"root".into(),last_viewed_at:0,last_reply_at:123,participants:None,unread_replies:3,unread_mentions:0,reply_count:3,post:Some(Post{channel_id:"b".into(),..Default::default()})});
+ let mut p=Prefs::default();p.hidden.insert("unread".into());
+ assert_eq!(views(&c,Lang(false),&p)[0].tally.total,1);
+ c.signals.thread_new=false;
+ assert_eq!(views(&c,Lang(false),&p)[0].tally.total,0);
+ assert_eq!(views(&c,Lang(false),&p)[0].items.len(),3);
+}
+#[test]
+fn split23_mention_folder_ignores_direct_server_hints(){
+ let mut c=chat();c.channels[0].kind="D".into();
+ let mut p=Prefs::default();
+ let has=|p:&Prefs,c:&Chat,id:&str|views(c,Lang(false),p).iter().find(|f|f.key==id).unwrap().items.contains(&0);
+ assert!(!has(&p,&c,"mention"));assert!(has(&p,&c,"unread"));
+ c.me.id="self".into();c.me.username="demo".into();
+ c.track_signal(&Post{id:"p1".into(),channel_id:"a".into(),user_id:"other".into(),create_at:1,message:"@demo".into(),..Default::default()});
+ assert!(has(&p,&c,"mention"));p.skip_new.insert("a".into());
+ assert!(!has(&p,&c,"unread"));assert!(has(&p,&c,"mention"));
+ c.members.get_mut("a").unwrap().notify_props=serde_json::json!({"mark_unread":"mention"});
+ c.signals.muted_at=false;assert!(!has(&p,&c,"mention"));
+ }
+ #[test]
+ fn split23_work_and_dedup(){
+ let mut c=chat();c.me.id="self".into();c.me.username="demo".into();
+ c.channels[0].total_msg_count=21;c.channels[1].total_msg_count=51;
+ c.extra.categories[0].channel_ids.push("a".into());
+ c.track_signal(&Post{id:"p1".into(),channel_id:"a".into(),user_id:"other".into(),create_at:1,message:"@demo".into(),..Default::default()});
+ let tally=|c:&Chat|views(c,Lang(false),&Prefs::default()).into_iter().find(|f|f.key=="x").unwrap().tally;
+ let v=tally(&c);assert_eq!((v.red,v.blue,v.total),(1,2,2));
+ c.signals.messages=true;let v=tally(&c);assert_eq!((v.red,v.blue,v.total),(1,70,71));
+ c.signals.messages=false;c.channels[0].kind="D".into();let v=tally(&c);assert_eq!((v.red,v.blue,v.total),(1,1,2));
+ c.members.get_mut("a").unwrap().last_viewed_at=1;
+ let v=tally(&c);assert_eq!(v.tags,0);
+ }
+ #[test]
+ fn merge_dialogs_and_keep_sort_payload() {
         let mut c = chat();
         c.channels[0].kind = "D".into();
         c.extra.categories.insert(
@@ -3448,9 +3769,150 @@ mod tests {
         assert_eq!(ids, ["y", "dialogs", "x"]);
     }
     #[test]
+    fn pin23_context_and_drag_in_real_list(){
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.state.chat=chat();
+        a.state.chat.dm_scope="sample".into();
+        a.state.chat.team="team".into();
+        a.state.chat.me.id="self".into();
+        a.state.chat.extra.categories[0].display_name="Example".into();
+        a.state.chat.extra.categories.push(Category{id:"fav".into(),kind:"favorites".into(),..Default::default()});
+        let key=format!("{}-sample-team",a.state.slot);
+        let pref=a.desktop.folders().entry(key.clone()).or_default();
+        pref.active="x".into();
+        pref.show_folder("x",true);
+        pref.sort_version=1;
+        pref.sort.insert("x".into(),"alpha".into());
+        let frame=|app:&mut App,events:Vec<Event>|{
+            let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,1050.,720.)),events,..Default::default()},|ctx|app.navigation(ctx,1050.,false));
+        };
+        let row=|app:&mut App,name:&str|{
+            ctx.data_mut(|d|{d.insert_temp(Id::new("qa_name"),name.to_owned());d.remove::<Rect>(Id::new("qa_channel"));});
+            for _ in 0..5{frame(app,vec![]);}
+            ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_channel"))).expect("chat row")
+        };
+        let press=|app:&mut App,pos:Pos2,button:PointerButton,pressed:bool|{
+            frame(app,vec![Event::PointerMoved(pos),Event::PointerButton{pos,button,pressed,modifiers:Default::default()}]);
+        };
+        for name in ["a","b"]{
+            let at=row(&mut a,name).center();
+            for down in [true,false]{press(&mut a,at,PointerButton::Secondary,down);}
+            for _ in 0..6{frame(&mut a,vec![]);}
+            let at=ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_local_pin"))).expect("pin action").center();
+            for down in [true,false]{press(&mut a,at,PointerButton::Primary,down);}
+            assert!(a.desktop.folders()[&key].pinned_here("x",name));
+        }
+        let start=row(&mut a,"b").center();
+        let dest=row(&mut a,"a").center()-vec2(0.,12.);
+        press(&mut a,start,PointerButton::Primary,true);
+        for i in 1..=8{frame(&mut a,vec![Event::PointerMoved(start.lerp(dest,i as f32/8.))]);}
+        press(&mut a,dest,PointerButton::Primary,false);
+        let prefs=&a.desktop.folders()[&key];
+        assert_eq!(prefs.folder_pins["x"],["b","a"]);
+        assert_eq!(prefs.mode("x"),"alpha");
+        assert!(!prefs.pinned("a")&&!prefs.pinned("b"));
+        assert!(row(&mut a,"b").center().y<row(&mut a,"a").center().y);
+    }
+    #[test]
+    fn pin23_independent_order_across_sort_and_restart(){
+        let mut c=chat();
+        for (i,ch) in c.channels.iter_mut().enumerate(){ch.last_post_at=i as i64*100;ch.last_root_post_at=ch.last_post_at;}
+        let mut p=Prefs::default();
+        p.migrate(&c);
+        p.manual.insert("local-1".into(),vec!["b".into(),"a".into(),"c".into()]);
+        let original=p.manual.clone();
+        for key in ["local-1","channels","unread","jira"]{
+            p.toggle_here(key,"c");p.toggle_here(key,"a");
+        }
+        let mut ids=[0,1,2];
+        assert!(!p.can_move("local-1",&["c".into()],"b"));
+        assert!(!p.can_move("local-1",&["c".into(),"b".into()],"a"));
+        p.move_rows("local-1",&c,&ids,&["a".into()],"c",false);
+        let mut baseline=[0,1,2];
+        sort_base("local-1",None,&c,&p,&mut baseline);
+        assert_eq!(baseline,[2,1,0]);
+        for mode in ["recent","alpha","manual","recent"]{
+            p.sort.insert("local-1".into(),mode.into());
+            sort_key("local-1",None,&c,&p,&mut ids);
+            assert_eq!(ids,[0,2,1]);
+            assert_eq!(p.mode("local-1"),mode);
+            assert_eq!(p.manual,original);
+            p=serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+            p.migrate(&c);
+        }
+        for key in ["channels","unread","jira"]{
+            let f=Folder::new(key,"",1);
+            sort(&f,&c,&p,&mut ids);
+            assert_eq!(ids,[2,0,1]);
+        }
+        sort_key("all",None,&c,&p,&mut ids);
+        assert_eq!(ids,[2,1,0]);
+        p.toggle_here("local-1","a");p.toggle_here("local-1","c");
+        p.sort.insert("local-1".into(),"manual".into());
+        sort_key("local-1",None,&c,&p,&mut ids);
+        assert_eq!(ids,[1,0,2]);
+        assert!(!p.folder_pins.contains_key("local-1"));
+    }
+    #[test]
+    fn pin23_favorite_keeps_original_folder_and_counters(){
+        let mut c=chat();
+        c.extra.categories.push(Category{id:"fav".into(),kind:"favorites".into(),..Default::default()});
+        let mut p=Prefs::default();
+        p.hide_filed=true;
+        p.migrate(&c);
+        p.toggle_here("x","b");
+        let before=views(&c,Lang(false),&p);
+        let all=before[0].tally;
+        let work=before.iter().find(|f|f.key=="x").unwrap().tally;
+        let apply=|c:&mut Chat,command:Command|{
+            let Command::Move(changes)=command else{panic!()};
+            for cat in changes{
+                let target=c.extra.categories.iter_mut().find(|a|a.id==cat.id).unwrap();
+                assert_eq!(target.sorting,cat.sorting);
+                *target=cat;
+            }
+        };
+        let request=p.favorite_command(&c,&c.channels[0]).unwrap();
+        p.migrate(&c);
+        assert!(!p.pinned_here("all","a"));
+        apply(&mut c,request);
+        p.migrate(&c);
+        assert!(p.pinned_here("all","a")&&!p.pinned_here("x","a"));
+        let saved=std::mem::take(&mut c.extra.categories);
+        p.migrate(&c);
+        assert!(p.pinned_here("all","a"));
+        c.extra.categories=saved;
+        assert!(p.pinned_here("x","b")&&!p.pinned_here("all","b"));
+        let mut p:Prefs=serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        p.migrate(&c);
+        let v=views(&c,Lang(false),&p);
+        let f=v.iter().find(|f|f.key=="x").unwrap();
+        assert_eq!(f.items,[0,1]);assert_eq!(f.tally,work);
+        assert_eq!(v[0].items,[0]);assert_eq!(v[0].tally,all);
+        let cmd=p.favorite_command(&c,&c.channels[0]).unwrap();
+        apply(&mut c,cmd);p.migrate(&c);
+        assert_eq!(c.extra.categories[0].channel_ids,["a","b"]);
+        assert!(p.favorite_home.is_empty()&&!p.pinned_here("all","a"));
+        assert!(p.pinned_here("x","b"));
+    }
+    #[test]
+    fn pin23_compact_status_has_clearance(){
+        for h in [50.,60.]{
+            for w in [48.,58.,66.]{
+                let row=place(0.,0.,w,h);
+                let center=row.center()+Vec2::splat((h*0.34).min(20.)*0.72);
+                let status=Rect::from_center_size(center,Vec2::splat(11.));
+                for at in [avatar_badge_end(row),regular_badge_end(row)]{
+                    assert!(!place(at.x-32.,at.y-8.,32.,16.).intersects(status.expand(2.)));
+                }
+            }
+        }
+    }
+    #[test]
     fn muted_folder_and_server_pins() {
         let mut c = chat();
-        c.members.get_mut("a").unwrap().notify_props = serde_json::json!({"mark_unread":"mention"});
+        c.members.get_mut("a").unwrap().notify_props = serde_json::json!({"desktop":"none"});
         c.extra.categories.push(Category {
             id: "dms".into(),
             kind: "direct_messages".into(),
@@ -3467,10 +3929,13 @@ mod tests {
         let v = views(&c, Lang(false), &p);
         assert!(!v.iter().any(|f| f.key == "dms"));
         assert_eq!(v[1].items.len(), 3);
-        assert_eq!(v[1].unread, 2);
+        assert_eq!(v[1].unread,3,"Turning desktop alerts off does not mute a channel");
+ c.members.get_mut("a").unwrap().notify_props=serde_json::json!({"mark_unread":"mention"});
+ let v=views(&c,Lang(false),&p);
+ assert_eq!(v[1].items,[1,2]);assert_eq!(v[1].unread,2);
         let x = v.iter().find(|f| f.key == "x").unwrap();
         assert!(!x.mentioned);
-        assert_eq!(x.unread, 2);
+        assert_eq!(x.unread, 1);
         let mut ids = vec![0, 1, 2];
         sort_key("all", None, &c, &p, &mut ids);
         assert_eq!(ids[0], 2);
@@ -3516,8 +3981,8 @@ mod tests {
         c.members.get_mut("a").unwrap().notify_props = serde_json::json!({"mark_unread":"mention"});
         c.members.get_mut("c").unwrap().notify_props = serde_json::json!({"desktop":"none"});
         c.channels.push(c.channels[2].clone());
-        assert_eq!(unread_chats(&c, None), 2);
-        assert_eq!(unread_chats(&c, Some(&p)), 1);
+        assert_eq!(c.shell_totals(None,true)[0], 2);
+        assert_eq!(c.shell_totals(Some(&p.skip_new),true)[0], 1);
         assert_eq!(views(&c, Lang(false), &p)[1].unread, 1);
         c.extra.crt = true;
         c.channels[2].total_msg_count = 0;
@@ -3526,8 +3991,8 @@ mod tests {
         })).unwrap());
         c.extra.tracked[0].post = Some(matterflow::model::Post {channel_id:"c".into(), ..Default::default()});
         let folders = views(&c, Lang(false), &p);
-        assert_eq!(unread_chats(&c, Some(&p)), 1);
-        assert_eq!(unread_chats(&c, Some(&p)), folders.iter().find(|f| f.key=="unread").unwrap().unread);
+        assert_eq!(c.shell_totals(Some(&p.skip_new),true)[0], 1);
+        assert_eq!(c.shell_totals(Some(&p.skip_new),true)[0], folders.iter().find(|f| f.key=="unread").unwrap().unread);
     }
     #[test]
     fn beta21_folder_options(){
@@ -3604,7 +4069,10 @@ mod tests {
     }
     #[test]
     fn rule_priority_badges_and_roundtrip() {
-        let c = chat();
+ let mut c = chat();
+ assert_eq!(bits(&c,&c.channels[0],false)&32,0,"a server aggregate is not an explicit tag");
+ c.me.id="self".into();c.me.username="demo".into();
+ c.track_signal(&Post{id:"p1".into(),channel_id:"a".into(),user_id:"other".into(),create_at:1,message:"@demo".into(),..Default::default()});
         let mut f = Smart {
             id: "local-1".into(),
             any: 4,

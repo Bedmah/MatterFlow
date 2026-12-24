@@ -55,6 +55,9 @@ static void submitNotice(UNUserNotificationCenter *center, UNNotificationRequest
     if (![activeNotice isEqualToString:request.identifier]) return;
     __weak UNUserNotificationCenter *weakCenter = center;
     [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
+        for (UNNotificationAttachment *item in request.content.attachments) {
+            if ([item.identifier isEqualToString:@"sender"]) [NSFileManager.defaultManager removeItemAtURL:item.URL error:nil];
+        }
         UNUserNotificationCenter *center = weakCenter;
         if (!center) return;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -80,20 +83,45 @@ static UNNotificationRequest *makeNotice(const char *title, const char *body, in
     return [UNNotificationRequest requestWithIdentifier:activeNotice content:c trigger:nil];
 }
 
-void mf_notify(const char *title, const char *body, int sound, int token) {
+// AppKit owns notification icons. Supply the sender as an optional preview.
+static NSURL *noticePhoto(const uint8_t *pixels, size_t width, size_t height) {
+    if (!pixels || !width || !height || width > 2048 || height > 2048) return nil;
+    NSBitmapImageRep *image = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width*4 bitsPerPixel:32];
+    if (!image.bitmapData) return nil;
+    memcpy(image.bitmapData, pixels, width*height*4);
+    NSData *png = [image representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSURL *url = [[NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString] URLByAppendingPathExtension:@"png"];
+    return [png writeToURL:url options:NSDataWritingWithoutOverwriting error:nil] ? url : nil;
+}
+void mf_notify(const char *title, const char *body, int sound, int token,
+               const uint8_t *pixels, size_t width, size_t height) {
     UNNotificationRequest *request = makeNotice(title, body, sound, token);
     if (!NSBundle.mainBundle.bundleIdentifier) {
         noticeState = NoticeFailed;
         return;
     }
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    NSURL *photo = noticePhoto(pixels, width, height);
     [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
                           completionHandler:^(BOOL granted, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![activeNotice isEqualToString:request.identifier]) return;
-            if (error) noticeState = NoticeFailed;
-            else if (!granted) noticeState = NoticeDenied;
-            else submitNotice(center, request);
+            if (![activeNotice isEqualToString:request.identifier] || error || !granted) {
+                if (photo) [NSFileManager.defaultManager removeItemAtURL:photo error:nil];
+                if ([activeNotice isEqualToString:request.identifier]) noticeState = error ? NoticeFailed : NoticeDenied;
+                return;
+            }
+            UNNotificationAttachment *avatar = photo && !locked && !inactive ?
+                [UNNotificationAttachment attachmentWithIdentifier:@"sender" URL:photo options:nil error:nil] : nil;
+            if (!avatar) {
+                if (photo) [NSFileManager.defaultManager removeItemAtURL:photo error:nil];
+                submitNotice(center, request);
+                return;
+            }
+            UNMutableNotificationContent *content = [request.content mutableCopy];
+            content.attachments = @[avatar];
+            submitNotice(center, [UNNotificationRequest requestWithIdentifier:request.identifier content:content trigger:nil]);
         });
     }];
 }
@@ -291,6 +319,17 @@ void mf_attach(void *ptr) {
     if (NSBundle.mainBundle.bundleIdentifier)
         UNUserNotificationCenter.currentNotificationCenter.delegate = events;
 }
+bool mf_presenting(void) {
+    for (NSScreen *screen in NSScreen.screens) {
+        CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        if (CGDisplayIsInMirrorSet(display)) return true;
+    }
+    NSString *bundle = NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier;
+    if (![bundle isEqualToString:@"com.apple.iWork.Keynote"] &&
+        ![bundle isEqualToString:@"com.microsoft.Powerpoint"]) return false;
+    NSApplicationPresentationOptions opts = NSApp.currentSystemPresentationOptions;
+    return (opts & (NSApplicationPresentationFullScreen | NSApplicationPresentationHideMenuBar)) != 0;
+}
 bool mf_locked(void) { return locked || inactive; }
 int mf_poll(void) {
     int a = action;
@@ -308,13 +347,13 @@ bool mf_open_project(const char *url) {
 }
 
 void mf_badge(int64_t n, int64_t menu) {
-    static int64_t last = -1, lastMenu = -1;
+    static int64_t last = INT64_MIN, lastMenu = INT64_MIN;
     if (n == last && menu == lastMenu)
         return;
     last = n;
-    NSApp.dockTile.badgeLabel = n > 0 ? @(n).stringValue : nil;
+    NSApp.dockTile.badgeLabel = n < 0 ? @"•" : n > 0 ? @(n).stringValue : nil;
     lastMenu = menu;
-    status.button.title = menu > 0 ? @(menu).stringValue : @"";
+    status.button.title = menu < 0 ? @" •" : menu > 0 ? @(menu).stringValue : @"";
 }
 bool mf_autorun(bool enable) {
     if (@available(macOS 13.0, *)) {

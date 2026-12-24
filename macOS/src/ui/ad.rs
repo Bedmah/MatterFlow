@@ -67,7 +67,7 @@ fn choice(ui: &mut Ui, label: &str, v: &mut u8, opts: &[&str]) {
             });
     });
 }
-pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lang) {if cfg!(target_os="macos"){ui.label("Active Directory недоступен на macOS");return;}
+pub(super) fn settings(ui: &mut Ui, d: &mut Services, s: &mut Controller, l: Lang) {if cfg!(target_os="macos"){kit::section(ui,"Active Directory");ui.label(small(l.t("В разработке","In development")));return;}
     ui.set_width(ui.available_width());
     let choices = jira::accounts(d, s);
     let c = &mut d.cfg.ad;

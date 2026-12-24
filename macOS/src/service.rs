@@ -473,7 +473,9 @@ impl Api {
             for mut v in posts {
                 if v.unread_mentions > 0 || v.unread_replies > 0 {
                     v.participants = None;
-                    v.post = v.post.map(|p| Post {
+                    v.post = v.post.filter(|p|p.delete_at==0).map(|p| Post {
+ id:p.id,user_id:p.user_id,create_at:p.create_at,
+ message:if p.props["is_sensitive"]==true||p.props["is_burn_on_read"]==true||p.kind.contains("burn_on_read"){String::new()}else{p.message.chars().take(240).collect()},
                         channel_id: p.channel_id,
                         ..Default::default()
                     });

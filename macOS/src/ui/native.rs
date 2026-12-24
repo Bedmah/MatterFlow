@@ -216,11 +216,7 @@ impl Services {
         if s.paused || s.api.is_none() {
             0
         } else {
-            s.chat
-                .channels
-                .iter()
-                .map(|ch| s.chat.unread_count(ch))
-                .fold(0_i64, i64::saturating_add)
+            s.chat.total_for(0)
         }
     }
     pub(super) fn off(&mut self, s: &mut Controller, p: Page) -> bool {
@@ -321,7 +317,7 @@ impl App {
             self.dock.cfg.names,
             self.dock.cfg.transliterate,
         );
-        display_names_with_force((mode, local, full), self.dock.cfg.force_transliteration);
+        set_name_rules((mode, local, full),self.dock.cfg.rules_for_display());
         if detached {
             self.detached_mm(ctx, page)
         } else {

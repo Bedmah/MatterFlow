@@ -1676,7 +1676,16 @@ impl Controller {
         }
     }
     pub(super) fn reaction(&mut self, r: &Reaction, remove: bool) {
-        let log = &mut self.chat.extra.reaction_log;
+        if !remove&&r.user_id!=self.chat.me.id&&self.chat.signals.rules[alerts::REACTION]>0
+ && !self.chat.extra.reaction_log.iter().rev().find(|(v,_)|v==r).is_some_and(|(_,deleted)|!*deleted)
+ && let Some(p)=self.chat.feed.posts.iter().chain(self.chat.extra.cache.values().flat_map(|t|t.posts.iter())).chain(&self.chat.results).find(|p| p.id==r.post_id&&p.user_id==self.chat.me.id&&p.delete_at==0)
+ && (self.chat.signals.active||!self.foreground||p.channel_id!=self.chat.current)
+ && self.chat.extra.presence.get(&self.chat.me.id).is_none_or(|v|v!="dnd")
+ && self.chat.members.get(&p.channel_id).is_some_and(|m|m.notify_props["desktop"]!="none"&&m.notify_props["mark_unread"]!="mention")
+ && self.chat.me.notify_props["desktop"]!="none" && self.chat.extra.alerts.len()<32{
+ self.chat.extra.alerts.push_back((p.channel_id.clone(),p.id.clone(),Alert{event:alerts::REACTION,explicit:false,audible:false,enqueued:Instant::now(),user:r.user_id.clone(),channel:p.channel_id.clone(),at:alerts::now(),body:String::new(),attachment:None,reply:false}));
+ }
+ let log = &mut self.chat.extra.reaction_log;
         log.retain(|(v, _)| v != r);
         log.push_back((r.clone(), remove));
         if log.len() > 256 {
@@ -1756,7 +1765,11 @@ impl Controller {
     pub(super) fn received(&mut self, p: &Post, new: bool) {
         let inline = self.chat.inline(&p.channel_id);
         self.remember_preview(p);
-        let ch = &p.channel_id;
+ self.chat.track_signal(p);
+ let classification=self.chat.classify(p);
+ let kind=self.chat.channels.iter().find(|c|c.id==p.channel_id).map_or("",|ch|ch.kind.as_str());
+ let tagged=self.chat.signals.accepts(classification)||self.chat.signals.dm_at&&kind=="D";
+ let ch = &p.channel_id;
         let ex = &mut self.chat.extra;
         if let Some(root) = ex
             .tracked
@@ -1779,7 +1792,7 @@ impl Controller {
         if self.chat.current == *ch {
             ex.typing.remove(&p.user_id);
         }
-        if !new || p.system_notice() || p.user_id == self.chat.me.id || ex.seen.contains(&p.id) {
+        if !new || p.delete_at!=0 || p.user_id == self.chat.me.id || ex.seen.contains(&p.id) {
             return;
         }
         ex.seen.push_back(p.id.clone());
@@ -1811,13 +1824,13 @@ impl Controller {
             && p.props["disable_notifications"] != true
             && (mention || thread || direct || notify == "all")
             && ex.presence.get(&self.chat.me.id).is_none_or(|v| v != "dnd")
-            && !(ch == &self.chat.current
+            && (self.chat.signals.active || !(ch == &self.chat.current
                 && !self.chat.parked_chat
                 && self.foreground
                 && (!ex.crt
                     || inline
                     || p.root_id.is_empty()
-                    || matches!(&self.chat.panel,Panel::Thread(v) if *v==p.root_id)))
+                    || matches!(&self.chat.panel,Panel::Thread(v) if *v==p.root_id))))
         {
             let sensitive = p.props["is_burn_on_read"] == true
                 || p.kind.contains("burn_on_read")
@@ -1826,6 +1839,13 @@ impl Controller {
                 ch.clone(),
                 p.id.clone(),
                 Alert {
+ event:if p.system_notice(){alerts::SYSTEM}
+ else if !inline&&!p.root_id.is_empty()&&tagged{alerts::THREAD_AT}
+ else if classification!=alerts::CHANNEL{classification}
+ else if thread&&!inline{alerts::FOLLOW}
+ else if kind=="G"{alerts::GROUP}
+ else if direct{alerts::DM}else{alerts::CHANNEL},
+ explicit:tagged,audible:false,
                     enqueued: Instant::now(),
                     user: p.user_id.clone(),
                     at: p.create_at,
@@ -1935,6 +1955,7 @@ impl Controller {
     }
 }
 pub struct Alert {
+ pub event:usize,pub explicit:bool,pub audible:bool,
     pub enqueued: Instant,
     pub user: String,
     pub channel: String,

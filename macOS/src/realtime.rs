@@ -184,7 +184,8 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         | "sidebar_category_created"
         | "sidebar_category_deleted"
         | "sidebar_category_order_updated" => Event::Categories,
-        "post_unread" | "channel_viewed" => Event::Viewed(ch()),
+        "post_unread" => Event::Reload,
+        "channel_viewed" => Event::Viewed(ch()),
         "channel_member_updated" => {
             let raw = &data["channelMember"];
             let decoded = raw.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok());
@@ -433,6 +434,13 @@ mod tests {
             assert!(matches!(parse(&wire,"other"), Ok(None)));
         }
         assert!(matches!(parse(&json!({"event":"channel_member_updated"}),"me"), Ok(Some(Event::Reload))));
+    }
+    #[test]
+    fn live23_channel_viewed_is_not_mark_unread(){
+        let parse_event=|kind:&str|parse(&serde_json::json!({"event":kind,"data":{"channel_id":"room"}}),"me").unwrap().unwrap();
+        assert!(matches!(parse_event("channel_viewed"),Event::Viewed(id) if id=="room"));
+        assert!(matches!(parse_event("post_unread"),Event::Reload));
+        assert!(matches!(parse_event("channel_member_updated"),Event::Reload));
     }
     #[test]
     fn created_channel_refreshes_only_the_target_account() {

@@ -1420,8 +1420,8 @@ impl App {
                                                     format!(
                                                         "↳ {}    • {}    @ {}",
                                                         v.reply_count,
-                                                        v.unread_replies,
-                                                        v.unread_mentions
+                                                        c.thread_signals(v).regular,
+                                                        c.thread_signals(v).at
                                                     ),
                                                 );
                                             }

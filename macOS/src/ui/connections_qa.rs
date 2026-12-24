@@ -1039,6 +1039,105 @@ fn formatting22_preview() {
         CentralPanel::default().show(ctx, |ui| a.feed(ui));
     });
 }
+
+#[test]
+fn signals23_visual() {
+ let Some(dir)=std::env::var_os("MF_SHOT_DIR")else{return};
+ for (mode,width,light) in [(0,1090,false),(1,770,true),(2,1024,false),(3,560,true),(4,815,false),(5,540,false),(6,1090,false),(7,1090,false),(8,1090,false),(9,770,true),(10,1110,false),(11,430,true),(12,540,false),(13,650,true),(14,990,false),(15,695,false),(16,380,true),(17,570,false),(18,465,true),(19,540,true),(20,375,false),(21,940,false),(22,900,false),(23,800,true),(24,990,false),(25,990,false),(26,405,true),(27,375,false)] {
+ let ctx=Context::default();
+ let mut a=App::new(&ctx,false);
+ let c=&mut a.state.chat;
+ c.dm_scope="fixture".into();c.me.id="x".repeat(26);c.me.username="demo".into();c.online=true;c.team="z".repeat(26);
+ c.extra.crt=true;
+ let now=jiff::Timestamp::now().as_millisecond();
+ for(i,(name,kind,n,tag))in [("Бухгалтерия","O",21,1),("Коллеги","G",50,0),("Мария","D",3,0),("Никита","D",2,1),("Дайджест","P",5,0)].into_iter().enumerate(){
+ let id=char::from(b'a'+i as u8).to_string().repeat(26);let uid=char::from(b'k'+i as u8).to_string().repeat(26);
+ let u=User{id:uid.clone(),username:format!("demo{i}"),first_name:if kind=="D"{name}else{"Алексей"}.into(),..Default::default()};
+ c.users.insert(uid.clone(),u.clone());
+ let at=now-i as i64*85000;
+ c.channels.push(Channel{id:id.clone(),name:format!("{}__{}",c.me.id,uid),display_name:name.into(),kind:kind.into(),last_post_at:at,last_root_post_at:at,total_msg_count:n,total_msg_count_root:n,team_id:c.team.clone(),..Default::default()});
+ c.members.insert(id.clone(),Membership{channel_id:id.clone(),mention_count:if kind=="D"{n}else{tag},notify_props:if i==4{serde_json::json!({"mark_unread":"mention"})}else{Default::default()},..Default::default()});
+ let p=Post{id:char::from(b'p'+i as u8).to_string().repeat(26),channel_id:id.clone(),user_id:uid.clone(),message:["@demo Уточните дату встречи","Готовы к обсуждению","Доброе утро!","@demo Спасибо","Итоги недели"][i].into(),create_at:at,..Default::default()};
+ c.track_signal(&p);c.extra.snippets.insert(id.clone(),p.clone());
+ if i==0{c.current=id.clone();c.feed.page(vec![p.clone()]);}
+ if matches!(mode,2|3|10|11|14|15|16){
+ let last=Post{id:format!("reply{i}"),channel_id:id.clone(),root_id:p.id.clone(),user_id:uid,message:if tag>0{"@demo Посмотрите, пожалуйста"}else{"Обновил план на завтра"}.into(),create_at:at+10,..Default::default()};
+ c.track_signal(&last);c.desk.previews.insert(p.id.clone(),Some(last));
+ c.extra.tracked.push(matterflow::model::Thread{id:p.id.clone(),last_viewed_at:0,last_reply_at:at+10,participants:Some(vec![u]),unread_mentions:tag,unread_replies:n,reply_count:n+2,post:Some(p)});
+ }
+ }
+ c.extra.categories.push(matterflow::model::Category{id:"work".into(),kind:"custom".into(),display_name:"Работа".into(),channel_ids:vec!["a".repeat(26),"b".repeat(26)],..Default::default()});
+ if matches!(mode,2|3|10|11|14|15|16){c.desk.page=Shelf::Discussion;}
+if matches!(mode,10|11|14|15|16) {
+ let mut p=c.extra.tracked[0].post.clone().unwrap();
+ p.message="Обновили макет главной страницы.\n\nПосмотрите, пожалуйста, как теперь выглядят карточки проектов на разных экранах. Все замечания можно оставить здесь.".into();
+ if mode==15{p.message=p.message.repeat(7);}
+ if mode==16{p.message.push_str("\nЕщё одна строка в конце.");}
+ p.metadata=Some(Metadata{
+ files:Some(vec![FileInfo{id:"f".repeat(26),name:"Макет страницы.pdf".into(),size:135000,..Default::default()}]),
+ reactions:Some(["fire","heart","thumbsup","smile"].into_iter().map(|name|Reaction{user_id:p.user_id.clone(),post_id:p.id.clone(),emoji_name:name.into()}).collect()),
+ ..Default::default()});
+ c.extra.tracked[0].post=Some(p.clone());c.panel=Panel::Thread(p.id.clone());
+ c.thread_ui.full_root=mode==14;
+ c.results=vec![p.clone()];
+ for i in 1..=4 {c.results.push(Post{id:format!("r{i}"),user_id:if i%2==0{c.me.id.clone()}else{"m".repeat(26)},root_id:p.id.clone(),channel_id:p.channel_id.clone(),message:["","Проверю на ноутбуке.","Спасибо!","Отступы выглядят хорошо.","Тогда оставляем этот вариант."][i].into(),create_at:now+60000*i as i64,..Default::default()});}
+}
+if mode==12 {a.dock.cfg.transliterate=true;a.state.chat.panel=Panel::Settings;a.settings_page=15;a.state.chat.extra.cfg=serde_json::json!({"ShowFullName":true});}
+ if matches!(mode,17|18){
+ a.dock.cfg.transliterate=true;
+ a.state.chat.panel=Panel::Closed;
+ a.qa_setup_start(&ctx);
+}
+let prefs=a.desktop.folders().entry(format!("{}-{}-{}",a.state.slot,a.state.chat.dm_scope,a.state.chat.team)).or_default();
+ prefs.apply_flags([mode!=6,true,true,false,false]);
+if mode==8 {prefs.show_folder("unread",false);}
+if mode==9 {prefs.show_folder("unread",false);prefs.resolve_inbox(Some(false));}
+if mode==6{prefs.skip_new.insert("b".repeat(26));}
+if mode==21{
+ prefs.qa_work();
+ a.state.chat.extra.categories.push(matterflow::model::Category{id:"stars".into(),kind:"favorites".into(),..Default::default()});
+}
+if matches!(mode,22|23){
+ a.dock.cfg.avatars=true;
+ a.dock.cfg.compact_rows=mode==23;
+ for (i,key) in ["m","n"].into_iter().enumerate(){a.state.chat.extra.presence.insert(key.repeat(26),if i==0{"online"}else{"away"}.into());}
+}
+if matches!(mode,7|21|24|25|26|27){a.state.isolated=true;ctx.data_mut(|d|d.insert_temp(Id::new("qa_name"),a.state.chat.channels[0].name.clone()));}
+ capture(&ctx,&dir,format!("signals-{mode}.png"),width,light,|ctx|{
+ if matches!(mode,24..=27) {
+    if mode>=26 { a.state.chat.panel=Panel::Settings; a.settings_page=6; }
+    else { a.workspace(ctx); }
+    a.preferences(ctx);
+}
+else if mode==4{egui::CentralPanel::default().show(ctx,|ui|{
+ ui.set_max_width(580.);
+ a.desktop.alert_settings(ui,a.lang,&mut a.dock.cfg,&a.dock.webs,true,false);
+    a.desktop.alert_reset(ui,a.lang,&mut a.dock.cfg);
+});}
+else if matches!(mode,5|19|20){
+ let key=if mode==20{"e"}else{"a"}.repeat(26);
+ super::super::choices::qa_alert_sheet(ctx,&a.state.chat,&key,mode==19);
+ a.choice_sheet(ctx);
+}
+else if matches!(mode,2|3|10|11|14|15|16){a.discussions(ctx)}
+else if mode==12{a.preferences(ctx)}
+else if matches!(mode,17|18){a.first_chat(ctx)}
+else if mode==13{egui::CentralPanel::default().show(ctx,|ui|{
+ ui.set_width(520.);ui.heading("Dock и строка меню");
+ super::super::notify::mac_badges(ui,a.lang,&mut a.dock.cfg.signals);
+ });}
+else{
+    if mode==7 && ctx.cumulative_frame_nr()>=10 {
+        let m=a.state.chat.members.get_mut(&"a".repeat(26)).unwrap();
+        m.mention_count=0;m.msg_count=21;m.msg_count_root=21;
+    }
+    a.workspace(ctx)
+}
+});
+if mode>=25 { assert!(matches!(a.state.chat.panel,Panel::Settings));assert_eq!(a.settings_page,6); }
+}
+}
+
 fn capture(
     ctx: &Context,
     folder: &std::ffi::OsStr,
@@ -1050,19 +1149,47 @@ fn capture(
     use eframe::egui::{ImageData, epaint::Primitive};
     let mut tex = std::collections::HashMap::<TextureId, ColorImage>::new();
     let mut repeat = std::collections::HashSet::new();
+    // Exercise the minimum macOS window and detached discussions without changing the app.
+    let (width, height) = match std::env::var("MF_QA_SIZE").as_deref() {
+        Ok("minimum") => (700, 510),
+        Ok("thread") => (340, 410),
+        Ok("large") => (1440, 900),
+        _ => (width, 715),
+    };
     let menu = filename.starts_with("update-");
     let scroll=filename=="scroll22";
     let loading=filename=="loading22";
     let aa=filename=="aa22";
     let motion=filename=="motion22" || scroll || loading || aa;
-    let frames = if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
+    let retained=filename=="signals-7.png";
+let pins=filename=="signals-21.png";
+    let alerts=match filename.as_str() {"signals-24.png"=>1,"signals-25.png"=>2,"signals-26.png"=>3,"signals-27.png"=>4,_=>0};
+let frames = if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
     for i in 0..frames {
         let hover = filename.starts_with("ticks-");
         let at = ctx.data(|d| d.get_temp::<Rect>(Id::new("qa_read_mark")));
         let out = ctx.run(
             RawInput {
-                time: (hover || menu || motion).then_some(i as f64 * if motion {1./30.} else if menu {0.05} else {1.0}),
-                events: if scroll {
+                time: (hover || menu || motion || alerts>0).then_some(i as f64 * if motion {1./30.} else if menu || alerts>0 {0.05} else {1.0}),
+                events: if alerts>0{
+    let intent = if alerts>=3 {
+        Some((4, Id::new(("qa_notification",if alerts==3{"folders"}else{"events"})),PointerButton::Primary))
+    }else if i<9 {
+        Some((4, Id::new("qa_unread"),PointerButton::Secondary))
+    }else if alerts==2 { Some((10, Id::new("qa_folder_alerts"),PointerButton::Primary)) }else{None};
+    if let Some((n,id,button))=intent && (i==n || i==n+1){
+        let pos=ctx.data(|d| d.get_temp::<Rect>(id)).expect("Missing settings shortcut").center();
+        vec![Event::PointerMoved(pos),Event::PointerButton{pos,button,pressed:i==n,modifiers:Default::default()}]
+    }else{vec![Event::PointerGone]}
+}else if pins && matches!(i,4|5){
+                let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new("qa_channel"))).unwrap().center();
+                vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Secondary,pressed:i==4,modifiers:Default::default()}]
+            }else if retained {
+[(3,"qa_unread"),(7,"qa_channel")].into_iter().find(|(n,_)|i==*n||i==n+1).map(|(n,key)|{
+let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new(key))).expect(key).center();
+vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,pressed:i==n,modifiers:Default::default()}]
+}).unwrap_or_else(||vec![Event::PointerGone])
+} else if scroll {
                 [(12,"qa_missed"),(40,"qa_latest"),(68,"qa_mention"),(125,"qa_unread"),(148,"qa_all"),(171,"qa_channel"),(196,"qa_channel"),(221,"qa_channel")].into_iter().find(|(n,_)|i==*n||i==n+1).map(|(n,key)|{
                     let pos=ctx.data(|d|d.get_temp::<Rect>(Id::new(key))).expect(key).center();
                     vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Primary,pressed:i==n,modifiers:Default::default()}]
@@ -1085,7 +1212,7 @@ fn capture(
                     at.filter(|_| hover && i == 1)
                         .map_or_else(Vec::new, |r| vec![Event::PointerMoved(r.center())])
                 },
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 715.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32))),
                 ..Default::default()
             },
             |ctx| {
@@ -1117,7 +1244,7 @@ fn capture(
         if !motion && i != frames - 1 {
             continue;
         }
-        let mut img = image::RgbImage::new(width, 715);
+        let mut img = image::RgbImage::new(width, height);
         for p in ctx.tessellate(out.shapes, 1.) {
             let Primitive::Mesh(m) = p.primitive else {
                 continue;
@@ -1136,7 +1263,7 @@ fn capture(
                 let r = Rect::from_two_pos(a.pos, b.pos)
                     .union(Rect::from_min_max(c.pos, c.pos))
                     .intersect(p.clip_rect)
-                    .intersect(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, 715.)));
+                    .intersect(Rect::from_min_size(Pos2::ZERO, vec2(width as f32, height as f32)));
                 for y in r.min.y as u32..r.max.y.ceil() as u32 {
                     for x in r.min.x as u32..r.max.x.ceil() as u32 {
                         let z = pos2(x as f32 + 0.5, y as f32 + 0.5) - a.pos;

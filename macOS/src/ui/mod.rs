@@ -46,6 +46,7 @@ mod media;
 mod motion;
 mod travel;
 mod nav;
+mod notify;
 mod panel;
 #[cfg_attr(target_os="macos",path="mac/paste.rs")]
 mod paste;
@@ -565,7 +566,7 @@ impl App {
             self.dock.cfg.names,
             self.dock.cfg.transliterate,
         );
-        display_names_with_force((mode, local, full), self.dock.cfg.force_transliteration);
+        set_name_rules((mode, local, full),self.dock.cfg.rules_for_display());
         if !self.state.paused {
             self.media.poll(ctx, &self.state);
         }

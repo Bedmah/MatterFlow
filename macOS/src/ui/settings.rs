@@ -1,39 +1,5 @@
 use super::*;
 
-fn local_names(ui: &mut Ui, cfg: &mut services::Prefs, l: Lang) {
-    kit::toggle(ui, &mut cfg.transliterate,
-        l.t("Показывать русские ФИО кириллицей", "Show Russian names in Cyrillic"));
-    ui.label(small(l.t(
-        "Обработка на устройстве. В обоих режимах возможны ошибки. Оригинал можно сверить в профиле.",
-        "Processed locally. Both modes can make spelling mistakes. Check the original in the profile.")));
-    if cfg.transliterate {
-        kit::toggle(ui, &mut cfg.force_transliteration,
-            l.t("Принудительная транслитерация", "Force transliteration"));
-        ui.label(small(l.t(
-            "Незнакомые имена тоже записываются кириллицей. Риск ошибок выше.",
-            "Unrecognized names also appear in Cyrillic. Errors are more likely.")));
-        if cfg.force_transliteration && cfg.names != 1 {
-            ui.label(small(l.t("Для всех доступных ФИО выберите «Имя и фамилия».",
-                "Select Full name to apply this to all visible names.")));
-        }
-        ui.collapsing(l.t("Проверить написание", "Preview a name"), |ui| {
-            let id = ui.id().with("name-preview");
-            let mut input = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-            if ui.add(TextEdit::singleline(&mut input).hint_text("Alexey Petrov")
-                .char_limit(180).desired_width(ui.available_width())).changed() {
-                ui.data_mut(|d| d.insert_temp(id, input.clone()));
-            }
-            if input.trim().is_empty() {
-                ui.label(small(l.t("Введите имя и фамилию латиницей", "Enter a full name in Latin letters")));
-            } else if let Some(name) = localized_name(&input, "", cfg.force_transliteration) {
-                ui.label(title(name, 15.));
-            } else {
-                ui.label(small(l.t("Останется исходное написание", "The original spelling will be kept")));
-            }
-        });
-    }
-}
-
 fn event_labels(l:Lang)->[&'static str;3]{
     [l.t("Показывать все","Show all"),l.t("Скрыть изменения состава","Hide membership changes"),l.t("Скрыть все","Hide all")]
 }
@@ -208,14 +174,144 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
             "Zoom photos with the mouse wheel",
         ),
         t(
-            "Без Ctrl. Для перелистывания используйте стрелки",
-            "Without Ctrl. Use the arrow keys to browse",
+            "Без ⌘. Для перелистывания используйте стрелки",
+            "Without ⌘. Use the arrow keys to browse",
         ),
         &mut cfg.wheel_zoom,
     );
     sample(ui, l, cfg.classic, flat, cfg.link_cards);
 }
 use services::Page;
+#[derive(Clone,Copy)]
+struct NameOptions {
+    rules: matterflow::model::NameRules,
+    transliterate: bool,
+    names: u8,
+}
+impl NameOptions {
+    fn from_cfg(cfg:&services::Prefs)->Self {
+        Self{rules:cfg.rules_for_display(),transliterate:cfg.transliterate,names:cfg.names}
+    }
+    fn save(self,cfg:&mut services::Prefs){
+
+        cfg.name_rules=self.rules;
+        cfg.transliterate=self.transliterate;
+        cfg.names=self.names;
+    }
+}
+fn reorder_sources(order:&mut [u8;3],from:usize,to:usize) {
+    if to>from{order[from..=to].rotate_left(1)}
+    else if from>to{order[to..=from].rotate_right(1)}
+}
+fn name_sources(ui:&mut Ui,cfg:&mut NameOptions,l:Lang,_active:bool,restricted:bool,quick:bool){
+    let t=|a,b|l.t(a,b);
+    let mut rules=cfg.rules;
+    ui.label(small(if quick{t("Перетащите выше источник, который хотите использовать первым.","Drag the preferred source to the top.")}
+        else{t("Перетащите нужный источник выше. Ручное имя всегда в приоритете.","Drag to reorder sources. A manual name takes priority.")}));
+    if restricted{ui.label(small(t("Отображение имён ограничено настройками сервера.","Name display is restricted by the server.")));}
+    ui.add_space(3.);
+    let height=if quick{45.}else{50.};
+    let pitch=height+4.;
+    let (area,_)=ui.allocate_exact_size(vec2(ui.available_width(),pitch*3.-4.),Sense::hover());
+    #[cfg(test)]
+    ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_source_area"),area));
+    let row=|i:usize| Rect::from_min_size(area.min+vec2(0.,pitch*i as f32),vec2(area.width(),height));
+    let arrows=area.width()>=354.;
+    let mut order=rules.order;
+    let mut held=None;
+    let mut move_to=None;
+    let pointer=ui.input(|i|i.pointer.interact_pos());
+    let escape=ui.ctx().dragged_id().or_else(||ui.ctx().drag_stopped_id()).is_some_and(|id|order.iter().any(|key|id==ui.id().with(("name-source",*key)))) &&
+        ui.input_mut(|i|i.consume_key(Modifiers::NONE,Key::Escape));
+    if escape{ui.ctx().stop_dragging();}
+    for (i,key) in rules.order.into_iter().enumerate(){
+        let mut hit=row(i);
+        hit.max.x-=if arrows{116.}else{56.};
+        let drag=ui.interact(hit,ui.id().with(("name-source",key)),Sense::drag()).on_hover_cursor(CursorIcon::Grab);
+        if !escape && (drag.dragged_by(PointerButton::Primary)||drag.drag_stopped_by(PointerButton::Primary)) && let Some(p)=pointer {
+            let from=ui.input(|i|i.pointer.press_origin()).unwrap_or(p);
+            let center=(row(i).center().y+p.y-from.y).clamp(row(0).center().y,row(2).center().y);
+            let target=(((p.y-area.top())/pitch).floor() as usize).min(2);
+            if drag.drag_stopped_by(PointerButton::Primary){
+                if area.expand(10.).contains(p){move_to=Some((i,target));}
+            }else{
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                reorder_sources(&mut order,i,target);
+                held=Some((key,center));
+                ui.painter().rect_filled(row(target),9,acc_color().gamma_multiply(0.13));
+                ui.painter().rect_stroke(row(target),9,Stroke::new(1_f32,acc_color()),StrokeKind::Inside);
+            }
+        }
+    }
+    let mut indices=[0,1,2];
+    if let Some((key,_))=held{indices.sort_by_key(|i|order[*i]==key);}
+    for i in indices{
+        let key=order[i];
+        let (label,hint,on)=match key {
+            0=>("Active Directory",t("В разработке","In development"),false),
+            1=>(t("Локальная кириллица","Local Cyrillic"),t("На устройстве, без AD","On device, no AD"),cfg.transliterate),
+            _=>("Mattermost",t("Исходное имя","Original name"),true)
+        };
+        let mut r=row(i);
+        let lifting=held.filter(|(k,_)|*k==key);
+        if let Some((_,y))=lifting{
+            r=r.translate(vec2(0.,y-r.center().y));
+            ui.painter().rect_filled(r.translate(vec2(0.,3.)),10,Color32::from_black_alpha(42));
+        }
+        let hot=held.is_none()&&ui.rect_contains_pointer(r);
+        ui.painter().rect_filled(r,10,if lifting.is_some(){selected_color()}else if hot{motion::mix(field_color(),acc_color(),0.08)}else{field_color()});
+        let left=r.left_center();
+        let ink=if on{txt_color()}else{dim_color()};
+        for x in [12.,17.]{for y in [-5.,0.,5.]{ui.painter().circle_filled(left+vec2(x,y),1.25,dim_color());}}
+        let right=r.right_center();
+        let w=(r.width()-if arrows{151.}else{93.}).max(22.);
+        truncated(ui,left+vec2(32.,-9.),label,semibold(14.),ink,w);
+        truncated(ui,left+vec2(32.,10.),hint,font(12.),dim_color(),w);
+        if arrows && held.is_none(){
+            for (x,delta,icon,desc) in [(96.,-1isize,"chevron-up",t("Выше","Up")),(68.,1,"chevron-down",t("Ниже","Down"))] {
+                let at=right-vec2(x,0.);
+                let j=i as isize+delta;
+                if (0..3).contains(&j){
+                    let b=ui.interact(Rect::from_center_size(at,vec2(27.,36.)),ui.id().with(("prio",key,delta)),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    if b.hovered(){ui.painter().rect_filled(b.rect,8,selected_color());}
+                    mark(ui,at,icon,16.,if b.hovered(){acc_color()}else{dim_color()});
+                    if b.on_hover_text(desc).clicked(){move_to=Some((i,j as usize));}
+                }
+            }
+        }
+        if key==2{mark(ui,right-vec2(29.,0.),"check",16.,acc_color());}
+        else {
+            let mut u=ui.new_child(UiBuilder::new().id_salt(("source",key)).max_rect(Rect::from_center_size(right-vec2(29.,0.),vec2(38.,32.))).layout(Layout::left_to_right(Align::Center)));
+            if key==0{u.disable();}
+            if kit::switch(&mut u,on).clicked() && key==1 && held.is_none(){cfg.transliterate=!on}
+        }
+    }
+    if let Some((from,to))=move_to{reorder_sources(&mut rules.order,from,to);ui.ctx().request_repaint();}
+    if rules.order[0]==2{ui.label(small(t("При наличии имени в Mattermost замена не потребуется.","A Mattermost name will be used whenever present.")));}
+    if cfg.transliterate {
+        ui.label(small(if rules.force{t("Незнакомые имена тоже преобразуются. Возможны ошибки.","Includes unfamiliar names. Spelling may be incorrect. Check the original in the profile.")}
+        else{t("Возможны ошибки. Оригинал доступен в профиле.","Spelling may differ. Check the original in the profile.")}));
+        if !quick {ui.collapsing(t("Проверить написание","Try a name"),|ui|{
+            kit::toggle(ui,&mut rules.force,t("Преобразовывать и незнакомые имена","Also convert unfamiliar names"));
+            let id=ui.id().with("local-preview");
+            let mut input=ui.ctx().data(|d|d.get_temp::<String>(id)).unwrap_or_else(||"Alexey Petrov".into());
+            if ui.add(TextEdit::singleline(&mut input).char_limit(120).desired_width(f32::INFINITY)).changed(){
+                ui.ctx().data_mut(|d|d.insert_temp(id,input.clone()));
+            }
+            ui.label(title(localized_name(&input,"",rules.force).unwrap_or(input),15.));
+        });}
+    }
+    cfg.rules=rules;
+    let labels=[t("Согласно Mattermost","Server default"),t("Имя и фамилия","Full name"),t("Никнейм","Nickname"),t("Логин","Username")];
+    ui.horizontal_wrapped(|ui|{
+        ui.label(small(t("Отображение","Display")));
+        egui::ComboBox::from_id_salt("mm-name-style").selected_text(labels[cfg.names.min(3) as usize]).show_ui(ui,|ui|{
+            for (i,label) in labels.into_iter().enumerate(){ui.selectable_value(&mut cfg.names,i as u8,label);}
+        });
+    });
+    if cfg.names==3 || cfg.names==2{ui.label(small(t("Выбранный логин или никнейм заменяет ФИО.","The selected username or nickname overrides full names.")));}
+}
+
 include!("guide.rs");
 pub(super) struct Setup {
     stamp: Option<String>,
@@ -225,6 +321,8 @@ pub(super) struct Setup {
     resume: Option<Page>,
 }
 struct Guide {
+    language:Lang,
+    employee_names:NameOptions,
     intro: Intro,
     skipped:[bool;5],
     integration:usize,
@@ -250,6 +348,7 @@ struct Guide {
     flat: bool,
     quotes: bool,
     flags: [bool; 5],
+    transfer_counts: bool,
     hide: bool,
     level: u8,
     sound: bool,
@@ -297,6 +396,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         Guide {
+            language:self.lang,employee_names:NameOptions::from_cfg(cfg),
             intro:Intro::Full,skipped:[false;5],integration:0,dismissed:[false;2],
             animations:cfg.animations,wheel:cfg.wheel_zoom,joins:cfg.hide_joins,hide_events:cfg.hide_events,ctrl:cfg.ctrl_enter,
             spell:cfg.spell,quick:!cfg.hide_quick,recent:pref.mode("all")=="recent",standard:false,
@@ -304,7 +404,7 @@ impl App {
             identity,
             scope,
             manual,
-            step: if folders_only{2}else{0},
+            step: if folders_only{2}else{4},
             folders_only,
             light: self.light,graphite:cfg.graphite,graphite_tone:cfg.graphite_tone,
             compact: cfg.strip == 2,
@@ -312,10 +412,16 @@ impl App {
             flat: v.filter(|v|!v.chat.dm_scope.is_empty()).map_or(cfg.flat_default,|v|cfg.inline_for(&v.chat.dm_scope)),
             quotes: cfg.link_cards,
             flags: pref.guide_flags(),
+            transfer_counts: !pref.no_inbox_badge,
             hide: pref.hide_filed,
             level: cfg.level(false),
             sound: self.desktop.setup_audio(),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn qa_setup_start(&mut self,ctx:&Context){
+        self.setup.request=true;
+        self.setup_start(ctx)
     }
     pub(super) fn setup_start(&mut self, ctx: &Context) {
         if self.setup.draft.is_some() || self.desktop.hidden || self.pending_uri.is_some() {
@@ -329,7 +435,8 @@ impl App {
             .as_ref()
             .is_some_and(|v| *v != cfg.setup_stamp);
         let manual = self.setup.request;
-        let upgrade=queued && self.setup.stamp.as_deref().is_some_and(|s|s.starts_with("update-"));
+        let upgrade=queued && self.setup.stamp.as_deref().is_some_and(|s|
+            s.starts_with("update-") || (s.starts_with("mac-") && cfg.setup_stamp.starts_with("mac-")));
         if upgrade && !manual && cfg.news_seen==env!("MF_VERSION"){
             self.dock.cfg.setup_stamp=self.setup.stamp.take().unwrap();
             self.desktop.persist(&self.dock.cfg);
@@ -466,8 +573,8 @@ impl App {
         }
         let web = g.page.web();
         let active = !web && !g.scope.is_empty();
-        if web {
-            g.step = 0;
+        if web && !matches!(g.step,0|4) {
+            g.step = 4;
             g.folders_only = false;
         }
         let res=kit::modal("first_chat").show(ctx,|ui|{
@@ -477,6 +584,7 @@ impl App {
             let tmp=self.guide_seed(page,g.manual,false);
             g.page=page;g.scope=tmp.scope;g.identity=tmp.identity;g.flags=tmp.flags;g.hide=tmp.hide;g.flat=tmp.flat;
             g.recent=tmp.recent;g.standard=false;
+            if g.page.web()!=web {g.step=4;g.skipped=[false;5];}
         }
         if !skip && !commit && !res.should_close() {
             self.setup.draft = Some(g);
@@ -484,7 +592,7 @@ impl App {
         }
         let apply = commit && !skip && !res.should_close();
         if let Some(stamp) = self.setup.stamp.take() {
-            if stamp.starts_with("update-"){self.dock.cfg.news_seen=env!("MF_VERSION").into();}
+            if g.intro==Intro::News || stamp.starts_with("update-"){self.dock.cfg.news_seen=env!("MF_VERSION").into();}
             self.dock.cfg.setup_stamp = stamp;
         }
         let step=|i:usize|apply && !g.skipped[i] && (!g.folders_only||i==2||i==3);
@@ -506,6 +614,7 @@ impl App {
             if step(2){
                 let pref=self.desktop.folders().entry(g.scope).or_default();
                 pref.apply_flags(g.flags);pref.hide_filed=g.hide;
+                if !g.flags[0]{pref.no_inbox_badge=!g.transfer_counts;}
                 if g.recent{pref.use_recent();}
             }
             if step(0)&&g.standard && let Some(s)=self.dock.controller(&self.state,g.page){
@@ -521,9 +630,15 @@ impl App {
         }
         if !web && step(1){cfg.link_cards=g.quotes;cfg.wheel_zoom=g.wheel;cfg.hide_joins=g.joins;cfg.hide_events=g.hide_events;cfg.ctrl_enter=g.ctrl;}
         if !web && step(2) && g.level!=cfg.level(false){cfg.preview_mode=Some(g.level);cfg.private=g.level>=2;}
-        if !web && step(4){cfg.spell=g.spell;cfg.hide_quick=!g.quick;}
+        if step(4){
+            self.lang=g.language;
+            if !web{
+                cfg.spell=g.spell;cfg.hide_quick=!g.quick;
+                g.employee_names.save(cfg);
+            }
+        }
         let sound=if !web && step(2){g.sound}else{self.desktop.setup_audio()};
-        self.desktop.finish_setup(&self.dock.cfg, self.light, sound);
+        self.desktop.finish_setup(&self.dock.cfg, self.light, sound,self.lang);
         let resume = self.setup.resume.take();
         if let Some(p) = if apply
             && (resume.is_some() || g.page != self.dock.page)
@@ -583,14 +698,14 @@ impl App {
         let mut services = false;
         let groups=[
  ("folder-open",t("Папки и навигация","Folders and navigation"),t("Список чатов и фильтры","Chat list and filters")),
- ("users-round",t("Имена и сотрудники","People and names"),t("ФИО, поиск и кэш","Names, search and cache")),
- ("panels-top-left",t("Интеграции","Integrations"),desktop_text!("Jira и Active Directory","Jira")),
+ ("users-round",t("Имена сотрудников","People and names"),t("ФИО, поиск и кэш","Names, search and cache")),
+ ("panels-top-left",t("Интеграции","Integrations"),t("Jira · AD в разработке","Jira · AD in development")),
  ("messages-square",t("Сообщения и переписки","Conversations"),t("Ответы, цитаты и фото","Replies, quotes and photos")),
  ("smile",t("Реакции","Reactions"),t("Избранное и частые","Favorites and history")),
  ("check",t("Орфография","Spelling"),t("Языки и личный словарь","Languages and personal dictionary"))];
         let jira_status=self.dock.jira.summary();
         let jira_link=self.dock.jira.for_user(s).is_some();
-        let ad_status=if s.ad.blocked{"Ограничено политикой"}else if s.ad.fail>0{"Нет связи"}else if s.ad.active()&&s.ad.last>0{"Подключено"}else if s.ad.active(){"Включено"}else{"Не подключено"};
+        let ad_status=t("В разработке","In development");
         let mut section=None;
         let cfg = &mut self.dock.cfg;
         let modal=kit::modal("preferences").show(ctx,|ui|{
@@ -682,13 +797,10 @@ qa_rect(ui,s,"qa_background",wall.rect);if wall.clicked(){self.wall.cancel();sel
     if kit::row(ui,"messages-square",t("Удобства","Convenience"),t("Ответы и вид чата","Replies and layout")).clicked(){self.settings_page=5;}
     ui.separator();
     event_setting(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
-    kit::toggle(ui,&mut cfg.ctrl_enter,t(desktop_text!("Отправлять по Ctrl+Enter","Отправлять по ⌘Enter"),desktop_text!("Send with Ctrl+Enter","Send with ⌘Enter")));
-    kit::section(ui,t("Отображение имён","Display names"));
-    for (i,v) in [t("Согласно Mattermost","Mattermost default"),t("Имя и фамилия","Full name"),t("Никнейм","Nickname"),t("Логин","Username")].iter().enumerate(){
-     if kit::choice(ui,cfg.names==i as u8,v).clicked(){cfg.names=i as u8;}}
-    local_names(ui, cfg, l);
-   }
-   5=>{
+    kit::toggle(ui,&mut cfg.ctrl_enter,t("Отправлять по ⌘Enter","Send with ⌘Enter"));
+    if kit::row(ui,"users-round",t("Имена сотрудников","People and names"),t("Источники и формат","Sources and display")).clicked(){self.settings_page=15;}
+}
+5=>{
 for(i,(icon,label,sub))in groups.iter().enumerate(){
  if i==3{ui.separator();}
  let (r,b)=kit::line(ui,61.);
@@ -733,20 +845,22 @@ if jira_link&&!cfg.classic_nav{
 }
    }
    15=>{
- if cfg!(windows) && kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
+ let ex=&s.chat.extra.cfg;
+ let restricted=ex.is_null() || ex["LockTeammateNameDisplay"]==true || ex["LockTeammateNameDisplay"]=="true" || ex["ShowFullName"]==false || ex["ShowFullName"]=="false";
+ let mut names=NameOptions::from_cfg(cfg);
+ name_sources(ui,&mut names,l,s.ad.active(),restricted,false);
+ names.save(cfg);
+ if kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
  if s.ad.active(){
+ ui.collapsing(t("Формат AD и кэш","Directory format and cache"),|ui|{
  ad::names(ui,&mut cfg.ad,l);ad::retention(ui,&mut cfg.ad,Some(&s.ad));
- if ui.add(button("Очистить кэш имён")).clicked(){s.ad.erase()}
- }else{
- #[cfg(windows)] ui.label(small("Для русских ФИО и поиска по каталогу подключите справочник Windows."));
+ if ui.add(button(t("Очистить кэш имён","Clear cached names"))).clicked(){s.ad.erase()}
+ });
  }
- kit::section(ui,"Отображение в Mattermost");
- for (i,v) in ["Согласно Mattermost","Имя и фамилия","Никнейм","Логин"].iter().enumerate(){if kit::choice(ui,cfg.names==i as u8,v).clicked(){cfg.names=i as u8;}}
- local_names(ui, cfg, l);
-   }
-   16=>{
+}
+16=>{
  if kit::row(ui,"panels-top-left","Jira",jira_status).clicked(){section=Some(6)}
- if cfg!(windows) && kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
+ if kit::row(ui,"users-round","Active Directory",ad_status).clicked(){section=Some(7)}
  if !cfg.jira.base.is_empty(){kit::setting(ui,"panels-top-left","Синхронизация Jira","Выключение приостановит обмен, сохранив подключение.",&mut cfg.jira.enabled);}
  super::jira::preferences(ui,cfg);
  if jira_link&&kit::row(ui,"folder-open","Настроить папку Jira","").clicked(){self.settings_page=14;}
@@ -754,7 +868,7 @@ if jira_link&&!cfg.classic_nav{
    17=>{
 chat_choices(ui,s,cfg,l);
 event_setting(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
-kit::toggle(ui,&mut cfg.ctrl_enter,t(desktop_text!("Отправлять по Ctrl+Enter","Отправлять по ⌘Enter"),desktop_text!("Send with Ctrl+Enter","Send with ⌘Enter")));
+kit::toggle(ui,&mut cfg.ctrl_enter,t(desktop_text!("Отправлять по ⌘Enter","Отправлять по ⌘Enter"),desktop_text!("Send with ⌘Enter","Send with ⌘Enter")));
    }
    18=>{
 let mut quick=!cfg.hide_quick;kit::toggle(ui,&mut quick,t("Быстрые реакции в меню сообщения","Quick reactions in the message menu"));cfg.hide_quick=!quick;
@@ -788,11 +902,13 @@ if ui.add_enabled(!q.history.is_empty()||!s.chat.extra.recent.is_empty(),button(
    6|9=>{
     self.desktop.alert_settings(ui,l,cfg,&self.dock.webs,s.chat.online,page==9);
     if page==6{
-    ui.collapsing(t("Какие сообщения присылает Mattermost","Mattermost delivery preferences"),|ui|{
+    super::notify::overrides(ui,l,&mut cfg.signals,&s.chat);
+    super::notify::group(ui,"delivery","bell",t("Доставка Mattermost","Mattermost delivery"),t("На сервере","On server"),|ui|{
     let mode=s.chat.me.notify_props["desktop"].as_str().unwrap_or("").to_owned();
     for (key,label) in [("all",t("Все сообщения","All messages")),("mention",t("Личные и упоминания","DMs and mentions")),("none",t("Выключены","Off"))]{
     if kit::choice(ui,mode==key,label).clicked() && mode!=key{s.command(Command::Notify(key.to_owned()))}
     }});
+    self.desktop.alert_reset(ui,l,cfg);
     }
    }
    7=>{
@@ -985,6 +1101,20 @@ fn guide_upgrade_only_once_and_preferences_preserved(){
     assert!(cfg.spell.enabled&&cfg.spell.ru&&cfg.spell.en&&!cfg.spell.tech&&!cfg.hide_quick&&!cfg.ad.enabled&&!cfg.jira.enabled);
 }
 #[test]
+fn mac_update_shows_new_settings_once() {
+    let ctx=Context::default();
+    let mut app=App::new(&ctx,false);
+    app.state.isolated=false;
+    app.dock.cfg.setup_stamp="mac-0.0.2".into();
+    app.setup.stamp=Some(format!("mac-{}",env!("MF_VERSION")));
+    app.setup_start(&ctx);
+    let g=app.setup.draft.take().unwrap();
+    assert!(g.intro==Intro::News && g.step==4);
+    app.dock.cfg.news_seen=env!("MF_VERSION").into();
+    app.setup_start(&ctx);
+    assert!(!app.initial_choices());
+}
+#[test]
 fn setup_only_on_interactive_install_and_reinstall() {
     let ctx = Context::default();
     let mut app = App::new(&ctx, false);
@@ -998,7 +1128,7 @@ fn setup_only_on_interactive_install_and_reinstall() {
     assert!(app.initial_choices());
     let draft = app.setup.draft.take().unwrap();
     assert!(draft.scope.is_empty());
-    assert_eq!(draft.step, 0);
+    assert_eq!(draft.step, 4);
     app.dock.cfg.setup_stamp = "install".into();
     app.setup_start(&ctx);
     assert!(!app.initial_choices());
@@ -1011,4 +1141,86 @@ fn setup_only_on_interactive_install_and_reinstall() {
     assert!(guide.classic);
     assert_eq!(guide.level, 2);
     app.state.isolated = true;
+}
+
+#[cfg(test)]
+mod priority_ui_tests {
+    use super::*;
+    fn frame(a:&mut App,ctx:&Context,events:Vec<Event>){
+        let _=ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(740.,840.))),events,..Default::default()},|ctx|a.first_chat(ctx));
+    }
+    fn button(pos:Pos2,pressed:bool)->Event{
+        Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Default::default()}
+    }
+    fn pos(ctx:&Context,key:&str)->Pos2{
+        ctx.data(|d|d.get_temp::<Rect>(Id::new(key)).unwrap().center())
+    }
+    fn start()->(App,Context){
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.qa_setup_start(&ctx);
+        for _ in 0..5{frame(&mut a,&ctx,vec![]);}
+        (a,ctx)
+    }
+    #[test]
+    fn names23_drag_first_to_last_and_cancel(){
+        for cancel in [false,true]{
+            let (mut a,ctx)=start();
+            let top=pos(&ctx,"qa_source_area")-vec2(130.,49.);
+            let bottom=top+vec2(0.,98.);
+            frame(&mut a,&ctx,vec![Event::PointerMoved(top),button(top,true)]);
+            for i in 1..=4{
+                frame(&mut a,&ctx,vec![Event::PointerMoved(top.lerp(bottom,i as f32/4.))]);
+            }
+            assert!(ctx.dragged_id().is_some());
+            if cancel{
+                frame(&mut a,&ctx,vec![Event::Key{key:Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);
+            }
+            frame(&mut a,&ctx,vec![button(bottom,false)]);
+            let draft=a.setup.draft.as_ref().unwrap_or_else(||panic!("guide closed during drag cancel={cancel}"));
+            assert_eq!(draft.employee_names.rules.order,if cancel{[0,1,2]}else{[1,2,0]});
+            assert_eq!(a.dock.cfg.name_rules.order,[0,1,2]);
+        }
+    }
+    #[test]
+    fn names23_skip_keeps_language_and_priority(){
+        let (mut a,ctx)=start();
+        let g=a.setup.draft.as_mut().unwrap();
+        g.language=Lang(true);
+        g.employee_names.rules.order=[2,1,0];
+        g.employee_names.transliterate=true;
+        g.skipped[4]=true;
+        g.step=3;
+        for _ in 0..5{frame(&mut a,&ctx,vec![]);}
+        let p=pos(&ctx,"qa_guide_next");
+        frame(&mut a,&ctx,vec![Event::PointerMoved(p),button(p,true)]);
+        frame(&mut a,&ctx,vec![button(p,false)]);
+        assert!(!a.lang.0 && !a.initial_choices() && !a.dock.cfg.transliterate);
+        assert_eq!(a.dock.cfg.name_rules.order,[0,1,2]);
+    }
+    #[test]
+    fn names23_click_through_and_restore_settings(){
+        let (mut a,ctx)=start();
+        assert_eq!(guide_order(true,false),[4,0]);
+        assert_eq!(guide_order(false,true),[2,3]);
+        let g=a.setup.draft.as_mut().unwrap();
+        g.language=Lang(true);
+        g.employee_names.rules.order=[1,2,0];
+        g.employee_names.transliterate=true;
+        for i in [4,0,1,2,3]{
+            assert_eq!(a.setup.draft.as_ref().unwrap().step,i);
+            for _ in 0..4{frame(&mut a,&ctx,vec![]);}
+            let p=pos(&ctx,"qa_guide_next");
+            frame(&mut a,&ctx,vec![Event::PointerMoved(p),button(p,true)]);
+            frame(&mut a,&ctx,vec![button(p,false)]);
+        }
+        assert!(a.lang.0 && !a.initial_choices());
+        let saved=serde_json::to_string(&a.dock.cfg).unwrap();
+        let prefs:services::Prefs=serde_json::from_str(&saved).unwrap();
+        assert_eq!(prefs.rules_for_display().order,[1,2,0]);
+        assert!(prefs.transliterate&&prefs.rules_for_display().force);
+        let old:services::Prefs=serde_json::from_str(r#"{"name_rules":{"order":[2,0,1],"force":false}}"#).unwrap();
+        assert!(old.rules_for_display().force);
+        assert_eq!(old.rules_for_display().order,[2,0,1]);
+    }
 }

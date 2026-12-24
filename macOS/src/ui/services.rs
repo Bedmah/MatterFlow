@@ -26,6 +26,7 @@ impl Page {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
+    pub signals: crate::controller::alerts::Config,
     pub ad:matterflow::directory::Settings,
     pub ad_seen:HashSet<String>,
     pub hide_jira_tab:bool,pub mute_jira:bool,
@@ -71,7 +72,7 @@ pub struct Prefs {
     pub names: u8,
     names_chosen: bool,
     pub transliterate: bool,
-    pub force_transliteration: bool,
+    #[serde(default)] pub name_rules: matterflow::model::NameRules,
     pub classic: bool,
     pub classic_nav: bool,
     pub narrow_folders: bool,
@@ -110,6 +111,9 @@ pub struct Prefs {
     m_max: bool,
 }
 impl Prefs {
+    pub fn rules_for_display(&self)->matterflow::model::NameRules{
+        matterflow::model::NameRules{directory:false,..self.name_rules.valid()}
+    }
     pub(crate) fn sync_quick(&mut self, s: &mut Controller) {
         s.chat.hide_quick=self.hide_quick;
         let q = &mut s.chat.quick;
@@ -157,7 +161,7 @@ impl Default for Prefs {
             channel_notice: HashMap::new(),
             animations: true,
             jira: Default::default(),
-            jira_resume: Default::default(),ad:Default::default(),ad_seen:Default::default(),hide_jira_tab:false,mute_jira:false,hide_jira_badges:false,hide_jira_cards:false,
+            signals:Default::default(),jira_resume: Default::default(),ad:Default::default(),ad_seen:Default::default(),hide_jira_tab:false,mute_jira:false,hide_jira_badges:false,hide_jira_cards:false,
             deferred_folders: false,
             setup_skip: false,
             link_cards: true,
@@ -173,7 +177,7 @@ impl Default for Prefs {
             names: 1,
             names_chosen: false,
             transliterate: false,
-            force_transliteration: false,
+            name_rules: Default::default(),
             classic: false,
             classic_nav: false,
             narrow_folders: false,
@@ -882,8 +886,7 @@ let account=t("Аккаунты","Accounts");
     let items=[
     (0,account,"Mattermost · eXpress","message-circle","qa_accounts"),
     (6,"Jira",status,"","qa_connect_jira"),
-    #[cfg(windows)]
-    (7,if compact{"AD"}else{"Active Directory"},ad,"users-round","qa_connect_ad"),
+    (7,if compact{"AD"}else{"Active Directory"},t("В разработке","In development"),"users-round","qa_connect_ad"),
     (2,t("Общие","General"),"","settings-2","qa_general"),
     (3,t("Уведомления","Notifications"),"","bell","qa_notifications"),
     (4,t("О приложении","About"),"","circle-help","qa_service_about"),
@@ -949,7 +952,7 @@ fn connections_navigation_and_form_geometry(){
         };
         let rect=|name:&'static str|ctx.data(|d|d.get_temp::<Rect>(Id::new(name))).unwrap_or_else(||panic!("missing {name}"));
         for _ in 0..3{draw(&mut a,vec![])}
-        for (k,i) in [("qa_connect_jira",6),#[cfg(windows)] ("qa_connect_ad",7),("qa_accounts",0),("qa_general",2),("qa_notifications",3),("qa_service_about",4),("qa_connect_jira",6),("qa_accounts",0),("qa_ex_settings",1)]{
+        for (k,i) in [("qa_connect_jira",6),("qa_connect_ad",7),("qa_accounts",0),("qa_general",2),("qa_notifications",3),("qa_service_about",4),("qa_connect_jira",6),("qa_accounts",0),("qa_ex_settings",1)]{
             let r=rect(k);
             assert!(r.left()>=0.&&r.right()<=width+1.,"{width} {k} {r:?}");
             let pos=r.center();
@@ -973,10 +976,9 @@ fn connections_navigation_and_form_geometry(){
             }
             assert!(enabled(),"incomplete input at {width}");
         }else if i==7{
-            let pos=rect("qa_ad_enable").center();
-            for pressed in [true,false]{draw(&mut a,vec![Event::PointerMoved(pos),Event::PointerButton{pos,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE}]);}
-            assert!(a.dock.cfg.ad.enabled && a.state.ad.check);
-            assert_eq!(a.dock.cfg.ad.scope,"fixture");
+            assert!(!a.dock.cfg.ad.enabled && !a.state.ad.check);
+            assert!(ctx.data(|v|v.get_temp::<Rect>(Id::new("qa_ad_enable"))).is_none());
+            assert!(!a.dock.cfg.rules_for_display().directory);
             draw(&mut a,vec![]);
             }
         }
@@ -2263,7 +2265,8 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                         s.chat.online,
                         false,
                     );
-                    ui.collapsing(t("Экран блокировки", "Lock screen"), |ui| {
+                    super::notify::overrides(ui,language,&mut d.cfg.signals,&s.chat);
+ super::notify::group(ui,"locked","lock",t("Экран блокировки", "Lock screen"),"",|ui| {
                         self.desktop.alert_settings(
                             ui,
                             language,
@@ -2273,6 +2276,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
                             true,
                         );
                     });
+                    self.desktop.alert_reset(ui,language,&mut d.cfg);
                 });
             }
 
@@ -2493,7 +2497,7 @@ mod tests {
         cfg.classic = true;
         cfg.text_size = 19;
         cfg.transliterate = true;
-        cfg.force_transliteration = true;
+        cfg.name_rules.force = true;
         let again = Services::new(
             serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
             true,
@@ -2504,9 +2508,9 @@ mod tests {
         assert!(!again.cfg.chat_setup.contains("scope_b") && !again.cfg.link_cards);
         assert_eq!(again.cfg.list_width, 319.5);
         assert_eq!(again.cfg.text_size, 19);
-        assert!(again.cfg.classic && again.cfg.transliterate && again.cfg.force_transliteration);
+        assert!(again.cfg.classic && again.cfg.transliterate && again.cfg.name_rules.force);
         let blank: Prefs = serde_json::from_str("{}").unwrap();
-        assert!(!blank.force_transliteration);
+        assert!(blank.name_rules.force);
         let native = Services::new(blank, true);
         assert_eq!(native.page, Page::Mattermost);
         assert!(!native.webs[&Page::Express].active());

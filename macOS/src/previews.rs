@@ -341,7 +341,8 @@ impl Controller {
                             .insert(id, Instant::now() + Duration::from_secs(2));
                         continue;
                     }
-                    self.remember_preview(&p);
+                    self.chat.track_signal(&p);
+ self.remember_preview(&p);
                     profiles |= !self.chat.users.contains_key(&p.user_id);
                     self.chat.preview.sampled.insert(id, k);
                 }

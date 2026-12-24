@@ -1,5 +1,6 @@
 use super::services::{Page, Prefs, Services};
 use super::*;
+use crate::controller::alerts;
 use std::collections::VecDeque;
 use std::time::Instant;
 enum Target {
@@ -32,7 +33,16 @@ unsafe extern "C" {
     fn mf_commands(json: *const c_char, english: bool);
     fn mf_badge(n: i64, menu: i64);
     fn mf_locked() -> bool;
-    fn mf_notify(title: *const c_char, body: *const c_char, sound: i32, id: i32);
+    fn mf_presenting() -> bool;
+    fn mf_notify(
+        title: *const c_char,
+        body: *const c_char,
+        sound: i32,
+        id: i32,
+        pixels: *const u8,
+        width: usize,
+        height: usize,
+    );
     fn mf_dismiss(id: i32);
     fn mf_notice_state(id: i32) -> i32;
     fn mf_autorun(enable: bool) -> bool;
@@ -47,38 +57,34 @@ pub(super) fn policy_changed() -> bool {
 fn autorun(enable: bool) -> bool {
     unsafe { mf_autorun(enable) }
 }
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-enum MenuBadge {
-    #[default]
-    UnreadChats,
-    UnmutedMessages,
-    AllMessages,
-    Hidden,
+struct NotificationFace {
+    key: (Page, u64, String, String, i64),
+    rx: std::sync::mpsc::Receiver<Option<ColorImage>>,
+    photo: Option<ColorImage>,
+    pending: bool,
+    job: tokio::task::JoinHandle<()>,
 }
-impl Options {
-    fn menu_count(&self, s: &Controller) -> i64 {
-        let c = &s.chat;
-        match self.menu_badge {
-            MenuBadge::UnreadChats => {
-                let key = format!("{}-{}-{}", s.slot, c.dm_scope, c.team);
-                let prefs = self.folders.get(&key)
-                    .or_else(|| self.folders.get(&format!("{}-{}", c.me.id, c.team)));
-                super::nav::unread_chats(c, prefs)
-            }
-            MenuBadge::UnmutedMessages => c.channels.iter()
-                .map(|ch| c.unread_summary(ch))
-                .filter_map(|(n, _, muted)| (!muted).then_some(n))
-                .fold(0_i64, i64::saturating_add),
-            MenuBadge::AllMessages => Services::count(s),
-            MenuBadge::Hidden => 0,
-        }
+impl Drop for NotificationFace {
+    fn drop(&mut self) {
+        self.job.abort();
     }
 }
+fn sender_allowed(level: u8, locked: bool) -> bool {
+    level < 2 && !locked
+}
 
+fn badge_count(totals: &[i64; 6], mode: u8, web: i64) -> i64 {
+    let count = totals[mode.min(5) as usize];
+    match mode {
+        4 if count > 0 || web > 0 => -1,
+        0 | 1 => count.saturating_add(web),
+        _ => count,
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Options {
-    menu_badge: MenuBadge,
+    alert_schema: u8,
     silent_chats: std::collections::HashSet<String>,
     light: bool,
     en: bool,
@@ -99,34 +105,102 @@ struct Options {
 fn path() -> Option<PathBuf> {
     Some(matterflow::updates::local().ok()?.join("window.json"))
 }
+impl Options {
+    fn defaults_for(&mut self, cfg: &mut Prefs) {
+        self.alert_schema = 1;
+        self.quiet = false;
+        self.paused_until = 0;
+        self.sound = 0;
+        self.silent_chats.clear();
+        for f in self.folders.values_mut() {
+            f.skip_new.clear();
+            f.styles.clear();
+            f.no_inbox_badge = false;
+        }
+        cfg.signals = Default::default();
+        cfg.mm_notify = true;
+        cfg.mute_jira = false;
+        cfg.x_notify = true;
+        cfg.x_sound = 2;
+        for v in cfg.native.values_mut() {
+            v.notify = true
+        }
+        for v in &mut cfg.accounts {
+            v.notify = true;
+            v.sound = 2
+        }
+    }
+    fn migrate(mut self) -> Self {
+        if self.alert_schema < 1 {
+            let mut cfg = std::mem::take(&mut self.services);
+            self.defaults_for(&mut cfg);
+            self.services = cfg;
+        }
+        self
+    }
+}
+
 fn read() -> Options {
-    path()
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|v| serde_json::from_slice(&v).ok())
-        .unwrap_or_default()
+    let Some(data) = path().and_then(|p| std::fs::read(p).ok()) else {
+        return Options::default().migrate();
+    };
+    decode_options(&data)
+}
+fn decode_options(data: &[u8]) -> Options {
+    let mut opts = serde_json::from_slice::<Options>(data).unwrap_or_default();
+    if opts.alert_schema == 0
+        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&data)
+        && let Some(force) = json["services"]["force_transliteration"].as_bool()
+    {
+        opts.services.name_rules.force = force;
+    }
+    opts.migrate()
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DeliveryState { Waiting, Accepted, Delivered, Denied, Failed, Cancelled }
+enum DeliveryState {
+    Waiting,
+    Accepted,
+    Delivered,
+    Denied,
+    Failed,
+    Cancelled,
+}
 impl DeliveryState {
     fn from_native(value: i32) -> Self {
         match value {
-            0 => Self::Waiting, 1 => Self::Accepted, 2 => Self::Delivered,
-            -2 => Self::Denied, _ => Self::Failed,
+            0 => Self::Waiting,
+            1 => Self::Accepted,
+            2 => Self::Delivered,
+            -2 => Self::Denied,
+            _ => Self::Failed,
         }
     }
     fn label(self, l: Lang) -> &'static str {
         match self {
             Self::Waiting => l.t("Ждём ответа macOS…", "Waiting for macOS…"),
-            Self::Accepted => l.t("macOS приняла запрос. Доставка пока не подтверждена.", "macOS accepted the request. Delivery is unconfirmed."),
-            Self::Delivered => l.t("Доставлено в Центр уведомлений. Показ баннера зависит от настроек macOS.", "Delivered to Notification Center. Banners depend on macOS settings."),
-            Self::Denied => l.t("Разрешите уведомления в системных настройках macOS → Уведомления → MatterFlow.", "Allow notifications in System Settings → Notifications → MatterFlow."),
-            Self::Failed => l.t("Не удалось отправить уведомление в macOS.", "Could not submit the notification to macOS."),
+            Self::Accepted => l.t(
+                "macOS приняла запрос. Доставка пока не подтверждена.",
+                "macOS accepted the request. Delivery is unconfirmed.",
+            ),
+            Self::Delivered => l.t(
+                "Доставлено в Центр уведомлений. Показ баннера зависит от настроек macOS.",
+                "Delivered to Notification Center. Banners depend on macOS settings.",
+            ),
+            Self::Denied => l.t(
+                "Разрешите уведомления в системных настройках macOS → Уведомления → MatterFlow.",
+                "Allow notifications in System Settings → Notifications → MatterFlow.",
+            ),
+            Self::Failed => l.t(
+                "Не удалось отправить уведомление в macOS.",
+                "Could not submit the notification to macOS.",
+            ),
             Self::Cancelled => l.t("Проверка отменена.", "Test cancelled."),
         }
     }
 }
 
 pub(super) struct Desktop {
+    face: Option<NotificationFace>,
     enabled: bool,
     ready: bool,
     opts: Options,
@@ -161,6 +235,7 @@ impl Desktop {
             checkpoint: Instant::now(),
             previous: vec![],
             commands: vec![],
+            face: None,
             opts: if enabled { read() } else { Options::default() },
             hwnd: std::ptr::null_mut(),
             target: None,
@@ -208,7 +283,9 @@ impl Desktop {
             || old.ad_seen != cfg.ad_seen
             || old.names != cfg.names
             || old.transliterate != cfg.transliterate
-            || old.force_transliteration != cfg.force_transliteration
+            || old.name_rules.order != cfg.name_rules.order
+            || old.name_rules.force != cfg.name_rules.force
+            || old.signals != cfg.signals
             || old.jira != cfg.jira
             || old.animations != cfg.animations
             || old.interface_zoom != cfg.interface_zoom
@@ -255,7 +332,8 @@ impl Desktop {
     pub(super) fn setup_audio(&self) -> bool {
         self.opts.sound < 2
     }
-    pub(super) fn finish_setup(&mut self, cfg: &Prefs, light: bool, sound: bool) {
+    pub(super) fn finish_setup(&mut self, cfg: &Prefs, light: bool, sound: bool, lang: Lang) {
+        self.opts.en = lang.0;
         if sound != self.setup_audio() {
             self.opts.sound = if sound { 0 } else { 2 }
         }
@@ -393,32 +471,52 @@ impl Desktop {
             self.minimize(ctx)
         }
 
+        for state in std::iter::once(&mut *s).chain(dock.natives.values_mut().map(|n| &mut n.state))
+        {
+            if state.chat.signals != dock.cfg.signals {
+                state.chat.signals.clone_from(&dock.cfg.signals);
+            }
+        }
         let locked = unsafe { mf_locked() };
         matterflow::activity::block(1, locked);
         let level = dock.cfg.level(locked);
+        if self.face.as_ref().is_some_and(|face| {
+            !dock.cfg.signals.portraits
+                || !sender_allowed(level, locked)
+                || dock.controller(s, face.key.0).is_none_or(|owner| {
+                    owner.serial_session != face.key.1
+                        || owner.chat.dm_scope != face.key.2
+                        || owner.api.is_none()
+                })
+        }) {
+            self.face = None;
+            if matches!(self.target, Some(Target::Native(..))) {
+                self.dismiss_balloon();
+            }
+        }
         if level > self.level {
             self.dismiss_balloon()
         }
         self.level = level;
         ctx.request_repaint_after(Duration::from_millis(250));
         let t = |a, b| lang.t(a, b);
-        let mut menu_total = 0_i64;
+
         let mut menu = vec![(0, "MatterFlow".to_owned())];
         for (index, &page) in dock.cfg.order.iter().enumerate() {
             let count = if let Some(v) = dock.controller(s, page) {
                 if v.api.is_none() || v.paused {
                     continue;
                 }
-                self.opts.menu_count(v)
+                Services::count(v)
             } else if let Some(web) = dock.webs.get(&page) {
                 if !web.active() {
                     continue;
                 }
-                if self.opts.menu_badge == MenuBadge::AllMessages { web.unread.unwrap_or_default() as i64 } else { 0 }
+                web.unread.unwrap_or_default() as i64
             } else {
                 continue;
             };
-            menu_total = menu_total.saturating_add(count);
+
             let mut label = dock.label(page);
             if count > 0 {
                 label += &format!("  ({count})")
@@ -463,7 +561,11 @@ impl Desktop {
                     Target::Web(p, _, _) => {
                         if let Some(w) = dock.webs.get_mut(p) {
                             if self.delivery == DeliveryState::Waiting
-                                && matches!(state, DeliveryState::Accepted | DeliveryState::Delivered) {
+                                && matches!(
+                                    state,
+                                    DeliveryState::Accepted | DeliveryState::Delivered
+                                )
+                            {
                                 w.accepted += 1;
                                 w.last_notice = Some((jiff::Timestamp::now().as_millisecond(), 2));
                             }
@@ -556,18 +658,36 @@ impl Desktop {
                 }
             }
         }
-        self.count = dock
-            .natives
-            .values()
-            .map(|n| Services::count(&n.state))
-            .fold(Services::count(s), i64::saturating_add);
-
-        let n = dock
-            .webs
-            .values()
-            .filter_map(|w| w.unread)
-            .fold(self.count, |n, v| n.saturating_add(v as i64));
-        unsafe { mf_badge(n, menu_total) }
+        let mut totals = [0i64; 6];
+        for account in std::iter::once(&*s)
+            .chain(dock.natives.values().map(|n| &n.state))
+            .filter(|n| n.api.is_some() && !n.paused)
+        {
+            let c = &account.chat;
+            let key = format!("{}-{}-{}", account.slot, c.dm_scope, c.team);
+            let skip = self.opts.folders.get(&key).map(|p| &p.skip_new);
+            let counts = c.shell_totals(skip, true);
+            for (n, k) in totals.iter_mut().zip(counts) {
+                *n = n.saturating_add(k);
+            }
+        }
+        let cfg = &dock.cfg.signals;
+        self.count = totals[cfg.tray.min(5) as usize];
+        let web_count = if cfg.shell_web {
+            dock.webs
+                .values()
+                .filter(|w| w.active())
+                .map(|w| i64::from(w.unread.unwrap_or_default()))
+                .sum::<i64>()
+        } else {
+            0
+        };
+        unsafe {
+            mf_badge(
+                badge_count(&totals, cfg.taskbar, web_count),
+                badge_count(&totals, cfg.tray, web_count),
+            )
+        }
         let remaining = self
             .opts
             .paused_until
@@ -575,14 +695,40 @@ impl Desktop {
         if remaining > 0 {
             ctx.request_repaint_after(Duration::from_millis(remaining as u64))
         }
-        let quiet = self.opts.quiet || remaining > 0;
+        let scheduled = dock.cfg.signals.quiet_now();
+        let current_time = alerts::now();
+        let pending = !self.queue.is_empty()
+            || dock.jira.notice.is_some()
+            || !s.chat.extra.alerts.is_empty()
+            || dock
+                .natives
+                .values()
+                .any(|v| !v.state.chat.extra.alerts.is_empty())
+            || dock.webs.values().any(|w| !w.notices.is_empty());
+        let quiet = self.opts.quiet
+            || remaining > 0
+            || pending && dock.cfg.signals.meeting && unsafe { mf_presenting() };
+        if let Some(until) = dock
+            .cfg
+            .signals
+            .chats
+            .values()
+            .flat_map(|m| m.values())
+            .map(|r| r.until)
+            .filter(|v| *v != i64::MAX && *v > current_time)
+            .min()
+        {
+            ctx.request_repaint_after(Duration::from_millis((until - current_time).max(1) as u64));
+        }
         if quiet || level >= 3 {
             self.testing = false;
             self.discard(false);
             self.discard(true)
         }
         if let Some((id, n, c)) = dock.jira.notice.take()
+            && dock.cfg.signals.rules[alerts::JIRA] > 0
             && !dock.cfg.mute_jira
+            && !scheduled
             && !quiet
             && level < 3
         {
@@ -594,7 +740,24 @@ impl Desktop {
         for p in dock.cfg.order.clone() {
             let allow = !quiet && level < 3 && dock.notify(p);
             if let Some(v) = dock.controller_mut(s, p) {
-                for (_, id, payload) in v.chat.extra.alerts.drain(..) {
+                let rules = &v.chat.signals;
+                for (_, id, mut payload) in v.chat.extra.alerts.drain(..) {
+                    let local = rules.get(&v.chat.dm_scope, &payload.channel);
+                    let delivery = rules.delivery(
+                        payload.event,
+                        payload.explicit,
+                        &local,
+                        scheduled,
+                        alerts::now(),
+                    );
+                    if delivery == 0 || !allow || v.paused {
+                        continue;
+                    }
+                    payload.audible = delivery == 2;
+                    if rules.burst {
+                        self.queue.retain(|t|!matches!(t,Target::Native(k,rev,_,a) if *k==p&&*rev==v.serial_session&&a.channel==payload.channel&&a.enqueued.elapsed()<Duration::from_secs(3)&&(!a.explicit||payload.explicit)));
+                    }
+
                     if allow && !v.paused && !self.queue.iter().chain(self.target.iter()).any(|t| matches!(t,Target::Native(k,rev,post,_) if *k==p&&*rev==v.serial_session&&post==&id)){
                         self.queue.push_back(Target::Native(p,v.serial_session,id,payload));
                     }
@@ -606,7 +769,7 @@ impl Desktop {
                 continue;
             };
             for n in w.notices.drain(..) {
-                if quiet || level >= 3 || !w.allow_notifications {
+                if quiet || scheduled || level >= 3 || !w.allow_notifications {
                     continue;
                 }
                 if !n.tag.is_empty() {
@@ -625,9 +788,35 @@ impl Desktop {
         let unread = |t: &Target| {
             t.valid()
                 && match t {
-                    Target::Jira(id, ..) => dock.jira.valid(*id),
+                    Target::Web(p, ..) => {
+                        !scheduled && dock.webs.get(p).is_some_and(|w| w.allow_notifications)
+                    }
+                    Target::Jira(id, ..) => {
+                        !scheduled
+                            && !dock.cfg.mute_jira
+                            && dock.cfg.signals.rules[alerts::JIRA] > 0
+                            && dock.jira.valid(*id)
+                    }
                     Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
                         v.serial_session == *rev
+                            && dock.notify(*p)
+                            && v.chat.signals.delivery(
+                                a.event,
+                                a.explicit,
+                                &v.chat.policy(&a.channel),
+                                scheduled,
+                                alerts::now(),
+                            ) > 0
+                            && (v.chat.signals.active
+                                || !v.foreground
+                                || v.chat.current != a.channel
+                                || v.chat.parked_chat
+                                || a.reply)
+                            && v.chat
+                                .extra
+                                .presence
+                                .get(&v.chat.me.id)
+                                .is_none_or(|v| v != "dnd")
                             && v.chat.members.get(&a.channel).is_none_or(|m| {
                                 m.last_viewed_at < a.at
                                     && m.notify_props["mark_unread"] != "mention"
@@ -649,16 +838,88 @@ impl Desktop {
             self.dismiss_balloon()
         }
 
-        if self.since.elapsed() > Duration::from_secs(3) && !self.queue.is_empty()
-            && self.delivery != DeliveryState::Waiting {
+        if self.since.elapsed() > Duration::from_secs(3)
+            && !self.queue.is_empty()
+            && self.delivery != DeliveryState::Waiting
+        {
             self.dismiss_balloon()
+        }
+        let mut portrait = false;
+        if self.target.is_none()
+            && dock.cfg.signals.portraits
+            && sender_allowed(level, locked)
+            && let Some(Target::Native(p, rev, _, a)) = self.queue.front()
+            && let Some(owner) = dock.controller(s, *p)
+            && let Some(api) = owner.api.clone()
+            && let Some(user) = owner.chat.users.get(&a.user)
+            && !user.id.is_empty()
+            && !owner.chat.dm_scope.is_empty()
+        {
+            let key = (
+                *p,
+                *rev,
+                owner.chat.dm_scope.clone(),
+                user.id.clone(),
+                user.last_picture_update,
+            );
+            if self.face.as_ref().is_none_or(|f| f.key != key) {
+                let media_key = MediaKey::Avatar(user.id.clone(), user.last_picture_update);
+                let (tx, rx) = std::sync::mpsc::channel();
+                let repaint = ctx.clone();
+                let job = owner.rt.handle().spawn(async move {
+                    let result =
+                        tokio::time::timeout(Duration::from_secs(3), api.media(&media_key)).await;
+                    let image = match result {
+                        Ok(Ok(bytes)) => tokio::task::spawn_blocking(move || {
+                            media::decode(&media_key, bytes)?
+                                .into_iter()
+                                .next()
+                                .map(|(img, _)| img)
+                        })
+                        .await
+                        .ok()
+                        .flatten(),
+                        _ => None,
+                    };
+                    if tx.send(image).is_ok() {
+                        repaint.request_repaint();
+                    }
+                });
+                self.face = Some(NotificationFace {
+                    key,
+                    rx,
+                    photo: None,
+                    pending: true,
+                    job,
+                });
+            }
+            if let Some(f) = &mut self.face {
+                if f.pending {
+                    match f.rx.try_recv() {
+                        Ok(img) => {
+                            f.photo = img;
+                            f.pending = false;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => f.pending = false,
+                        Err(_) => {
+                            if let Some(delay) =
+                                Duration::from_millis(320).checked_sub(a.enqueued.elapsed())
+                            {
+                                ctx.request_repaint_after(delay);
+                                return;
+                            }
+                        }
+                    }
+                }
+                portrait = f.photo.is_some();
+            }
         }
         if self.target.is_none()
             && let Some(t) = self.queue.pop_front()
         {
             let source = match &t {
                 Target::Jira(..) => "Jira".to_owned(),
-                Target::Web(p, ..) | Target::Native(p, ..) => dock.label(*p),
+                Target::Web(..) => "eXpress".to_owned(),
                 _ => "Mattermost".to_owned(),
             };
             let owner = match &t {
@@ -666,11 +927,21 @@ impl Desktop {
                 _ => s,
             };
             let extra = &owner.chat.extra;
-            let names = name_policy(&extra.cfg, extra.pref("display_settings", "name_format"),
-                                    dock.cfg.names, dock.cfg.transliterate);
-            let body = notice_body(&t, &owner.chat, *lang, level, names, dock.cfg.force_transliteration);
+            let names = name_policy(
+                &extra.cfg,
+                extra.pref("display_settings", "name_format"),
+                dock.cfg.names,
+                dock.cfg.transliterate,
+            );
+            let body =
+                matterflow::model::with_name_rules(names, dock.cfg.rules_for_display(), || {
+                    notice_body(&t, &owner.chat, *lang, level)
+                });
             let sound = match &t {
-                Target::Native(_, _, _, a) if !self.allow_native_sound(&owner.chat, &a.channel) => {
+                Target::Jira(..) if dock.cfg.signals.rules[alerts::JIRA] == 2 => self.opts.sound,
+                Target::Native(_, _, _, a)
+                    if !a.audible || !self.allow_native_sound(&owner.chat, &a.channel) =>
+                {
                     2
                 }
                 Target::Native(..) | Target::Test
@@ -687,6 +958,11 @@ impl Desktop {
                 _ => 2,
             };
 
+            let portrait = self
+                .face
+                .as_ref()
+                .filter(|_| portrait)
+                .and_then(|f| f.photo.as_ref());
             self.attempt = self.attempt.wrapping_add(1).max(1);
             if let (Ok(title), Ok(body)) = (CString::new(source), CString::new(body)) {
                 unsafe {
@@ -695,6 +971,9 @@ impl Desktop {
                         body.as_ptr(),
                         sound as i32,
                         self.attempt as i32,
+                        portrait.map_or(std::ptr::null(), |img| img.pixels.as_ptr().cast()),
+                        portrait.map_or(0, |img| img.width()),
+                        portrait.map_or(0, |img| img.height()),
                     )
                 }
                 self.delivery = DeliveryState::Waiting;
@@ -837,7 +1116,7 @@ fn plain(raw: &str) -> String {
         .take(176)
         .collect()
 }
-fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8, names: (u8, bool, bool), force: bool) -> String {
+fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8) -> String {
     let generic = l.t("Новое сообщение", "New message");
     if level >= 2 {
         return generic.to_owned();
@@ -850,8 +1129,8 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8, name
         ),
         Target::Test => l
             .t(
-                "Проверка уведомлений MatterFlow",
-                "MatterFlow notification test",
+                "Проверка уведомлений",
+                "Notification test",
             )
             .to_owned(),
         Target::Web(_, _, n) => {
@@ -870,7 +1149,7 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8, name
             let sender = c
                 .users
                 .get(&a.user)
-                .map(|u| u.standard_with_force(names, force))
+                .map(|u| u.title())
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| l.t("Сотрудник", "Teammate").into());
             if level == 1 {
@@ -888,7 +1167,11 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8, name
                     header.push_str(&title)
                 }
             }
-            let mut body = plain(&a.body);
+            let mut body = if a.event == alerts::REACTION {
+                l.t("Реакция на ваше сообщение", "Reaction to your message").into()
+            } else {
+                plain(&a.body)
+            };
             if let Some(kind) = a.attachment {
                 let tag = match kind {
                     crate::controller::AttachmentType::Photo => l.t("Фотография", "Photo"),
@@ -912,7 +1195,13 @@ fn notice_body(t: &Target, c: &crate::controller::Chat, l: Lang, level: u8, name
     }
 }
 impl Desktop {
-    #[allow(clippy::too_many_arguments)]
+    pub fn alert_reset(&mut self, ui: &mut Ui, l: Lang, cfg: &mut Prefs) {
+        if super::notify::reset_rules(ui, l) {
+            self.opts.defaults_for(cfg);
+            self.opts.services.clone_from(cfg);
+            self.save_options();
+        }
+    }
     pub fn alert_settings(
         &mut self,
         ui: &mut Ui,
@@ -944,78 +1233,52 @@ impl Desktop {
                     }
                 });
             }
-            kit::section(ui, t("Счётчик в строке меню", "Menu bar count"));
-            for (mode, label) in [
-                (MenuBadge::UnreadChats, t("Как в папке «Непрочитанные»", "Match the Unread folder")),
-                (MenuBadge::UnmutedMessages, t("Сообщения без заглушённых чатов", "Messages in unmuted chats")),
-                (MenuBadge::AllMessages, t("Все непрочитанные сообщения", "All unread messages")),
-                (MenuBadge::Hidden, t("Скрыть число", "Hide count")),
-            ] {
-                if kit::choice(ui, self.opts.menu_badge == mode, label).clicked() {
-                    self.opts.menu_badge = mode;
-                    self.save_options();
-                }
-            }
-            ui.label(small(t(
-                "Первый режим считает чаты Mattermost с учётом исключений и обсуждений. eXpress учитывается только в режиме всех сообщений. Счётчик Dock не меняется.",
-                "The first option counts Mattermost chats including threads and respects folder exclusions. Only All unread messages includes eXpress. The Dock count stays the same.",
-            )));
-            kit::section(ui, t("Сервисы", "Services"));
-            kit::setting(
+            super::notify::settings(ui, l, &mut cfg.signals);
+            super::notify::group(
                 ui,
-                "bell",
-                t("Уведомления Mattermost", "Mattermost notifications"),
+                "services",
+                "users-round",
+                t("Сервисы и аккаунты", "Services and accounts"),
                 "",
-                &mut cfg.mm_notify,
+                |ui| {
+                    kit::setting(
+                        ui,
+                        "bell",
+                        t("Уведомления Mattermost", "Mattermost notifications"),
+                        "",
+                        &mut cfg.mm_notify,
+                    );
+                    for v in cfg.native.values_mut() {
+                        kit::setting(ui, "bell", &v.name, "", &mut v.notify);
+                    }
+                    let mut audio = self.opts.sound < 2;
+                    if kit::setting(
+                        ui,
+                        "volume-2",
+                        t("Звуки Mattermost", "Mattermost sounds"),
+                        "",
+                        &mut audio,
+                    )
+                    .changed()
+                    {
+                        self.opts.sound = if audio { 0 } else { 2 }
+                    }
+                    for a in &mut cfg.accounts {
+                        let label = format!("{} · {}", t("Уведомления", "Notifications"), a.name);
+                        kit::setting(ui, "bell", &label, "", &mut a.notify);
+                    }
+                },
             );
-            for v in cfg.native.values_mut() {
-                kit::setting(ui, "bell", &v.name, "", &mut v.notify);
-            }
-            let mut audio = self.opts.sound < 2;
-            if kit::setting(
-                ui,
-                "volume-2",
-                t("Звуки Mattermost", "Mattermost sounds"),
-                "",
-                &mut audio,
-            )
-            .changed()
-            {
-                self.opts.sound = if audio { 0 } else { 2 }
-            }
-            for a in &mut cfg.accounts {
-                let label = format!("{} · {}", t("Уведомления", "Notifications"), a.name);
-                kit::setting(ui, "bell", &label, "", &mut a.notify);
-            }
-
-            ui.separator();
-        }
-        if !privacy {
-            kit::section(ui, t("Содержимое уведомлений", "Notification content"));
         }
         let mut level = cfg.level(false);
-        let paused = self.opts.quiet || self.opts.paused_until > jiff::Timestamp::now().as_millisecond();
+        let paused =
+            self.opts.quiet || self.opts.paused_until > jiff::Timestamp::now().as_millisecond();
         let labels = [
             t("Отправитель и сообщение", "Sender and message"),
             t("Только отправитель", "Sender only"),
             t("Скрывать содержимое", "New message only"),
             t("Отключить уведомления", "Turn off notifications"),
         ];
-        if !privacy {
-            for (i, label) in labels.iter().enumerate() {
-                if kit::choice(ui, level == i as u8, label).clicked() {
-                    level = i as u8;
-                    cfg.preview_mode = Some(level);
-                    cfg.private = level >= 2;
-                }
-            }
-            if level == 1 {
-                ui.label(small(t(
-                    "eXpress передаёт общий заголовок. Скроем его целиком.",
-                    "eXpress titles may contain message text and will be hidden.",
-                )));
-            }
-        }
         if privacy {
             kit::section(ui, t("На заблокированном экране", "On the lock screen"));
             for (i, label) in labels.iter().enumerate().skip(level as usize) {
@@ -1029,77 +1292,105 @@ impl Desktop {
                 "macOS also controls lock-screen visibility.",
             )));
         } else {
-            ui.add_space(6.);
-            ui.label(small(t("Предпросмотр уведомления", "Notification preview")));
-            Frame::NONE
-                .fill(field_color())
-                .corner_radius(12)
-                .inner_margin(12)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    if level == 3 || !cfg.mm_notify || paused {
-                        ui.label(small(t("Показ выключен", "Notifications are off")));
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(small("MatterFlow  ·  Mattermost"));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(small(t("Сейчас", "Now")));
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
-                        if level < 2 {
-                            chats::avatar(
-                                ui,
-                                r.center(),
-                                18.,
-                                t("Алексей Иванов", "Alex Ivanov"),
-                                "sample",
-                            )
-                        } else {
-                            kit::tile(ui, r.center(), "bell")
+            let current = labels[level.min(3) as usize];
+            super::notify::group(
+                ui,
+                "content",
+                "eye",
+                t("Содержимое и проверка", "Preview and test"),
+                current,
+                |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        if kit::choice(ui, level == i as u8, label).clicked() {
+                            level = i as u8;
+                            cfg.preview_mode = Some(level);
+                            cfg.private = level >= 2;
                         }
-                        ui.vertical(|ui| {
-                            ui.label(title(
-                                if level < 2 {
-                                    t("Алексей Иванов", "Alex Ivanov")
-                                } else {
-                                    t("Новое сообщение", "New message")
-                                },
-                                15.,
-                            ));
-                            if level == 0 {
-                                ui.label(small(t(
-                                    "Посмотри, пожалуйста, заявку.",
-                                    "Please review the request.",
-                                )));
+                    }
+                    if level == 1 {
+                        ui.label(small(t(
+                            "eXpress передаёт общий заголовок. Скроем его целиком.",
+                            "eXpress titles may contain message text and will be hidden.",
+                        )));
+                    }
+                    ui.add_space(6.);
+                    ui.label(small(t("Предпросмотр уведомления", "Notification preview")));
+                    Frame::NONE
+                        .fill(field_color())
+                        .corner_radius(12)
+                        .inner_margin(12)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if level == 3 || !cfg.mm_notify || paused {
+                                ui.label(small(t("Показ выключен", "Notifications are off")));
+                                return;
                             }
+                            ui.horizontal(|ui| {
+                                ui.label(small("Mattermost"));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(small(t("Сейчас", "Now")));
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
+                                if level < 2 && cfg.signals.portraits {
+                                    chats::avatar(
+                                        ui,
+                                        r.center(),
+                                        18.,
+                                        t("Алексей Иванов", "Alex Ivanov"),
+                                        "sample",
+                                    )
+                                } else {
+                                    kit::tile(ui, r.center(), "bell")
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(title(
+                                        if level < 2 {
+                                            t("Алексей Иванов", "Alex Ivanov")
+                                        } else {
+                                            t("Новое сообщение", "New message")
+                                        },
+                                        15.,
+                                    ));
+                                    if level == 0 {
+                                        ui.label(small(t(
+                                            "Посмотри, пожалуйста, заявку.",
+                                            "Please review the request.",
+                                        )));
+                                    }
+                                });
+                            });
                         });
-                    });
-                });
-            ui.add_space(4.);
-            let test = ui.add_enabled(
-                self.registered && !paused && cfg.mm_notify && level < 3
-                    && !self.testing && self.test_result != Some(DeliveryState::Waiting),
-                button(t("Проверить уведомления", "Test notifications")),
-            );
-            if test.clicked() {
-                self.test_result = None;
-                self.testing = true;
-                ui.ctx().request_repaint();
-            }
-            if self.testing {
-                ui.label(small(t("Тестовое событие в очереди", "Test queued")));
-            } else if let Some(state) = self.test_result {
-                ui.label(small(state.label(l)));
-            }
-            ui.collapsing(t("Диагностика","Diagnostics"),|ui|{
+                    ui.add_space(4.);
+                    let test = ui.add_enabled(
+                        self.registered
+                            && !paused
+                            && cfg.mm_notify
+                            && level < 3
+                            && !self.testing
+                            && self.test_result != Some(DeliveryState::Waiting),
+                        button(t("Проверить уведомления", "Test notifications")),
+                    );
+                    if test.clicked() {
+                        self.test_result = None;
+                        self.testing = true;
+                        ui.ctx().request_repaint();
+                    }
+                    if self.testing {
+                        ui.label(small(t("Тестовое событие в очереди", "Test queued")));
+                    } else if let Some(state) = self.test_result {
+                        ui.label(small(state.label(l)));
+                    }
+                    ui.collapsing(t("Диагностика","Diagnostics"),|ui|{
 let ready=self.registered;
  for a in &cfg.accounts{if let Some(w)=web.get(&a.id){ui.label(small(format!("{}   {}",a.name,if w.hosted_notifications&&w.decisions[0]==Some(true)&&a.notify{t("Разрешены","Allowed")}else{t("См. разрешения сервиса","Check service permissions")})));}} for (name,ok) in [("Mattermost",online),("macOS Shell",ready),(t("Разрешён показ вне режима тишины","Alerts allowed outside quiet mode"),!paused&&level<3)]{
  ui.label(small(format!("{}    {}",name,if ok{t("Готово","Ready")}else{t("Отключено или нет подтверждения","Off or unconfirmed")})));}
  ui.label(small(t("Доступность оболочки не гарантирует показ баннера. Проверьте раздел уведомлений macOS и разрешения сайта.","Check macOS notifications and site permissions. Shell readiness does not confirm display.")));
  });
+                },
+            );
         }
     }
 }
@@ -1109,68 +1400,123 @@ mod notification_tests {
     use super::*;
 
     #[test]
-    fn menu_count_modes_and_scope() {
-        use matterflow::model::{Channel, Membership};
-        let mut s = Controller::new(Context::default(), false);
-        let mut opts: Options = serde_json::from_str("{}").unwrap();
-        for (id, mode) in [("a", "mention"), ("b", "all")] {
-            s.chat.channels.push(Channel {
-                id: id.into(), total_msg_count: 7, ..Default::default()
-            });
-            s.chat.members.insert(id.into(), Membership {
-                notify_props: serde_json::json!({"mark_unread":mode}), ..Default::default()
-            });
-        }
-        assert_eq!(opts.menu_count(&s), 1);
-        let key = format!("{}-{}-{}", s.slot, s.chat.dm_scope, s.chat.team);
-        opts.folders.entry(key).or_default().skip_new.insert("b".into());
-        assert_eq!(opts.menu_count(&s), 0);
-        s.chat.team = "another".into();
-        assert_eq!(opts.menu_count(&s), 1);
-        opts.menu_badge = MenuBadge::UnmutedMessages;
-        let mut opts: Options = serde_json::from_slice(&serde_json::to_vec(&opts).unwrap()).unwrap();
-        assert_eq!(opts.menu_count(&s), 7);
-        opts.menu_badge = MenuBadge::Hidden;
-        assert_eq!(opts.menu_count(&s), 0);
+    fn preserves_legacy_names_and_privacy() {
+        let o=decode_options(br#"{"services":{"force_transliteration":false,"transliterate":true,"preview_mode":2,"locked_mode":3,"mm_notify":false},"paused_until":777,"quiet":true}"#);
+        assert!(o.services.transliterate && !o.services.name_rules.force);
+        assert_eq!(
+            (o.services.preview_mode, o.services.locked_mode),
+            (Some(2), 3)
+        );
+        assert!(o.services.mm_notify && !o.quiet && o.paused_until == 0);
+        assert!(sender_allowed(1, false) && !sender_allowed(0, true) && !sender_allowed(2, false));
+    }
+    #[test]
+    fn independent_badges_and_reset() {
+        let totals = [3, 8, 2, 1, 1, 0];
+        assert_eq!(
+            (0..6)
+                .map(|mode| badge_count(&totals, mode, 4))
+                .collect::<Vec<_>>(),
+            [7, 12, 2, 1, -1, 0]
+        );
+        assert_eq!(badge_count(&[0; 6], 4, 0), 0);
+        let mut old = Options::default();
+        old.services.preview_mode = Some(2);
+        old.services.mm_notify = false;
+        old.quiet = true;
+        old.folders
+            .entry("team".into())
+            .or_default()
+            .skip_new
+            .insert("ch".into());
+        let mut current = old.migrate();
+        assert_eq!(current.services.preview_mode, Some(2));
+        assert!(
+            current.services.mm_notify
+                && !current.quiet
+                && current.folders["team"].skip_new.is_empty()
+        );
+        current.quiet = true;
+        assert!(current.migrate().quiet);
     }
 
     #[test]
     fn native_delivery_states_are_distinct() {
         use DeliveryState::*;
-        for (code, state) in [(-2,Denied),(-1,Failed),(0,Waiting),(1,Accepted),(2,Delivered),(99,Failed)] {
-            assert_eq!(DeliveryState::from_native(code),state);
+        for (code, state) in [
+            (-2, Denied),
+            (-1, Failed),
+            (0, Waiting),
+            (1, Accepted),
+            (2, Delivered),
+            (99, Failed),
+        ] {
+            assert_eq!(DeliveryState::from_native(code), state);
         }
-        assert_ne!(Accepted.label(Lang(false)),Delivered.label(Lang(false)));
+        assert_ne!(Accepted.label(Lang(false)), Delivered.label(Lang(false)));
     }
 
     #[test]
     fn notification_privacy_and_sound() {
-        let mut controller = Controller::new(Context::default(),false);
+        let mut controller = Controller::new(Context::default(), false);
         let chat = &mut controller.chat;
-        chat.users.insert("sender".into(),User {
-            username: "test.login".into(),first_name: "Bruce".into(),last_name: "Willis".into(),
-            ..Default::default()
-        });
-        let target = Target::Native(Page::Mattermost,1,"post".into(),crate::controller::Alert {
-            enqueued: Instant::now(), user: "sender".into(), channel: "channel".into(),
-            at: 1, body: "Synthetic **test**".into(), attachment: None, reply: false,
-        });
+        chat.users.insert(
+            "sender".into(),
+            User {
+                username: "test.login".into(),
+                first_name: "Bruce".into(),
+                last_name: "Willis".into(),
+                ..Default::default()
+            },
+        );
+        let mut target = Target::Native(
+            Page::Mattermost,
+            1,
+            "post".into(),
+            crate::controller::Alert {
+                event: 0,
+                explicit: false,
+                audible: true,
+                enqueued: Instant::now(),
+                user: "sender".into(),
+                channel: "channel".into(),
+                at: 1,
+                body: "Synthetic **test**".into(),
+                attachment: None,
+                reply: false,
+            },
+        );
         let mut cfg = Prefs::default();
         cfg.preview_mode = Some(0);
         cfg.locked_mode = 2;
-        let render = |level,visible|notice_body(&target,chat,Lang(false),level,(1,true,visible),true);
-        assert_eq!(render(cfg.level(false),true),"Брюс Уиллис\nSynthetic test");
-        assert_eq!(render(cfg.level(true),true),"Новое сообщение");
-        assert_eq!(render(1,true),"Брюс Уиллис");
-        assert_eq!(render(1,false),"test.login");
-        cfg.preview_mode=Some(3);
-        assert_eq!(cfg.level(true),3);
+        let render = |level, visible| {
+            matterflow::model::with_name_rules((1, true, visible), Default::default(), || {
+                notice_body(&target, chat, Lang(false), level)
+            })
+        };
+        assert_eq!(
+            render(cfg.level(false), true),
+            "Брюс Уиллис\nSynthetic test"
+        );
+        assert_eq!(render(cfg.level(true), true), "Новое сообщение");
+        assert_eq!(render(1, true), "Брюс Уиллис");
+        assert_eq!(render(1, false), "test.login");
+        if let Target::Native(_, _, _, alert) = &mut target {
+            alert.event = alerts::REACTION;
+            alert.body.clear();
+        }
+        let reaction = notice_body(&target, chat, Lang(false), 0);
+        assert!(reaction.ends_with("Реакция на ваше сообщение"));
+        assert_eq!(notice_body(&target, chat, Lang(false), 2), "Новое сообщение");
+        assert!(!notice_body(&Target::Test, chat, Lang(false), 0).contains("MatterFlow"));
+        cfg.preview_mode = Some(3);
+        assert_eq!(cfg.level(true), 3);
         let mut desktop = Desktop::new(false);
-        assert!(desktop.allow_native_sound(chat,"channel"));
-        desktop.set_chat_sound(&chat.dm_scope,"channel",false);
-        assert!(!desktop.allow_native_sound(chat,"channel"));
-        assert!(desktop.allow_native_sound(chat,"other"));
-        chat.me.notify_props=serde_json::json!({"desktop_sound":"off"});
-        assert!(!desktop.allow_native_sound(chat,"other"));
+        assert!(desktop.allow_native_sound(chat, "channel"));
+        desktop.set_chat_sound(&chat.dm_scope, "channel", false);
+        assert!(!desktop.allow_native_sound(chat, "channel"));
+        assert!(desktop.allow_native_sound(chat, "other"));
+        chat.me.notify_props = serde_json::json!({"desktop_sound":"off"});
+        assert!(!desktop.allow_native_sound(chat, "other"));
     }
 }

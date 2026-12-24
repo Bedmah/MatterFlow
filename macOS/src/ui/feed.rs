@@ -2464,7 +2464,7 @@ impl App {
                     && ui.ctx().memory(|m| m.top_modal_layer().is_none())
                     && self.viewer.is_none()
                     && self.media.movie.is_none();
-                s.visible_posts(false, &[], focused, true);
+                s.visible_posts(false, &[], focused, true,None);
             }
             ui.centered_and_justified(|ui| {
                 if s.error.is_none() {
@@ -2859,7 +2859,7 @@ impl App {
                 }
                 let y = top + row.h - row.inner_h - row.footer_h;
                 if row.system {
-                    if row.index + 1 == posts.len() {
+                    if index + 1 == layout.rows.len() {
                         in_view.push(row.index);
                     }
                     let event = event_text(p, &s.chat, l);
@@ -3545,7 +3545,7 @@ impl App {
         if let Some(at) = navigate {
             s.go_missed(at);
         }
-        s.visible_posts(thread, &in_view, focused && !moving, layout.bottom);
+        s.visible_posts(thread, &in_view, focused && !moving && !wait, layout.bottom,layout.rows.last().map(|r|r.index));
         if let Some(a) = action {
             if let Some(root) = root {
                 thread_action(s, a, &root)
@@ -3622,7 +3622,35 @@ impl App {
                 super::transfer::incoming(ctx,s,&ch,zone);
             }
             let mut transfer_clicked = false;
-            if s.running(lane) || downloading {
+            // Only a real file transfer owns a progress bar. A text POST
+            // also uses "send", and the lane can retain the previous file's progress.
+            let mut waiting = None;
+            let mut uploading = false;
+            if let Some(p) = s.chat.outbox.get(&ch) {
+                let elapsed = p.started.elapsed();
+                match p.state {
+                    Delivery::Sending | Delivery::Retry => {
+                        if let Some(wait) = Duration::from_millis(1500).checked_sub(elapsed) {
+                            ctx.request_repaint_after(wait);
+                        } else {
+                            waiting = Some(if p.state == Delivery::Retry {
+                                t("Повторная отправка…", "Retrying…")
+                            } else {
+                                t("Отправляется…", "Sending…")
+                            });
+                        }
+                    }
+                    Delivery::Uploading => {
+                        if let Some(wait) = Duration::from_millis(600).checked_sub(elapsed) {
+                            ctx.request_repaint_after(wait);
+                        } else {
+                            uploading = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if uploading || downloading {
                 let fraction = if downloading {
                     s.saving.fraction()
                 } else if thread {
@@ -3660,39 +3688,24 @@ impl App {
                 }
             }
             let invalid_files = self.uploads.strip(ui, s, &ch, lang);
-            if let Some(p) = s.chat.outbox.get(&ch)
-                && matches!(p.state, Delivery::Sending | Delivery::Retry)
-                && p.started.elapsed() < Duration::from_millis(380)
-            {
-                ctx.request_repaint_after(
-                    Duration::from_millis(380).saturating_sub(p.started.elapsed()),
-                )
-            }
-            if let Some(p) = s.chat.outbox.get(&ch)
-                && (p.started.elapsed() >= Duration::from_millis(380)
-                    || !matches!(p.state, Delivery::Sending | Delivery::Retry))
+            if uploading {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(small(t("Загрузка файла…", "Uploading…")));
+                    if ui.add(button(t("Отмена", "Cancel"))).clicked() {
+                        s.cancel_upload(ch.clone());
+                    }
+                });
+            } else if let Some(p) = s.chat.outbox.get(&ch)
+                && matches!(p.state, Delivery::Failed(_) | Delivery::Unknown)
             {
                 let state = p.state;
                 let preview = p.text.lines().next().unwrap_or_default();
                 ui.add(Label::new(small(preview)).truncate());
-                let (mut retry, mut recover, mut discard, mut cancel) =
-                    (false, false, false, false);
+                let (mut retry, mut recover, mut discard) = (false, false, false);
                 ui.horizontal_wrapped(|ui| {
                     match state {
-                        Delivery::Uploading => {
-                            ui.spinner();
-                            ui.label(small(t("Загрузка файла…", "Uploading…")));
-                            cancel = ui.add(button(t("Отмена", "Cancel"))).clicked();
-                        }
-                        Delivery::Sending | Delivery::Retry => {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                            mark(ui, r.center(), "clock-3", 16., dim_color());
-                            ui.label(small(if state == Delivery::Retry {
-                                t("Повторная отправка…", "Retrying…")
-                            } else {
-                                t("Отправляется…", "Sending…")
-                            }));
-                        }
+                        Delivery::Sending | Delivery::Retry | Delivery::Uploading => return,
                         Delivery::Failed(e) => {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
                             mark(ui, r.center(), "circle-alert", 16., bad_color());
@@ -3717,17 +3730,13 @@ impl App {
                         recover = ui.add(button(t("В черновик", "Restore draft"))).clicked();
                     }
                 });
-                if cancel {
-                    s.cancel_upload(ch.clone())
-                } else if retry {
+                if retry {
                     s.send_to(ch.clone(), true)
                 } else if recover {
                     s.recover(ch.clone())
                 } else if discard {
                     s.chat.outbox.remove(&ch);
                 }
-            } else if s.chat.outbox.contains_key(&ch) {
-                ctx.request_repaint_after(Duration::from_millis(390))
             }
             let locked = !valid
                 || invalid_files
@@ -3947,7 +3956,7 @@ impl App {
                                 mark(
                                     ui,
                                     rect.center(),
-                                    "send",
+                                    if waiting.is_some() { "clock-3" } else { "send" },
                                     20.,
                                     if can { Color32::WHITE } else { dim_color() },
                                 );
@@ -3964,8 +3973,8 @@ impl App {
                                     });
                                 }
                                 send = can && (r.clicked() || enter);
-                                let tip = if ctrl {
-                                    t(desktop_text!("Отправить · Ctrl+Enter","Отправить · ⌘Enter"), desktop_text!("Send · Ctrl+Enter","Send · ⌘Enter"))
+                                let tip = if let Some(status) = waiting { status } else if ctrl {
+                                    t("Отправить · ⌘Enter", "Send · ⌘Enter")
                                 } else {
                                     t("Отправить · Enter", "Send · Enter")
                                 };
@@ -4894,6 +4903,38 @@ mod tests {
                     )
                 );
             }
+        }
+    }
+    #[test]
+    fn live23_sending_keeps_editor_still(){
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.state.chat.current="room".into();
+        let draw=|a:&mut App| {
+            let mut panel=Rect::NOTHING;
+            for _ in 0..4 {
+                let _=ctx.run(RawInput{screen_rect:Some(place(0.,0.,700.,550.)),..Default::default()},|ctx|{
+                    a.composer(ctx);
+                    panel=ctx.available_rect();
+                });
+            }
+            panel.height()
+        };
+        let normal=draw(&mut a);
+        for (state,age,steady) in [
+            (Delivery::Sending,700,true),(Delivery::Sending,2300,true),
+            (Delivery::Retry,3200,true),(Delivery::Uploading,50,true),
+            (Delivery::Uploading,2000,false),(Delivery::Failed(matterflow::api::Error::Network),0,false),
+            (Delivery::Unknown,0,false)
+        ] {
+            a.state.chat.outbox.insert("room".into(),crate::controller::Pending{
+                key:"send".into(),started:std::time::Instant::now()-Duration::from_millis(age),
+                file:None,quote:None,wire:"example".into(),text:"example".into(),root:String::new(),state,
+            });
+            let height=draw(&mut a);
+            if steady {assert_eq!(height,normal)}else{assert!(height<normal)}
+            a.state.chat.outbox.clear();
+            assert_eq!(draw(&mut a),normal);
         }
     }
     #[test]

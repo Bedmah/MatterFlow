@@ -28,6 +28,7 @@ impl Chat {
     pub fn collapsed(&self, ch: &Channel) -> bool {
         self.extra.crt && !self.inline_channel(ch)
     }
+    #[cfg(test)]
     pub fn thread_unread(&self) -> i64 {
         let hidden: i64 = self
             .extra

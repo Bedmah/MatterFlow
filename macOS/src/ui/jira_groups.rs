@@ -125,15 +125,19 @@ impl Layout {
         users: &[&User],
         folded: &mut HashSet<Id>,
         height: f32,
+        pinned:usize,
     ) -> Option<f32> {
-        let roster = Id::new(
+        let roster = Id::new((pinned,
             users
                 .iter()
                 .map(|u| (&u.id, &u.username))
                 .collect::<Vec<_>>(),
-        );
+        ));
         if self.board.as_ptr() != Arc::as_ptr(board) || self.roster != Some(roster) {
             self.groups = collect(board, cfg, users);
+            // Members follow the roster order. Keep issues intact and rank
+            // groups by their first pinned participant, then issue activity.
+            if pinned>0 {self.groups.sort_by_key(|g|g.members.first().copied().unwrap_or(pinned).min(pinned));}
             self.board = Arc::downgrade(board);
             self.roster = Some(roster);
             self.dirty = true;
@@ -541,7 +545,7 @@ mod tests {
         let mut board = Arc::new(board);
         let mut l = Layout::default();
         let mut closed = HashSet::new();
-        l.refresh(&board, &cfg, &people, &mut closed, 65.);
+        l.refresh(&board, &cfg, &people, &mut closed, 65.,0);
         assert_eq!(l.groups.len(), 2);
         assert_eq!(l.groups[0].members, [0, 1]);
         assert_eq!(l.groups[1].rows.len(), 4);
@@ -557,11 +561,11 @@ mod tests {
         old.items.retain(|v| v.key != "DEMO-3");
         old.reindex(&cfg);
         board = Arc::new(old);
-        assert_eq!(l.refresh(&board, &cfg, &people, &mut closed, 65.), Some(6.));
+        assert_eq!(l.refresh(&board, &cfg, &people, &mut closed, 65.,0), Some(6.));
         assert_eq!(l.groups[0].rows.len(), 2);
         closed.insert(id);
         l.dirty = true;
-        l.refresh(&board, &cfg, &people, &mut closed, 65.);
+        l.refresh(&board, &cfg, &people, &mut closed, 65.,0);
         assert_ne!(l.active_group(0, Some(id)), Some(id));
         let mut old = Arc::try_unwrap(board).ok().unwrap();
         old.items[1].done = false;
