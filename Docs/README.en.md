@@ -8,7 +8,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.3/MatterFlow-0.2.3-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.3 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.3 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.3/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.3 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
