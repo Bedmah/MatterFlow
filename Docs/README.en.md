@@ -9,7 +9,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/MatterFlow-0.2.2-Setup-x64.exe"><img src="../Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.2 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/MatterFlow-0.0.2-universal.zip"><img src="../Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.2 Beta · Intel + Apple Silicon · ZIP"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.2 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
 
@@ -17,7 +17,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-022-beta">Windows</a> · <a href="#android-002-beta">Android</a> · <a href="#macos-002-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-022-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-002-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="File downloads across all releases" src="https://img.shields.io/github/downloads/Bedmah/MatterFlow/total?label=File%20downloads&amp;color=187a68"></a></p>
 </div>
@@ -41,11 +41,13 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 
 The table describes Mattermost. [eXpress features](Windows/EXPRESS.md) depend on the web client and your organization's settings.
 
-## Android 0.0.2 Beta
+## Android 0.0.3 Beta
 
-This update fixes a crash when signing out. Expand a notification to see recent messages and sender avatars. After reconnecting, the app checks for missed messages. MatterFlow supports Mattermost chats, channels, threads, scheduled messages, server folders and local spelling checks in Russian and English. The interface is in Russian. Swipe or tap to switch folders. Hold the send button to schedule a message.
+Set up how names, replies and notifications appear when you first sign in. Attach a photo from your camera or gallery and mark it up before sending. You can also preview files, play videos, read bot cards and find drafts across chats. The interface is in Russian.
 
-<p align="center"><img src="Screenshots/Android/chats.png" width="30%" alt="Chat list"> <img src="Screenshots/Android/conversation.png" width="30%" alt="Conversation"> <img src="Screenshots/Android/folders.png" width="30%" alt="Moving a chat"></p>
+<p align="center"><img src="Screenshots/Android/guide.png" width="30%" alt="Quick setup"> <img src="Screenshots/Android/draft.png" width="30%" alt="Attachment previews"> <img src="Screenshots/Android/editor.png" width="30%" alt="Photo editor"></p>
+
+**Updating from 0.0.2?** Install the APK over your existing app. Starting with 0.0.3, you can download future updates in Settings and confirm installation in Android.
 
 ## macOS 0.0.2 Beta
 
@@ -60,7 +62,7 @@ One installer for Intel and Apple Silicon. Active Directory sync is unavailable.
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.2) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.2/SBOM.json) |
-| Android 9+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/SBOM.json) |
+| Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
 | macOS 12+ | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.2) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.2/SHA256SUMS.txt) |
 
 ### Windows x64
@@ -75,7 +77,7 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### Android 9+
 
-[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.2/MatterFlow-0.0.2.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.2)
+[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3)
 
 ### macOS 12+
 

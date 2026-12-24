@@ -19,7 +19,7 @@ fun noticeText(mode:NoticeMode,room:Room,p:Post,sender:String,emoji:Map<String,S
   NoticeText(chat.ifBlank{"MatterFlow"},p.eventLabel(people).snippet(500)) else NoticeText()
  val title=listOf(name,chat).filter{it.isNotBlank()}.joinToString(" · ").ifEmpty{"MatterFlow"}
  if(mode==NoticeMode.SENDER)return NoticeText(name.ifEmpty{"MatterFlow"})
- val body=shortcode.replace(p.text.snippet(500)){emoji[it.groupValues[1]]?:it.value}.ifBlank{
+ val body=shortcode.replace(p.summary(500).snippet(500)){emoji[it.groupValues[1]]?:it.value}.ifBlank{
   val f=p.files.firstOrNull()
   when{
    f==null->"Новое сообщение"

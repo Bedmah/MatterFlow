@@ -30,6 +30,10 @@ class Fixture(context:android.content.Context):Dispatcher(){
  }
  fun id(i:Int)=i.toString().padStart(26,'a')
  val now=System.currentTimeMillis()
+ @Volatile var parity=false
+ @Volatile var mobile18=false
+ @Volatile var sample=ByteArray(0)
+ @Volatile var requests18=0
  @Volatile var logoutCount=0
  val me=id(1)
  val team=id(500)
@@ -132,6 +136,44 @@ class Fixture(context:android.content.Context):Dispatcher(){
   val raw=request.body.readUtf8()
   val b=runCatching{JSONObject(raw)}.getOrDefault(JSONObject())
   return when{
+   mobile18&&path=="users/me/teams"->ok(JSONArray().put(obj("id" to team,"name" to "studio","display_name" to "Студия")).apply{
+    for(i in 501..503)put(obj("id" to id(i),"name" to "project$i","display_name" to "Проект $i"))
+   })
+   mobile18&&path.startsWith("users/me/teams/"+id(502)+"/")->MockResponse().setResponseCode(503)
+   mobile18&&path.startsWith("users/me/teams/"+id(501)+"/")->when{
+    path.endsWith("/channels")->ok(JSONArray().put(obj("id" to id(700),"name" to "demo","display_name" to "Новый проект","type" to "O","team_id" to id(501))))
+    path.endsWith("/members")->ok(JSONArray().put(obj("channel_id" to id(700),"user_id" to me)))
+    else->MockResponse().setResponseCode(404)
+   }
+   mobile18&&path.startsWith("users/me/teams/"+id(503)+"/")->ok(JSONArray()).setBodyDelay(850,java.util.concurrent.TimeUnit.MILLISECONDS)
+   mobile18&&path=="files/"+id(716)+"/info"->ok(JSONObject().put("id",id(716)).put("name","Тест.mp4").put("mime_type","video/mp4").put("size",sample.size))
+   mobile18&&path.startsWith("files/"+id(716)+"/")->MockResponse().setResponseCode(404)
+   mobile18&&path=="files/"+id(716)->{
+    requests18++
+    if(request.getHeader("Authorization")!="Bearer synthetic")MockResponse().setResponseCode(403)
+    else MockResponse().setHeader("Content-Type","video/mp4").setBody(okio.Buffer().write(sample))
+   }
+   mobile18&&path=="files/"+id(717)->{
+    val from=request.getHeader("Range")!!.substringAfter("bytes=").substringBefore('-').toInt()
+    val to=minOf(from+4095,sample.lastIndex)
+    MockResponse().setResponseCode(206).setHeader("Content-Range","bytes $from-$to/"+sample.size)
+     .setBody(okio.Buffer().write(sample,from,to-from+1))
+   }
+   parity&&path=="users/username/lab_group"->MockResponse().setResponseCode(404)
+   parity&&path=="groups"->ok(obj("groups" to JSONArray().put(obj("id" to id(771),"allow_reference" to true,"name" to "lab_group","display_name" to "Проект","member_count" to 2))))
+   parity&&path=="groups/"+id(771)+"/members"->ok(obj("members" to JSONArray(users.take(2))))
+   parity&&path=="users/usernames"->ok(JSONArray().put(users[1]))
+   parity&&path=="/rest/api/2/search"->ok(obj("startAt" to 0,"total" to 2,"issues" to JSONArray((1..2).map{
+    obj("id" to it.toString(),"key" to "LAB-$it","fields" to obj("summary" to "Тестовая задача $it","reporter" to obj("name" to "demo2"),"status" to obj("name" to "В работе","statusCategory" to obj("key" to "indeterminate"))))
+   })))
+   parity&&path.endsWith("/threads")->{
+    val range=if(url.queryParameter("before")==null)1..60 else 61..61
+    ok(obj("threads" to JSONArray(range.map{n->obj("post" to JSONObject(root.toString()).put("id",id(78000+n)),"reply_count" to 1,"unread_replies" to 1)})))
+   }
+   parity&&path.endsWith("/flagged")->{
+    val range=if(url.queryParameter("page")=="0")1..80 else 81..81
+    list(range.map{n->JSONObject(root.toString()).put("id",id(79000+n))})
+   }
    path=="/versionall.txt"->{
     if(request.method!="GET"||request.getHeader("Authorization")!=null||request.getHeader("Cookie")!=null)MockResponse().setResponseCode(401)
     else MockResponse().setResponseCode(updateCode).setBody("windows - \"9.0.0\"\nandroid - \"$androidRelease\"\n")

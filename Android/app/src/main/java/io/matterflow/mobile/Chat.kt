@@ -113,7 +113,7 @@ private fun renderWallpaper(ctx:Context,index:Int):android.graphics.Bitmap{
    drawImage(image,dstOffset=IntOffset(x*step.width,y),dstSize=step,alpha=alpha,colorFilter=filter,filterQuality=FilterQuality.Medium)
  }
 }
-private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://[^\s<>]+)|\*\*([^*]+)\*\*|\x60\x60\x60\n?([\s\S]*?)\n?\x60\x60\x60|\x60([^\x60]+)\x60|(?<![\p{L}\d_])(@[\w.-]+)|(?<![\p{L}\d_])_([^_]+)_(?![\p{L}\d_])|~~([^~]+)~~|^## ([^\n]+)|^> ([^\n]+)|^(- )""")
+private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]+)\)|((?:https?|mattermost)://[^\s<>]+)|\*\*([^*]+)\*\*|\x60\x60\x60\n?([\s\S]*?)\n?\x60\x60\x60|\x60([^\x60]+)\x60|(?<![\p{L}\d_])(@[\w.-]+)|(?<![\p{L}\d_])_([^_]+)_(?![\p{L}\d_])|~~([^~]+)~~|^## ([^\n]+)|^> ([^\n]+)|^(- )""")
 @Composable fun Rich(v:Flow,text:String,size:Int=16){
  val context=LocalContext.current
  val link=accent;val code=colors.background
@@ -173,7 +173,8 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
   val newest=remember(direct,v.posts){v.posts.firstOrNull{it.root.isEmpty()&&it.uid==direct.me&&direct.eligible(it)}}
   if(newest!=null)LaunchedEffect(state,direct,newest.id,v.posts.lastOrNull()?.id,v.live){v.watchRead(state,direct)}
  }
- val index=remember(state){v.posts.indexOfFirst{it.id==state.anchor}}
+ val visible=remember(v.posts,v.eventMode,state.root,v.jump){v.posts.filterNot{it.id!=v.jump&&it.id!=state.root&&it.hiddenEvent(v.eventMode)}}
+ val index=remember(state){visible.indexOfFirst{it.id==state.anchor}}
  val list=rememberLazyListState(index.coerceAtLeast(0),if(index>=0)state.offset else 0)
  val co=rememberCoroutineScope()
  DisposableEffect(state,list){
@@ -187,6 +188,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
  var reactTo by remember{mutableStateOf<Post?>(null)}
  var chosen by remember{mutableStateOf<Post?>(null)}
  var more by remember{mutableStateOf(false)}
+ var reminder by remember{mutableStateOf<Post?>(null)}
  var del by remember{mutableStateOf<Post?>(null)}
  var focus by remember{mutableStateOf("")}
  var save by remember{mutableStateOf<FileRef?>(null)}
@@ -199,10 +201,10 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
   if(v.tailRequest!=handled&&v.chat==state){handled=v.tailRequest;list.requestScrollToItem(0)}
  }
  LaunchedEffect(bottom,v.newer,v.jump,v.posts.firstOrNull()?.id){if(bottom&&v.newer&&v.jump.isEmpty()&&!v.feedBusy){delay(180);if(v.chat==state)v.reload(after=true)}}
- LaunchedEffect(end,v.more){if(v.more&&end>=v.posts.size-5&&!v.feedBusy)v.reload(older=true)}
+ LaunchedEffect(end,v.more,v.feedBusy,visible.size){if(v.more&&visible.isNotEmpty()&&end>=visible.size-5&&!v.feedBusy)v.reload(older=true)}
  LaunchedEffect(v.jump,v.feedBusy){
   if(v.jump.isNotBlank()&&!v.feedBusy){
-   val i=v.posts.indexOfFirst{it.id==v.jump}
+   val i=visible.indexOfFirst{it.id==v.jump}
    if(i<0){v.jump=""}else{list.scrollToItem(i,-list.layoutInfo.viewportSize.height/3);focus=v.jump;delay(1550);focus="";v.jump=""}
   }
  }
@@ -243,8 +245,8 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
   Box(M.weight(1f)){
    Backdrop(v)
    LazyColumn(state=list,reverseLayout=true,modifier=M.fillMaxSize(),contentPadding=PaddingValues(top=8.dp)){
-    itemsIndexed(v.posts,key={_,p->p.id}){i,p->
-     val prev=v.posts.getOrNull(i+1)
+    itemsIndexed(visible,key={_,p->p.id}){i,p->
+     val prev=visible.getOrNull(i+1)
      Column{
       if(prev==null||stamp(p.time,"ddMMyyyy")!=stamp(prev.time,"ddMMyyyy")) Box(M.fillMaxWidth().padding(6.dp),contentAlignment=Alignment.Center){
        Line(stamp(p.time,"d MMMM"),M.background(colors.surface,CircleShape).padding(horizontal=12.dp,vertical=4.dp),12,sub,true)
@@ -260,7 +262,9 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
      }
     }
     if(v.feedBusy)item{Box(M.fillMaxWidth().padding(14.dp),contentAlignment=Alignment.Center){CircularProgressIndicator(M.size(24.dp))}}
-    if(!v.feedBusy&&v.posts.isEmpty())item{Column{Empty("Здесь пока нет сообщений");TypingFooter(v,state,list)}}
+    if(!v.feedBusy&&visible.isEmpty())item{Column{Empty(if(v.posts.isEmpty())"Здесь пока нет сообщений" else "Скрыты служебные сообщения")
+     if(v.more)TextButton({v.reload(older=true)}){Text("Загрузить ещё")}
+     TypingFooter(v,state,list)}}
    }
    if(!bottom||v.newer)SmallFloatingActionButton({if(v.newer)v.reload(tail=true) else co.launch{if(v.motion&&list.firstVisibleItemIndex<20)list.animateScrollToItem(0)else list.scrollToItem(0)}},M.align(Alignment.BottomEnd).padding(10.dp),containerColor=colors.surface,shape=CircleShape){Icon(Icons.Outlined.KeyboardArrowDown,"Вниз",tint=accent)}
   }
@@ -269,6 +273,11 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
  }
  if(more)ScrollingSheet({more=false},containerColor=colors.surface){
   RowItem(Icons.Outlined.Info,if(r.kind=="D")"Профиль" else "О канале"){more=false;v.info()}
+  RowItem(Icons.Outlined.Tune,"Настройки чата","Уведомления и служебные сообщения"){more=false;v.page="roomOptions"}
+  if(thread){
+   val follows=v.following[state.root]?:v.topics.any{it.root.id==state.root}
+   RowItem(Icons.Outlined.Notifications,if(follows)"Отписаться от обсуждения" else "Подписаться на обсуждение"){more=false;v.follow(state.root,!follows)}
+  }
   RowItem(Icons.Outlined.Search,"Поиск в переписке"){more=false;v.page="find"}
   RowItem(Icons.Outlined.Refresh,"Обновить"){more=false;v.reload()}
   RoomOptions(v,r){more=false}
@@ -281,8 +290,8 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
  chosen?.let{p->
   val ctx=LocalContext.current
   FlowSheet({chosen=null},containerColor=colors.surface){
-   if(p.event==null)LazyRow(contentPadding=PaddingValues(horizontal=10.dp)){item{Ico(Icons.Outlined.Add,"Все реакции",accent){chosen=null;reactTo=p}};items(emoji.keys.toList()){name->
-    Line(emoji.getValue(name),M.clip(CircleShape).background(if(v.me in p.reacts[name].orEmpty())colors.primaryContainer else Color.Transparent).clickable{chosen=null;v.react(p,name)}.padding(9.dp),25)
+   if(p.event==null)LazyRow(contentPadding=PaddingValues(horizontal=10.dp)){item{Ico(Icons.Outlined.Add,"Все реакции",accent){chosen=null;reactTo=p}};items(reactionsFor(v.favoriteEmoji,v.recentEmoji)){name->
+    Box(M.clip(CircleShape).background(if(v.me in p.reacts[name].orEmpty())colors.primaryContainer else Color.Transparent).clickable{chosen=null;v.react(p,name)}.padding(9.dp)){Glyph(v,name,25)}
    }}
    if(p.event==null)HorizontalDivider(color=colors.outline)
    Column(M.verticalScroll(rememberScrollState())){
@@ -306,8 +315,10 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
     }
     if(p.event==null)RowItem(Icons.Outlined.Reply,"Ответить"){chosen=null;v.editDraft(v.draft.copy(reply=p,edit=""))}
     if(!thread&&!v.flat(r)&&(p.event==null||p.count>0))RowItem(Icons.Outlined.QuestionAnswer,"Обсуждение"){chosen=null;v.open(r,p.root.ifBlank{p.id},push=true)}
-    RowItem(Icons.Outlined.Forward,"Переслать"){chosen=null;v.forward=p}
-    RowItem(Icons.Outlined.ContentCopy,"Копировать текст"){copy(ctx,p.text.ifBlank{p.eventLabel(v.people)});chosen=null}
+    RowItem(Icons.Outlined.Alarm,"Напомнить"){chosen=null;reminder=p}
+    RowItem(Icons.Outlined.Forward,"Переслать"){chosen=null;v.forwardFiles=false;v.forward=p}
+    if(v.allowTransfer&&p.files.isNotEmpty())RowItem(Icons.Outlined.AttachFile,"Переслать файлы","Оригиналы · "+p.files.size){chosen=null;v.forwardFiles=true;v.forward=p}
+    RowItem(Icons.Outlined.ContentCopy,"Копировать текст"){copy(ctx,p.visibleText().ifBlank{p.eventLabel(v.people)});chosen=null}
     RowItem(Icons.Outlined.Link,"Копировать ссылку"){copy(ctx,v.permalink(p));chosen=null}
     RowItem(Icons.Outlined.BookmarkBorder,if(p.id in v.saved)"Убрать из сохранённых" else "Сохранить"){v.save(p);chosen=null}
     RowItem(Icons.Outlined.PushPin,if(p.pinned)"Открепить" else "Закрепить"){v.pin(p);chosen=null}
@@ -316,6 +327,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
    }
   }
  }
+ reminder?.let{p->Reminder(v,p){reminder=null}}
  del?.let{p->Confirm("Удалить сообщение?","Сообщение будет удалено в Mattermost.",{del=null}){del=null;v.delete(p)}}
 }
 @Composable private fun TimeMark(v:Flow,p:Post,own:Boolean){
@@ -356,7 +368,12 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
  Column(M.fillMaxWidth().background(if(focus)accent.copy(.18f)else Color.Transparent)
   .padding(horizontal=16.dp,vertical=5.dp),horizontalAlignment=Alignment.CenterHorizontally){
   Row(M.widthIn(max=450.dp).clip(RoundedCornerShape(17.dp)).background(colors.surface.copy(.94f))
-   .combinedClickable(onClick=options,onLongClick=options).padding(horizontal=11.dp,vertical=6.dp),
+   .combinedClickable(onClick={
+    val e=p.event
+    val id=e?.targetId?.ifBlank{p.uid}?:p.uid
+    val person=v.people[id]
+    if(person!=null)v.profile=person else if(!e?.targetLogin.isNullOrBlank())v.mention(e!!.targetLogin) else options()
+   },onLongClick=options).padding(horizontal=11.dp,vertical=6.dp),
    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)){
    Icon(icon,null,M.size(16.dp),tint=sub)
    Text(p.eventLabel(v.people),M.weight(1f,false),color=fg.copy(.80f),textAlign=TextAlign.Center,
@@ -366,6 +383,21 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
   }
   if(replies)Line(replyLabel(p.count),M.clip(round).background(colors.surface)
     .clickable(onClick=open).padding(horizontal=12.dp,vertical=5.dp),13,accent,true)
+ }
+}
+@Composable private fun MessageCard(v:Flow,card:PostCard){
+ val ctx=LocalContext.current
+ val tint=accent
+ Column(M.padding(vertical=3.dp).clip(RoundedCornerShape(8.dp))
+  .background(tint.copy(.075f)).drawBehind{drawRect(tint,size=Size(3.dp.toPx(),size.height))}
+  .padding(start=12.dp,end=10.dp,top=8.dp,bottom=8.dp),verticalArrangement=Arrangement.spacedBy(4.dp)){
+  if(card.intro.isNotBlank())Rich(v,card.intro,14)
+  if(card.heading.isNotBlank()){
+   if(card.link.isEmpty())Rich(v,card.heading,v.textSize)
+   else Text(card.heading+" ↗",M.clickable{v.navigateLink(ctx,card.link)},color=tint,fontSize=v.textSize.sp,fontWeight=FontWeight.SemiBold)
+  }
+  if(card.body.isNotBlank())Rich(v,card.body,v.textSize)
+  if(card.caption.isNotBlank())Rich(v,card.caption,13)
  }
 }
 @Composable fun Bubble(v:Flow,p:Post,r:Room,first:Boolean,focus:Boolean,options:()->Unit,save:(FileRef)->Unit,displayRoot:String?=v.chat?.root){
@@ -408,7 +440,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
       if(fg.luminance()>.5f)lerp(personColor,Color.White,.57f) else lerp(personColor,Color.Black,.22f),true);MoodIcon(v,p.uid)}
     }
     val quote=p.text.startsWith("> ")&&p.text.contains("\n\n")
-    val inlineTime=!quote&&p.files.isEmpty()&&p.reacts.isEmpty()&&(p.count==0||v.flat(r)||displayRoot!="")
+    val inlineTime=p.cards.isEmpty()&&!quote&&p.files.isEmpty()&&p.reacts.isEmpty()&&(p.count==0||v.flat(r)||displayRoot!="")
     if(inlineTime)TimedText(v,p,own)
     else if(p.text.isNotBlank()){
      val linkTint=accent
@@ -417,8 +449,19 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
      }
      Rich(v,if(quote)p.text.substringAfter("\n\n")else p.text,v.textSize)
     }
-    p.files.forEach{f->
-     if(f.image){
+    p.cards.forEach{card->MessageCard(v,card)}
+    if(p.cards.any{it.openOriginal}){
+     val ctx=LocalContext.current
+     TextButton({if(v.account!=null)browse(ctx,v.permalink(p))}){Text("Открыть в Mattermost ↗")}
+    }
+    p.files.forEach{raw->
+     val f=resolveAttachment(v,raw)
+     if(f.playable()){
+      Box(M.width(228.dp).height(if(f.video())134.dp else 62.dp).clip(round).background(colors.background).clickable{v.playback=f},contentAlignment=Alignment.Center){
+       if(f.video())VideoCover(v,f)
+       Icon(Icons.Outlined.PlayArrow,"Воспроизвести",M.size(46.dp).clip(CircleShape).background(if(f.video())Color.Black.copy(.55f) else blue).padding(7.dp),tint=Color.White)
+      }
+     }else if(f.image){
       val path="files/"+f.id.seg()
       val image=networkImage(v,path+"/preview",900)
       Box(M.width(228.dp).height(148.dp).clip(round).background(colors.background).clickable{v.picture=path to f.name},contentAlignment=Alignment.Center){
@@ -475,8 +518,24 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
    if(next.text!=d.text)v.editDraft(d.copy(text=next.text),true)
   }
  }
- val picker=rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()){files->if(v.key==owner&&files.isNotEmpty())v.attach(files)}
+ var attachMenu by remember(owner,v.api){mutableStateOf(false)}
+ if(attachMenu&&d.edit.isEmpty()&&!v.sending){
+  ScrollingSheet({attachMenu=false},colors.surface){
+   Line("Прикрепить",M.padding(start=18.dp,bottom=8.dp),18,fg,true)
+   fun choose(kind:AttachmentKind){
+    attachMenu=false
+    if(v.key==owner){
+     val host=generateSequence(context){(it as? ContextWrapper)?.baseContext}.filterIsInstance<MainActivity>().firstOrNull()
+     if(host==null)v.error="Не удалось открыть выбор вложения" else host.attachments.open(kind)
+    }
+   }
+   RowItem(Icons.Outlined.PhotoCamera,"Камера","Сделать снимок"){choose(AttachmentKind.CAMERA)}
+   RowItem(Icons.Outlined.PhotoLibrary,"Галерея","Фото и видео"){choose(AttachmentKind.GALLERY)}
+   RowItem(Icons.Outlined.FolderOpen,"Файлы","Документы и другие вложения"){choose(AttachmentKind.FILES)}
+  }
+ }
  Column(M.fillMaxWidth().background(colors.surface).padding(horizontal=8.dp,vertical=if(compact)2.dp else 8.dp)){
+  if(!compact)MentionSuggestions(v,input,::update)
   if(d.reply!=null||d.edit.isNotEmpty())Row(M.padding(start=8.dp,bottom=if(compact)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically){
    Box(M.size(3.dp,36.dp).background(accent,CircleShape))
    Column(M.weight(1f).padding(start=12.dp)){
@@ -485,11 +544,9 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
    }
    Ico(Icons.Outlined.Close,"Отмена"){if(d.edit.isNotEmpty())v.cancelEdit()else v.editDraft(d.copy(reply=null))}
   }
-  if(d.files.isNotEmpty())LazyRow(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-   itemsIndexed(d.files){i,f->Row(M.background(colors.surfaceVariant,round).padding(start=8.dp),verticalAlignment=Alignment.CenterVertically){
-    Icon(painterResource(R.drawable.paperclip),null,M.size(22.dp),tint=accent);Line(f.name,M.widthIn(max=138.dp),13);Ico(Icons.Outlined.Close,"Убрать"){v.editDraft(d.copy(files=d.files.filterIndexed{j,_->j!=i}))}
-   }}
-  }
+  var markup by remember(owner,v.api){mutableStateOf<Pick?>(null)}
+  markup?.takeIf{file->d.files.any{it===file}}?.let{file->PhotoMarkup(v,file){markup=null}}
+  if(d.files.isNotEmpty())DraftFiles(v,d.files){markup=it}
   if(v.progress>=0)LinearProgressIndicator(progress={v.progress/100f},modifier=M.fillMaxWidth())
   Row(M.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(8.dp)){
    BoxWithConstraints(M.weight(1f).clip(RoundedCornerShape(22.dp)).background(colors.surfaceVariant)){
@@ -511,15 +568,20 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\((https?://[^\s)]+)\)|(https?://
     }
     Row(M.align(Alignment.BottomEnd)){
      Ico(Icons.Outlined.SentimentSatisfiedAlt,"Эмодзи",if(tools)accent else sub){tools=!tools}
-     if(d.edit.isEmpty())IconButton(onClick={picker.launch(arrayOf("*/*"))},modifier=M.size(48.dp)){
+     if(d.edit.isEmpty())IconButton(enabled=!v.sending,onClick={keyboard?.hide();attachMenu=true},modifier=M.size(48.dp)){
       Icon(painterResource(R.drawable.paperclip),"Прикрепить файл",M.size(23.dp),tint=sub)
      }
     }
    }
+   var confirmCommand by remember(owner,d.text){mutableStateOf(false)}
+   val isCommand=d.text.matches(Regex("/[a-zA-Z0-9_-]+(?: .*|)"))&&d.files.isEmpty()&&d.reply==null&&d.edit.isEmpty()
+   if(confirmCommand)AlertDialog(onDismissRequest={confirmCommand=false},title={Text("Команда Mattermost")},text={Text(d.text.take(160))},
+    confirmButton={TextButton({confirmCommand=false;v.command()}){Text("Выполнить")}},
+    dismissButton={TextButton({confirmCommand=false;v.send()}){Text("Отправить текстом")}})
    val enabled=d.text.isNotBlank()||d.files.isNotEmpty()
    val buttonColor by animateColorAsState(if(enabled)blue else colors.primaryContainer,if(v.motion)tween(110)else snap(),label="send")
    Box(M.size(48.dp).clip(CircleShape).background(buttonColor)
-    .combinedClickable(enabled=enabled&&!v.sending,onClick={v.send()},onLongClickLabel="Запланировать отправку",onLongClick=if(d.edit.isEmpty())({schedule=true})else null),contentAlignment=Alignment.Center){
+    .combinedClickable(enabled=enabled&&!v.sending,onClick={if(isCommand)confirmCommand=true else v.send()},onLongClickLabel="Запланировать отправку",onLongClick=if(d.edit.isEmpty())({schedule=true})else null),contentAlignment=Alignment.Center){
     if(v.sending)CircularProgressIndicator(M.size(22.dp),color=Color.White,strokeWidth=2.dp)
     else Icon(if(d.edit.isEmpty())Icons.Outlined.Send else Icons.Outlined.Check,"Отправить",M.size(23.dp),tint=if(enabled)Color.White else accent)
    }

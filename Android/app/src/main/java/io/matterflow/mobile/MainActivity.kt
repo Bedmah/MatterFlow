@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 
 class MainActivity:androidx.activity.ComponentActivity(){
  private val vm get()=(application as FlowApp).flow
+ internal val attachments=AttachmentPicker(this){vm}
  override fun onCreate(state:android.os.Bundle?){
   super.onCreate(state)
   enableEdgeToEdge()
@@ -60,6 +61,11 @@ class MainActivity:androidx.activity.ComponentActivity(){
    }
    MaterialTheme(colorScheme=remember(light,v.selectedTone,v.dark){flowColors(light,v.selectedTone,v.dark==GRAPHITE)}){
     val snack=remember{SnackbarHostState()}
+    v.externalLink?.let{dest->
+     Confirm("Открыть ссылку Mattermost?",v.account?.base.orEmpty()+" · "+dest.value,{v.externalLink=null}){
+      v.externalLink=null;v.follow(dest)
+     }
+    }
     LaunchedEffect(v.error){if(v.error.isNotEmpty()){val s=v.error;snack.showSnackbar(s);if(v.error==s)v.error=""}}
     BackHandler(v.picture!=null||v.profile!=null||v.page!="home"||v.forward!=null||v.tab!=0){
       v.goBack()
@@ -86,7 +92,14 @@ class MainActivity:androidx.activity.ComponentActivity(){
          if(route!="home")BackSurface(v,route+":"+v.tab,true){
          when(route){
           "find"->Find(v)
+          "editProfile"->EditProfile(v)
+          "dictionary"->Dictionary(v)
+          "quick"->ReactionSettings(v)
+          "manageFolders"->FolderManager(v)
+          "roomOptions"->v.chat?.let{RoomSettings(v,it.room)}
           "planned"->Planned(v)
+          "files"->FileSearch(v)
+          "drafts"->Drafts(v)
           "info"->ChannelInfo(v)
           "invite","group"->Invite(v,route=="group")
           "channel"->NewChannel(v)
@@ -96,10 +109,13 @@ class MainActivity:androidx.activity.ComponentActivity(){
          }
          }
         }
-        if(v.offerAlerts&&v.page=="home"&&!v.loading&&v.rooms.isNotEmpty())AlertOffer(v)
+        if(v.guide&&!v.loading&&v.page=="home")SetupGuide(v)
+        else if(v.offerAlerts&&v.page=="home"&&!v.loading&&v.rooms.isNotEmpty())AlertOffer(v)
         v.folderEditor?.let{Folders(v,it)}
+        v.tag?.let{MentionGroup(v,it)}
         v.profile?.let{Profile(v,it)}
         v.picture?.let{Viewer(v,it)}
+        v.playback?.let{Playback(v,it)}
        }
       }
      }
@@ -110,7 +126,9 @@ class MainActivity:androidx.activity.ComponentActivity(){
  }
  override fun onStart(){super.onStart();vm.active(true)}
  override fun onStop(){vm.active(false);super.onStop()}
- override fun onResume(){super.onResume();vm.checkPermission()}
+ internal fun updateBlock()=vm.updateBlock()
+ override fun onResume(){super.onResume();vm.checkPermission();vm.appUpdates.apk.resumed(this)}
+ override fun onPause(){vm.appUpdates.apk.paused(this);super.onPause()}
  override fun onNewIntent(intent:Intent){super.onNewIntent(intent);vm.notice(intent)}
 }
 val night=darkColorScheme(primary=Color(0xFF7CBCFF),background=Color(0xFF121823),surface=Color(0xFF1A2230),surfaceVariant=Color(0xFF242D3A),
@@ -170,6 +188,9 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
  }
 }
 @Composable fun Login(v:Flow){
+ val browser=LocalContext.current
+ var oauth by remember{mutableStateOf(false)}
+ var clientId by remember{mutableStateOf("")}
  var url by remember{mutableStateOf(Lab.base)}
  var login by remember{mutableStateOf(if(Lab.testing)"demo" else "")};var pass by remember{mutableStateOf(if(Lab.testing)"demo" else "")}
  var otp by remember{mutableStateOf("")};var useToken by remember{mutableStateOf(false)}
@@ -195,7 +216,7 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
   Image(painterResource(R.drawable.mark),"MatterFlow",M.size(60.dp))
   Line("MatterFlow",size=26,bold=true)
   Line(if(Lab.testing)"Локальный стенд" else "Вход в Mattermost",size=16,color=sub)
-  Field(url,"Адрес сервера",enabled=!v.loading){url=it;v.loginNote=""}
+  Field(url,"Адрес сервера",enabled=!v.loading){v.cancelLogin();url=it}
   if(allowRoot)Row(M.fillMaxWidth().clip(round).clickable(enabled=!v.loading){embedded=!embedded;v.loginNote=""}.padding(vertical=3.dp),
    verticalAlignment=Alignment.CenterVertically){
    Column(M.weight(1f).padding(end=8.dp)){
@@ -204,9 +225,16 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
    }
    Switch(embedded,{embedded=it;v.loginNote=""},enabled=!v.loading,colors=SwitchDefaults.colors(checkedTrackColor=blue,checkedThumbColor=Color.White,uncheckedTrackColor=colors.surfaceVariant,uncheckedThumbColor=sub,uncheckedBorderColor=Color.Transparent))
   }
+  if(oauth){
+   Field(clientId,"ID публичного OAuth-приложения",enabled=!v.loading){v.cancelLogin();clientId=it}
+   Text("Нужна регистрация OAuth с PKCE в Mattermost. Укажите этот адрес возврата. Браузер использует собственные сертификаты.",color=sub,fontSize=13.sp)
+   Text(APP_CALLBACK,M.clickable{copy(browser,APP_CALLBACK)}.padding(8.dp),color=accent,fontSize=14.sp)
+   Primary("Продолжить в браузере",!v.loading&&url.isNotBlank()&&clientId.isNotBlank()){v.startSSO(browser,url,clientId,allowRoot&&embedded)}
+  }else{
   if(!useToken)Field(login,"Логин или почта",enabled=!v.loading){login=it;v.loginNote=""}
   Field(pass,if(useToken)"Токен доступа" else "Пароль",true,enabled=!v.loading){pass=it;v.loginNote=""}
   if(!useToken)Field(otp,"Код MFA, если требуется",true,enabled=!v.loading){otp=it;v.loginNote=""}
+  }
   if(v.loginNote.isNotBlank()){
    val ink=if(v.loginSuccess)accent else colors.error
    Row(M.fillMaxWidth().bringIntoViewRequester(visible).background(ink.copy(.1f),round).padding(12.dp),verticalAlignment=Alignment.CenterVertically){
@@ -214,11 +242,12 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
     Text(v.loginNote,M.padding(start=10.dp),color=ink,fontSize=14.sp,lineHeight=19.sp)
    }
   }
-  Primary(if(!v.loading)"Войти" else if(probing)"Проверка сервера…" else "Подключение…",!v.loading&&url.isNotBlank()&&pass.isNotBlank()&&(useToken||login.isNotBlank())){submit(false)}
+  if(!oauth)Primary(if(!v.loading)"Войти" else if(probing)"Проверка сервера…" else "Подключение…",!v.loading&&url.isNotBlank()&&pass.isNotBlank()&&(useToken||login.isNotBlank())){submit(false)}
+  if(!Lab.testing)TextButton(onClick={v.cancelLogin();oauth=!oauth;pass="";otp=""},enabled=!v.loading){Text(if(oauth)"Назад ко входу" else "Войти через браузер · SSO")}
   if(!Lab.testing)OutlinedButton({submit(true)},enabled=!v.loading&&url.isNotBlank(),modifier=M.fillMaxWidth(),shape=round){
    Text("Проверить сервер без пароля")
   }
-  TextButton({useToken=!useToken;pass="";otp="";v.loginNote=""},enabled=!v.loading){Text(if(useToken)"Войти с паролем" else "Войти по токену")}
+  if(!oauth)TextButton({useToken=!useToken;pass="";otp="";v.loginNote=""},enabled=!v.loading){Text(if(useToken)"Войти с паролем" else "Войти по токену")}
   Line("Android · "+BuildConfig.VERSION_NAME,size=12,color=sub)
  }
 }
@@ -263,9 +292,10 @@ val avatarColors=listOf(Color(0xFF2878BC),Color(0xFF9460C1),Color(0xFF218781),Co
   if(user&&state!=null&&state!="offline"&&size>=36)Box(M.align(Alignment.BottomEnd).size((size*0.29f).dp).background(when(state){"away"->Color(0xFFEDB347);"dnd","ooo"->Color(0xFFEC6869);else->Color(0xFF55D1A8)},CircleShape).border(2.dp,colors.surface,CircleShape))
  }
 }
-@Composable fun PersonRow(v:Flow,u:Person,detail:String="@"+u.login,onClick:()->Unit){
+@Composable fun PersonRow(v:Flow,u:Person,detail:String="@"+u.login,activeAccount:Boolean=true,onClick:()->Unit){
  Row(M.fillMaxWidth().clickable(onClick=onClick).padding(horizontal=16.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically){
-  Avatar(v,u.id,u.name,42);Column(M.padding(start=12.dp).weight(1f)){NameLine(v,u.name,u.id,16);Line(detail,size=13,color=sub)}
+  val display=if(activeAccount)v.names.visible(u).name else u.login
+  Avatar(v,if(activeAccount)u.id else "",display,42);Column(M.padding(start=12.dp).weight(1f)){NameLine(v,display,if(activeAccount)u.id else "",16);Line(detail,size=13,color=sub)}
  }
 }
 @Composable fun Count(n:Int,hot:Boolean=false,muted:Boolean=false){

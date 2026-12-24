@@ -1,0 +1,15 @@
+Алексеев=alexeev=alekseyev Александров=alexandrov Андреев=andreyev
+Васильев=vasilyev=vasiliev 
+Григорьев=grigoryev=grigoriev Дмитриев=dmitriyev Иванов Ильин=ilyin
+Королёв=korolyov Киселёв=kiselyov Ковалёв=kovalyov Кузьмин=kuzmin
+Кузнецов=kuznecov Лукьянов=lukianov Михайлов=mikhailov=mihaylov
+Николаев=nikolayev Новиков Павлов Петров Семёнов=semyonov Сергеев=sergeyev
+Соловьёв=solovyov=soloviev Смирнов Фёдоров=fyodorov Яковлев=iakovlev
+Зайцев=zaitsev=zaytsev Белов Волков Шведов Жуков Крылов Лебедев
+Романов Дьяков=diakov Бондарь Мельник Шевченко Ткаченко
+Левин Широков Щукин Кузьменко Сидоренко Тимофеев=timofeyev Юдин=yudin=iudin Васильченко
+Ковальчук Журавлёв=zhuravlyov Селезнёв=seleznyov Кошелёв=koshelyov
+Горбачёв=gorbachev=gorbachyov Грачёв=grachyov 
+Савельев=saveliev=savelyev Зиновьев=zinoviev=zinovyev Воробьёв=vorobyev=vorobyov=vorobiev
+Дементьев=dementiev=dementyev Захарьев=zakhariev=zakharyev Поляков=poliakov
+Прокофьев=prokofiev=prokofyev Третьяков=tretiakov

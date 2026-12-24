@@ -15,6 +15,11 @@ class FlowApp:Application(){
  override fun onCreate(){
   super.onCreate()
   createNoticeChannels()
+  // Camera files belong to in-memory drafts only. Discard leftovers from a killed process.
+  val startup=System.currentTimeMillis()
+  kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{
+   captureFolder().listFiles()?.filter{it.isFile&&it.lastModified()<startup}?.forEach{it.delete()}
+  }
   if(Lab.testing)Lab.start(this)
  }
 }

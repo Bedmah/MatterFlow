@@ -12,10 +12,29 @@ class UpdatesTest{
   .request(Request.Builder().url(VERSION_URL).build()).code(code).protocol(Protocol.HTTP_1_1)
   .message("test").body(body.toResponseBody()).build())
 
+ @Test fun apkLocation(){
+  val version="42.11.3"
+  val uri=apkAddress(version)
+  assertEquals("https://github.com/Bedmah/MatterFlow/releases/download/android-v42.11.3/MatterFlow-42.11.3.apk",uri.toString())
+  for(headers in listOf("Authorization","Cookie","Referer"))assertNull(apkRequest(uri).header(headers))
+  for(invalid in listOf("0.0.0",BuildConfig.VERSION_NAME,"0.0.4/..","3.4.5?test","1.2.3#test"))assertThrows(IllegalArgumentException::class.java){apkAddress(invalid)}
+ }
+ @Test fun assetHosts(){
+  val asset="https://release-assets.githubusercontent.com/github-production-release-asset/1/2?test=1"
+  fun ok(url:String)=approvedAsset(Request.Builder().url(url).build().url)
+  assertTrue(ok(asset))
+  for(invalid in listOf(asset.replace("https:","http:"),asset.replace(".com/",".com.test/"),asset.replace(".com/",".com:8443/"),asset.replace("://","://name@"),asset.replace("github-production-","other-")))assertFalse(ok(invalid))
+ }
  @Test fun platformSelection(){
   assertEquals("0.0.1",androidVersion(current))
   assertFalse(newerVersion(androidVersion(current.replace("0.2.1","99.0.0"))!!,"0.0.1"))
   assertEquals("1.10.0",androidVersion("\uFEFF# comment\r\n Android-\"1.10.0\"  \r\nwindows - \"9.9.9\"\r\nios - \"1.0.0\"\r\n"))
+ }
+ @Test fun upgradeFromAndroid002(){
+  val offered=androidVersion("windows - \"0.2.2\"\nandroid - \"0.0.3\"\nmacos - \"0.0.1\"")!!
+  assertTrue(newerVersion(offered,"0.0.2"))
+  assertFalse(newerVersion("0.0.2",offered))
+  assertFalse(newerVersion(offered,offered))
  }
  @Test fun numericalOrder(){
   assertTrue(newerVersion("0.0.10","0.0.9"))

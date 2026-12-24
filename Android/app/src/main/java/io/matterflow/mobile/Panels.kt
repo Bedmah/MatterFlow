@@ -18,6 +18,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.*
@@ -42,7 +43,7 @@ import org.json.*
 }
 @Composable fun Section(title:String){Line(title,M.padding(start=16.dp,top=18.dp,bottom=5.dp),14,accent,true)}
 @Composable fun Accounts(v:Flow,done:()->Unit){
- v.sessions.forEach{s->PersonRow(v,s.user,Uri.parse(s.base).host.orEmpty()){done();if(v.account!=s)v.select(s)}}
+ v.sessions.forEach{s->PersonRow(v,s.user,Uri.parse(s.base).host.orEmpty(),s==v.account){done();if(v.account!=s)v.select(s)}}
  RowItem(Icons.Outlined.Add,"Добавить аккаунт"){done();v.page="login"}
 }
 @Composable fun Choice(selected:Boolean,title:String,action:()->Unit){
@@ -93,6 +94,48 @@ import org.json.*
   if(LocalDensity.current.fontScale<=1.1f&&LocalConfiguration.current.screenWidthDp>=360)Icon(Icons.Outlined.NorthEast,null,M.size(14.dp),tint=sub)
  }
 }
+@Composable private fun UpdateOffer(v:Flow,version:String){
+ val apk=v.appUpdates.apk
+ val ctx=LocalContext.current
+ val blocked=apk.access==InstallAccess.BLOCKED
+ Column(M.fillMaxWidth().padding(16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+  Line("MatterFlow "+BuildConfig.VERSION_NAME+" → "+version,size=17,bold=true,n=2)
+  if(blocked)Line("Установка приложений ограничена настройками устройства.",color=sub,n=4)
+  else when(apk.phase){
+   ApkPhase.IDLE->Button({apk.download(version)},M.fillMaxWidth()){Text("Обновить в приложении")}
+   ApkPhase.DOWNLOADING->{
+    val pct=apk.progress
+    if(pct<0)LinearProgressIndicator(M.fillMaxWidth())
+    else LinearProgressIndicator(progress={pct/100f},modifier=M.fillMaxWidth())
+    Row(verticalAlignment=Alignment.CenterVertically){
+     Line(if(pct<0)"Загрузка APK…" else "Загрузка · $pct%",M.weight(1f),14,sub,n=2)
+     TextButton({apk.cancel()}){Text("Отмена")}
+    }
+   }
+   ApkPhase.CHECKING,ApkPhase.INSTALLING->{
+    LinearProgressIndicator(M.fillMaxWidth())
+    Line(if(apk.installing)"Ожидаем установщик Android…" else "Проверяем APK…",color=sub,n=2)
+   }
+   ApkPhase.READY,ApkPhase.CONFIRM->{
+    if(apk.access==InstallAccess.ASK){
+     Line("APK скачан. Разрешите MatterFlow запрашивать установку приложений в настройках Android, затем вернитесь сюда.",size=14,color=sub,n=8)
+     Button({
+      try{ctx.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,Uri.parse("package:"+ctx.packageName)))}
+      catch(_:RuntimeException){v.error="Откройте настройки установки приложений в Android"}
+     },M.fillMaxWidth()){Text("Открыть настройки Android")}
+    }else{
+     val reason=v.updateBlock()
+     Line(reason?:"Версия и подпись проверены. Установку нужно подтвердить в Android.",size=14,color=sub,n=8)
+     Button({apk.install(v,version)},M.fillMaxWidth(),enabled=reason==null){Text(if(apk.phase==ApkPhase.CONFIRM)"Продолжить" else "Установить обновление")}
+    }
+    if(!apk.installing)TextButton({apk.discard()}){Text("Удалить скачанный APK")}
+   }
+  }
+  if(apk.problem.isNotEmpty())Line(apk.problem,size=14,color=colors.error,n=6)
+  OutlinedButton({browse(ctx,PROJECT_URL+"/releases/tag/android-v"+version)},M.fillMaxWidth()){Text("Скачать с GitHub")}
+ }
+ HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
+}
 @Composable fun Settings(v:Flow){
  LaunchedEffect(v.appUpdates){v.appUpdates.onSettings()}
  val ctx=LocalContext.current
@@ -115,11 +158,14 @@ import org.json.*
     Icon(Icons.Outlined.ExpandMore,"Аккаунты",tint=sub)
    }
    HorizontalDivider(M.padding(start=54.dp),color=colors.outline)
+   RowItem(Icons.Outlined.Tune,"Быстрая настройка"){v.guide=true}
+   RowItem(Icons.Outlined.ManageAccounts,"Изменить профиль"){v.page="editProfile"}
    RowItem(Icons.Outlined.AccountCircle,"Мой статус",v.presence[v.me]?.let(::status).orEmpty()){statusMenu=true}
    RowItem(Icons.Outlined.BookmarkBorder,"Сохранённые сообщения"){v.collection(true)}
+   RowItem(Icons.Outlined.Edit,"Черновики"){v.page="drafts"}
    RowItem(Icons.Outlined.ScheduleSend,"Запланированные сообщения"){v.page="planned"}
    if(v.jiraHost.isNotBlank())RowItem(Icons.Outlined.Assignment,"Мои заявки Jira"){v.tickets()}
-   if(v.express.isNotBlank())RowItem(Icons.Outlined.OpenInBrowser,"Открыть eXpress","В системном браузере"){browse(ctx,v.express)}
+   if(v.express.isNotBlank())RowItem(Icons.Outlined.OpenInBrowser,"Открыть eXpress","Вкладка браузера"){if(!secureTab(ctx,v.express))v.error="Не удалось открыть eXpress"}
    RowItem(Icons.Outlined.Hub,"Подключения","Jira Data Center и eXpress"){v.page="connections"}
    HorizontalDivider(M.padding(horizontal=18.dp),color=colors.outline)
    BoxWithConstraints(M.fillMaxWidth().padding(10.dp)){
@@ -129,10 +175,30 @@ import org.json.*
      val newer=v.appUpdates.available
      Row(M.width(width)){
       if(newer==null)ProjectLink(Icons.Outlined.Code,"GitHub","MatterFlow",PROJECT_URL)
-      else ProjectLink(Icons.Outlined.SystemUpdate,"GitHub","Новая $newer",PROJECT_URL+"/releases",true)
+      else ProjectLink(Icons.Outlined.SystemUpdate,"GitHub","Новая $newer",PROJECT_URL,true)
      }
     }
    }
+  }
+  OptionGroup("Обновления"){
+   val updates=v.appUpdates
+   updates.available?.let{UpdateOffer(v,it)}
+   SwitchLine(Icons.Outlined.Update,"Автопроверка","Проверять версию на GitHub, когда приложение открыто",updates.automatic,updates::enable)
+   if(updates.automatic)SwitchLine(Icons.Outlined.CloudDownload,"Автозагрузка по Wi-Fi","Только в безлимитной сети. Установку подтверждаете вы.",updates.apk.wifi,updates.apk::auto)
+   HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
+   Row(M.fillMaxWidth().clickable(enabled=!updates.checking){updates.checkNow()}.padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+    if(updates.checking)CircularProgressIndicator(M.size(22.dp),color=accent,strokeWidth=2.dp)
+    else Icon(Icons.Outlined.Refresh,null,M.size(22.dp),tint=accent)
+    Column(M.weight(1f).padding(start=12.dp)){
+     Line("Проверить сейчас",size=16,color=accent,n=2)
+     Line(updates.detail,size=13,color=sub,n=2)
+     if(!updates.checking&&updates.checkedAt.isNotBlank())Line("Проверка · "+updates.checkedAt,size=12,color=sub)
+    }
+   }
+  }
+  ListSettings(v)
+  OptionGroup("Имена сотрудников"){
+   NameSettings(v)
   }
   OptionGroup("Оформление"){
    BoxWithConstraints(M.padding(10.dp).fillMaxWidth().clip(round).background(colors.surfaceVariant).padding(4.dp)){
@@ -182,6 +248,9 @@ import org.json.*
   }
   Spacer(M.height(12.dp))
   OptionGroup("Переписка"){
+   RowItem(Icons.Outlined.FolderOpen,"Управление папками"){v.page="manageFolders"}
+   RowItem(Icons.Outlined.AddReaction,"Быстрые реакции"){v.page="quick"}
+   if(v.checkWords)RowItem(Icons.Outlined.MenuBook,"Личный словарь","Слов · "+v.personal.size){v.page="dictionary"}
    SwitchLine(Icons.Outlined.Spellcheck,"Проверка орфографии","Русский и английский на устройстве. Коснитесь подчёркнутого слова для исправления.",v.checkWords,v::enableSpelling)
    SwitchLine(Icons.Outlined.QuestionAnswer,"Личные чаты без тредов","Показывать все ответы в основной переписке один на один",v.flatDM){v.setInline(it)}
   }
@@ -212,20 +281,6 @@ import org.json.*
    }
    if(v.alerts)RowItem(Icons.Outlined.BatteryStd,"Работа в фоне","Если уведомления задерживаются, проверьте ограничения батареи"){
     ctx.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+ctx.packageName)))
-   }
-  }
-  OptionGroup("Обновления"){
-   val updates=v.appUpdates
-   SwitchLine(Icons.Outlined.Update,"Автопроверка","Проверять версию на GitHub, когда приложение открыто",updates.automatic,updates::enable)
-   HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
-   Row(M.fillMaxWidth().clickable(enabled=!updates.checking){updates.checkNow()}.padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
-    if(updates.checking)CircularProgressIndicator(M.size(22.dp),color=accent,strokeWidth=2.dp)
-    else Icon(Icons.Outlined.Refresh,null,M.size(22.dp),tint=accent)
-    Column(M.weight(1f).padding(start=12.dp)){
-     Line("Проверить сейчас",size=16,color=accent,n=2)
-     Line(updates.detail,size=13,color=sub,n=2)
-     if(!updates.checking&&updates.checkedAt.isNotBlank())Line("Проверка · "+updates.checkedAt,size=12,color=sub)
-    }
    }
   }
   Spacer(M.height(12.dp))
@@ -285,42 +340,6 @@ import org.json.*
  Slider(value.toFloat(),{update(kotlin.math.round(it).toInt())},M.fillMaxWidth(),
   valueRange=limits.first.toFloat()..limits.last.toFloat(),onValueChangeFinished=save)
 }
-@Composable fun Services(v:Flow,section:String){
- var url by remember{mutableStateOf(v.jiraHost)};var token by remember{mutableStateOf("")};var ex by remember{mutableStateOf(v.express)}
- val ctx=LocalContext.current
- Column{
-  Bar(when(section){"connections"->"Подключения";"jira"->"Мои заявки";else->v.issue?.s("key")?:"Заявка"},v::back)
-  if(section=="connections")Column(M.verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-   Line("Jira Data Center",bold=true);Line("Доступ только для чтения. Адрес и токен сохраняются зашифрованными.",color=sub,n=4)
-   Field(url,"Сервер HTTPS"){url=it};Field(token,"Персональный токен Jira",true){token=it}
-   Line("eXpress",bold=true);Field(ex,"Адрес веб-клиента HTTPS"){ex=it}
-   Line("Веб-клиент откроется в браузере телефона.",color=sub,n=3)
-   Primary("Сохранить"){runCatching{v.integrations(url,token,ex)}.onFailure{v.error="Проверьте адреса и токен Jira"}}
-  }else if(section=="jira")LazyColumn{
-   if(v.jiraLoading)item{LinearProgressIndicator(M.fillMaxWidth())}
-   if(v.issues.isEmpty()&&!v.jiraLoading)item{Empty("Нет загруженных заявок")}
-   if(v.truncated)item{RowItem(Icons.Outlined.OpenInBrowser,"Показаны первые 80 заявок","Открыть все в Jira"){browse(ctx,v.jiraHost+"/issues/?jql=assignee%3DcurrentUser%28%29")}}
-   items(v.issues){j->val f=j.o("fields")
-    Column(M.fillMaxWidth().clickable{v.ticket(j.s("key"))}.padding(16.dp)){
-     Line(j.s("key")+" · "+f.o("status").s("name"),color=accent,bold=true)
-     Line(f.s("summary"),n=3)
-     Line(f.o("priority").s("name")+" · "+f.s("updated").take(10),size=13,color=sub)
-    };HorizontalDivider(color=colors.outline)
-   }
-  }else v.issue?.let{issue->
-   val f=issue.o("fields")
-   Column(M.verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-    Line(f.s("summary"),size=19,bold=true,n=12)
-    Line(f.o("status").s("name")+" · "+f.o("priority").s("name"),color=accent)
-    Line(f.o("reporter").s("displayName"),color=sub)
-    Text(f.s("description"),color=fg)
-    TextButton({browse(ctx,v.jiraHost+"/browse/"+Uri.encode(issue.s("key")))}){Text("Открыть оригинал")}
-    if(f.o("comment").optInt("total")>f.o("comment").a("comments").length())Text("Часть комментариев доступна в оригинале",color=sub)
-    f.o("comment").a("comments").rows().forEach{c->HorizontalDivider(color=colors.outline);Line(c.o("author").s("displayName"),bold=true);Text(c.s("body"),color=fg)}
-   }
-  }
- }
-}
 @Composable fun ChannelInfo(v:Flow){
  val r=v.chat?.room?:return
  Column{Bar("О канале",v::back)
@@ -368,6 +387,209 @@ import org.json.*
  Column{Bar("Поиск в чате",v::back);SearchBox(q,"Текст сообщения"){q=it}
   if(v.searching)LinearProgressIndicator(M.fillMaxWidth())
   LazyColumn{items((v.results.posts+v.posts).filter{q.isNotBlank()&&it.ch==v.chat?.room?.id&&(it.text.contains(q,true)||it.event!=null&&it.eventLabel(v.people).contains(q,true))}.distinctBy{it.id}){p->PostRow(v,p)}}
+ }
+}
+@Composable private fun NameSettings(v:Flow){
+ val book=v.names
+ val choice=book.choice
+ var open by remember(v.account?.scope){mutableStateOf(false)}
+ val modes=listOf("Как в Mattermost","Имя и фамилия","Никнейм или ФИО","Логин")
+ RowItem(Icons.Outlined.Badge,"Отображение имён",if(book.locked)"Управляется сервером" else modes[choice.mode]){open=!open}
+ AnimatedVisibility(open){
+  Column(M.padding(bottom=10.dp)){
+   if(book.locked){
+    Text("Настройки сервера ещё загружаются или администратор зафиксировал формат имён.",M.padding(horizontal=16.dp),color=sub)
+   }else{
+    FlowRow(M.padding(horizontal=14.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+     modes.forEachIndexed{i,name->Choice(choice.mode==i,name){book.update(choice.copy(mode=i))}}
+    }
+    if(!book.policy.full||book.policy.mode==3){
+     Text(if(!book.policy.full)"Сервер ограничил показ полных имён." else "Для перевода выберите «Имя и фамилия».",M.padding(16.dp),color=sub)
+    }else{
+     SwitchLine(Icons.Outlined.Translate,"Показывать русские ФИО кириллицей","На устройстве. Возможны ошибки, оригинал можно сверить в профиле.",choice.translate){book.update(choice.copy(translate=it))}
+     if(choice.translate){
+      SwitchLine(Icons.Outlined.Language,"Принудительная транслитерация","Включая незнакомые имена. Риск ошибок выше.",choice.force){book.update(choice.copy(force=it))}
+      var sample by remember(v.account?.scope){mutableStateOf("")}
+      val answer by produceState("",sample,choice.force){
+       value=""
+       if(sample.isNotBlank()){delay(150);value=book.preview(sample,choice.force)?:"Останется исходное написание"}
+      }
+      Column(M.padding(horizontal=16.dp),verticalArrangement=Arrangement.spacedBy(6.dp)){
+       Field(sample,"Проверить написание"){sample=it.take(180)}
+       if(answer.isNotEmpty())Text(answer,color=accent)
+      }
+     }
+    }
+   }
+  }
+ }
+}
+
+@Composable internal fun SetupGuide(v:Flow){
+ val book=v.names
+ val canTranslate=!book.locked&&book.policy.full
+ var step by rememberSaveable{mutableIntStateOf(0)}
+ var translate by rememberSaveable{mutableStateOf(book.choice.cyrillic)}
+ var force by rememberSaveable{mutableStateOf(book.choice.cyrillic&&book.choice.force)}
+ var flat by rememberSaveable{mutableStateOf(v.flatDM)}
+ var theme by rememberSaveable{mutableIntStateOf(v.dark)}
+ var spelling by rememberSaveable{mutableStateOf(v.checkWords)}
+ var notify by rememberSaveable{mutableStateOf(v.alerts&&v.allowed)}
+ var policy by rememberSaveable{mutableStateOf(v.noticeMode)}
+ var waiting by rememberSaveable{mutableStateOf(false)}
+ var openAfterGrant by rememberSaveable{mutableStateOf(false)}
+ var visited by rememberSaveable{mutableStateOf(false)}
+ var noticeError by rememberSaveable{mutableStateOf("")}
+ val context=LocalContext.current
+ fun openConnection(){
+  noticeError=""
+  try{
+   context.createNoticeChannels()
+   context.startActivity(context.channelSettingsIntent(SERVICE_CHANNEL))
+   visited=true
+  }catch(_:RuntimeException){
+   noticeError="В настройках Android откройте уведомления MatterFlow и отключите только «Фоновая связь»."
+  }
+ }
+ val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){ok->
+  waiting=false
+  if(openAfterGrant){
+   openAfterGrant=false
+   v.checkPermission()
+   if(ok&&v.allowed)openConnection()
+   else{
+    notify=false
+    noticeError="Чтобы получать сообщения в фоне, разрешите уведомления MatterFlow и включите категорию «Сообщения» в Android."
+   }
+  }else{
+   val enabled=ok&&context.canNotify()
+   v.alerts(enabled)
+   if(!enabled)v.error="Уведомления отключены. Разрешить их можно в настройках Android."
+   v.dismissGuide()
+  }
+ }
+ fun finish(){
+  if(waiting)return
+  if(canTranslate){
+   val choice=book.choice.fromGuide(translate,force)
+   if(choice!=book.choice)book.update(choice)
+  }
+  if(v.dark!=theme){v.dark=theme;v.prefs()}
+  if(spelling!=v.checkWords)v.enableSpelling(spelling)
+  if(flat!=v.flatDM)v.setInline(flat)
+  if(!v.limitedPreview&&policy!=v.noticeMode)v.configureNotices(policy)
+  if(notify&&!v.allowed&&android.os.Build.VERSION.SDK_INT>=33){
+   waiting=true;permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+  }else{
+   if(notify!=(v.alerts&&v.allowed))v.alerts(notify)
+   v.dismissGuide()
+  }
+ }
+ val light=if(theme==0)isSystemInDarkTheme().not() else theme==2
+ val scheme=remember(light,theme,v.toneFor(theme)){flowColors(light,v.toneFor(theme),theme==GRAPHITE)}
+ val titles=listOf("Имена и ответы","Вид чатов","Уведомления")
+ val pages=listOf("Общение","Оформление","Приватность")
+ androidx.compose.ui.window.Dialog({if(!waiting)v.dismissGuide()},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,dismissOnClickOutside=false)){
+  MaterialTheme(colorScheme=scheme){
+   Box(M.fillMaxSize().safeDrawingPadding().padding(horizontal=14.dp,vertical=10.dp),contentAlignment=Alignment.Center){
+    Column(M.widthIn(max=480.dp).fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(colors.surface)){
+     Row(M.fillMaxWidth().padding(start=18.dp,top=6.dp,end=6.dp),verticalAlignment=Alignment.CenterVertically){
+      Icon(painterResource(R.drawable.mark),null,M.size(27.dp),tint=Color.Unspecified)
+      Line("MatterFlow · "+BuildConfig.VERSION_NAME,M.weight(1f).padding(start=9.dp),15,fg,true)
+      Ico(Icons.Outlined.Close,"Пропустить"){if(!waiting)v.dismissGuide()}
+     }
+     Row(M.padding(horizontal=18.dp,vertical=4.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+      repeat(3){i->
+       val fill by animateColorAsState(if(i<=step)accent else colors.outline.copy(.45f),if(v.motion)tween(150)else snap(),label="step")
+       Box(M.weight(1f).height(4.dp).background(fill,CircleShape))
+      }
+     }
+     Column(M.weight(1f,fill=false).fillMaxWidth().verticalScroll(key(step){rememberScrollState()})){
+      Line("Шаг "+(step+1)+" из 3 · "+pages[step],M.padding(start=18.dp,top=12.dp),13,accent,true)
+      Text(titles[step],M.padding(start=18.dp,top=3.dp,bottom=12.dp),fontSize=23.sp,fontWeight=FontWeight.Bold,color=fg)
+      val cyrillic=translate&&canTranslate
+      val display=if(cyrillic)"Анна Соколова" else "Anna Sokolova"
+      Row(M.padding(horizontal=16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.background).padding(14.dp),
+       horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
+       Box(M.size(40.dp).background(blue,CircleShape),contentAlignment=Alignment.Center){
+        if(step==2)Icon(Icons.Outlined.NotificationsNone,null,tint=Color.White)
+        else Line(if(cyrillic)"АС" else "AS",color=Color.White,bold=true)
+       }
+       Column(M.weight(1f)){
+        val hidden=step==2&&(v.limitedPreview||policy==NoticeMode.HIDDEN||!notify)
+        Line(if(hidden)"MatterFlow" else display,size=15,bold=true)
+        Line(when{
+         step==2&&!notify->"Уведомления в фоне выключены"
+         step==2&&(v.limitedPreview||policy!=NoticeMode.FULL)->"Новое сообщение"
+         step==0&&!flat->"Встречаемся в 12?  ·  2 ответа"
+         else->"Встречаемся в 12?"
+        },size=14,color=sub,n=2)
+       }
+      }
+      Spacer(M.height(8.dp))
+      when(step){
+       0->{
+        if(canTranslate){
+         SwitchLine(Icons.Outlined.Translate,"Имена кириллицей","Переводить знакомые имена на устройстве.",translate){
+          translate=it
+          if(!it)force=false
+         }
+         HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
+         SwitchLine(Icons.Outlined.Language,"Принудительный перевод","Транслитерировать и незнакомые имена. Возможны ошибки.",force){
+          force=it
+          if(it)translate=true
+         }
+        }else RowItem(Icons.Outlined.Lock,"Имена кириллицей",if(!v.policyReady)"Ждём настройки сервера" else "Формат имён ограничен сервером",sub){}
+        HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
+        SwitchLine(Icons.Outlined.Forum,"Личные чаты без тредов","Показывать все ответы в переписке один на один. В группах и каналах обсуждения останутся.",flat){flat=it}
+       }
+       1->{
+        FlowRow(M.padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+         listOf("Система","Тёмная","Светлая","Графит").forEachIndexed{i,t->Choice(theme==i,t){theme=i}}
+        }
+        SwitchLine(Icons.Outlined.Spellcheck,"Проверка орфографии","Русский и английский на устройстве, без автозамены.",spelling){spelling=it}
+       }
+       else->{
+        SwitchLine(Icons.Outlined.NotificationsActive,"Уведомления в фоне","Получать сообщения, когда приложение свёрнуто.",notify){
+         notify=it;noticeError=""
+        }
+        if(noticeError.isNotEmpty())Text(noticeError,M.padding(horizontal=16.dp,vertical=6.dp),color=colors.error,fontSize=13.sp)
+        if(notify){
+         val hidden=v.connectionHidden
+         val blocked=visited&&!v.allowed
+         val hint=when{
+          blocked->"В Android отключены уведомления чатов. Включите «Сообщения» и разрешите уведомления MatterFlow."
+          hidden->"Служебное уведомление скрыто. Сообщения чатов останутся включены."
+          visited->"Уведомление пока видно. Отключите только «Фоновая связь» в Android."
+          else->"В Android отключите только «Фоновая связь». Уведомления чатов останутся включены."
+         }
+         Box(M.padding(horizontal=14.dp,vertical=4.dp).clip(round).background(colors.background)){
+          RowItem(if(hidden)Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+           if(hidden)"Показать уведомление о связи" else "Скрыть уведомление о связи",hint,accent){
+           if(!waiting){
+            if(!v.allowed&&android.os.Build.VERSION.SDK_INT>=33){
+             openAfterGrant=true;waiting=true
+             permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            }else openConnection()
+           }
+          }
+         }
+         HorizontalDivider(M.padding(horizontal=16.dp,vertical=8.dp),color=colors.outline)
+         if(v.limitedPreview)Text("Сервер скрывает текст уведомлений.",M.padding(horizontal=16.dp),color=sub)
+         else for(mode in NoticeMode.entries)RowItem(if(policy==mode)Icons.Outlined.RadioButtonChecked else Icons.Outlined.RadioButtonUnchecked,mode.label,color=if(policy==mode)accent else fg){policy=mode}
+        }
+       }
+      }
+      Text("Изменить выбор можно в настройках.",M.padding(horizontal=18.dp,vertical=8.dp),color=sub,fontSize=13.sp)
+     }
+     Row(M.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+      TextButton({if(step>0)step-- else v.dismissGuide()},enabled=!waiting){Text(if(step==0)"Пропустить" else "Назад")}
+      Spacer(M.weight(1f))
+      Button(onClick={if(step<2)step++ else finish()},enabled=!waiting,colors=ButtonDefaults.buttonColors(containerColor=blue,contentColor=Color.White)){Text(if(step==2)"Готово" else "Далее")}
+     }
+    }
+   }
+  }
  }
 }
 

@@ -7,6 +7,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -35,13 +36,14 @@ import kotlinx.coroutines.*
   issues=withContext(Dispatchers.Default){checker.check(value)}
  }
  val composition=input.composition
- val marks=remember(value,issues,ignored,composition){
-  issues.filter{it.end<=value.length&&value.regionMatches(it.start,it.word,0,it.word.length)&&it.word.lowercase() !in ignored&&
+ val marks=remember(value,issues,ignored,composition,v.personal){
+  issues.filter{it.end<=value.length&&value.regionMatches(it.start,it.word,0,it.word.length)&&it.word.lowercase() !in ignored&&it.word.lowercase() !in v.personal&&
    (composition==null||composition.max<=it.start||composition.min>=it.end)}
  }
  val current by rememberUpdatedState(marks)
  val color=if(fg.luminance()>.5f)Color(0xFFFF777D)else Color(0xFFD22D43)
- val scroll=rememberScrollState()
+ val scroll=key(owner){rememberScrollState()}
+ val tint=accent
  // Scroll the text and the decoration together, including wrapped and bidirectional lines.
  val measured=layout
  val maxHeight=with(density){
@@ -51,7 +53,16 @@ import kotlinx.coroutines.*
  }
  Box(M.fillMaxWidth(),contentAlignment=Alignment.CenterStart){
   if(value.isEmpty())Line(if(v.chat?.root=="")"Сообщение" else "Ответ",color=sub,size=16)
-  BasicTextField(input,change,M.focusRequester(focus).fillMaxWidth().heightIn(max=maxHeight).verticalScroll(scroll)
+  BasicTextField(input,change,M.focusRequester(focus).fillMaxWidth().heightIn(max=maxHeight).drawWithContent{
+    drawContent()
+    val total=scroll.maxValue
+    if(total in 1 until Int.MAX_VALUE){
+     val height=(size.height*size.height/(size.height+total)).coerceIn(minOf(size.height,10.dp.toPx()),size.height)
+     val y=(size.height-height)*scroll.value/total
+     val x=size.width-1.6.dp.toPx()
+     drawLine(tint.copy(.67f),Offset(x,y),Offset(x,y+height),2.5.dp.toPx(),StrokeCap.Round)
+    }
+   }.verticalScroll(scroll).padding(end=6.dp)
    .pointerInput(owner,enabled,value){
     if(enabled)awaitEachGesture{
      // Observe without claiming the gesture. A focused TextField consumes taps
@@ -108,6 +119,7 @@ import kotlinx.coroutines.*
    },enabled=!v.sending,cursorBrush=SolidColor(accent),onTextLayout={layout=it},
    textStyle=TextStyle(color=fg,fontSize=16.sp,lineHeight=21.sp))
   LaunchedEffect(input.selection,layout,scroll.viewportSize){
+   if(scroll.isScrollInProgress&&layout?.layoutInput?.text?.text!=value)return@LaunchedEffect
    val result=layout?:return@LaunchedEffect
    if(result.layoutInput.text.text==value&&scroll.viewportSize>0){
     val line=result.getLineForOffset(input.selection.end)
@@ -134,6 +146,7 @@ import kotlinx.coroutines.*
      })
     }
     HorizontalDivider(color=colors.outline)
+    if(validDictionaryWord(m.word))DropdownMenuItem(text={Line("Добавить в словарь",color=accent)},onClick={v.word(m.word,true);selected=null})
     DropdownMenuItem(text={Line("Пропустить",color=sub)},onClick={ignored=ignored+m.word.lowercase();selected=null})
    }
   }

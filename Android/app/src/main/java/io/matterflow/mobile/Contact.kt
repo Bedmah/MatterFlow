@@ -96,7 +96,7 @@ import java.time.format.DateTimeFormatter
 @Composable fun Profile(v:Flow,initial:Person){
  val ctx=LocalContext.current
  val id=initial.id;val a=v.api?:return
- val u=v.people[id]?:initial
+ val u=v.names.visible(initial)
  var extra by remember(id){mutableStateOf(listOf<Pair<String,String>>())}
  var loading by remember(id){mutableStateOf(true)}
  var issue by remember(id){mutableStateOf(false)}
@@ -104,7 +104,7 @@ import java.time.format.DateTimeFormatter
   v.watch(id,true)
   try{
    val full=withContext(Dispatchers.IO){person(a.get("users/"+id.seg()))}
-   if(full.id==id&&v.api===a)v.people[id]=full
+   if(full.id==id&&v.api===a)v.names.accept(full)
   }catch(e:CancellationException){throw e}catch(_:Exception){issue=true}
   try{
    extra=withContext(Dispatchers.IO){
@@ -134,7 +134,26 @@ import java.time.format.DateTimeFormatter
    if(id!=v.me)Button({v.direct(u)},modifier=M.padding(vertical=10.dp),colors=ButtonDefaults.buttonColors(containerColor=blue,contentColor=Color.White)){
     Icon(Icons.Outlined.ChatBubbleOutline,null,M.size(18.dp));Spacer(M.width(8.dp));Text("Написать")
    }
-   val rows=(listOf("Логин" to u.login.takeIf{it.isNotBlank()}?.let{"@"+it}.orEmpty(),"Почта" to u.mail.takeIf{it.contains("@")&&!it.contains("*")}.orEmpty(),"Никнейм" to u.nick)+extra+listOf("Местное время" to timezone)).filter{it.second.isNotBlank()}
+   if(id!=v.me){
+    var alias by remember(a,id){mutableStateOf<String?>(null)}
+    TextButton(onClick={alias=v.names.aliases[id].orEmpty()}){
+     Icon(Icons.Outlined.Edit,null,M.size(17.dp));Spacer(M.width(6.dp))
+     Text(if(id in v.names.aliases)"Изменить подпись" else "Подписать для себя")
+    }
+    alias?.let{value->
+     AlertDialog(onDismissRequest={alias=null},title={Text("Подпись на этом устройстве")},text={
+      Column{
+       Field(value,"Имя в списке чатов"){alias=it.take(80)}
+       Text("Только для вашего аккаунта. Логин и профиль в Mattermost сохранятся. Очистите поле, чтобы вернуть обычное имя.",fontSize=13.sp,color=sub)
+      }
+     },confirmButton={TextButton({v.labelUser(id,value);alias=null}){Text("Сохранить")}},dismissButton={TextButton({alias=null}){Text("Отмена")}})
+    }
+   }
+   v.board.links[id]?.let{list->
+    Section("Активные заявки")
+    for(ticket in list)IssueCard(v,ticket,id)
+   }
+   val rows=(listOf("Исходное написание" to v.names.policy.original(u).orEmpty(),"Логин" to u.login.takeIf{it.isNotBlank()}?.let{"@"+it}.orEmpty(),"Почта" to u.mail.takeIf{it.contains("@")&&!it.contains("*")}.orEmpty(),"Никнейм" to u.nick)+extra+listOf("Местное время" to timezone)).filter{it.second.isNotBlank()}
    HorizontalDivider(color=colors.outline)
    if(loading)LinearProgressIndicator(M.fillMaxWidth())
    rows.forEach{(n,s)->ContactField(n,s){copy(ctx,s)}}

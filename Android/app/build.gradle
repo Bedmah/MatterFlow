@@ -12,9 +12,10 @@ android {
   applicationId="io.matterflow.mobile"
   minSdk=28
   targetSdk=36
-  versionCode=15
+  versionCode=21
+  testInstrumentationRunner="androidx.test.runner.AndroidJUnitRunner"
   buildConfigField "boolean","PUBLIC_VERSION_TEST","false"
-  versionName="0.0.2"
+  versionName="0.0.3"
  }
  // Optional artwork for local builds. The directory is outside the source tree.
  if(project.hasProperty("mfLocalArt")) {
@@ -25,11 +26,13 @@ android {
  buildFeatures { compose=true; buildConfig=true }
  compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }
  buildTypes {
-  debug { buildConfigField "boolean","PUBLIC_VERSION_TEST", (project.findProperty("mfPublicVersionTest")=="true").toString(); applicationIdSuffix=".lab"; debuggable=false; minifyEnabled=true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
+  debug { buildConfigField "boolean","PUBLIC_VERSION_TEST", (project.findProperty("mfPublicVersionTest")=="true").toString(); applicationIdSuffix=project.hasProperty("mfDeviceTests")?".parityqa":".lab"; debuggable=project.hasProperty("mfDeviceTests"); minifyEnabled=!project.hasProperty("mfDeviceTests"); proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
   release { minifyEnabled=true; shrinkResources=true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
  }
 }
 dependencies {
+ androidTestImplementation "androidx.test:runner:1.5.2"
+ androidTestImplementation "junit:junit:4.13.2"
  debugImplementation "com.squareup.okhttp3:mockwebserver:4.12.0"
  debugImplementation "com.squareup.okhttp3:okhttp-tls:4.12.0"
  implementation "com.caverock:androidsvg-aar:1.4"
@@ -41,6 +44,7 @@ dependencies {
  implementation "androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4"
  implementation "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
  implementation "com.squareup.okhttp3:okhttp:4.12.0"
+ implementation "androidx.media3:media3-exoplayer:1.11.2"
  testImplementation "junit:junit:4.13.2"
  testImplementation "org.json:json:20250107"
 }

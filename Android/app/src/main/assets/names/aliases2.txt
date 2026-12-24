@@ -1,0 +1,13 @@
+Александрович=alexandrovich Александровна=alexandrovna Алексеевич=alexeevich=alekseyevich Алексеевна=alexeevna=alekseyevna
+Андреевич=andreyevich Андреевна=andreyevna Анатольевич=anatolievich=anatolyevich Анатольевна=anatolievna=anatolyevna
+Антонович Антоновна Артёмович=artyomovich Артёмовна=artyomovna Борисович Борисовна
+Валерьевич=valerievich=valeryevich Валерьевна=valerievna=valeryevna Васильевич=vasilievich=vasilyevich Васильевна=vasilievna=vasilyevna
+Викторович Викторовна Витальевич=vitalievich=vitalyevich Витальевна=vitalievna=vitalyevna Владимирович Владимировна
+Владиславович Владиславовна Вячеславович Вячеславовна Григорьевич=grigorievich=grigoryevich Григорьевна=grigorievna=grigoryevna
+Геннадьевич=gennadievich Геннадьевна=gennadievna
+Денисович Денисовна Дмитриевич=dmitriyevich Дмитриевна=dmitriyevna Евгеньевич=evgenievich=evgenyevich Евгеньевна=evgenievna=evgenyevna
+Иванович Ивановна Игоревич Игоревна Ильич Ильинична=ilyinichna Константинович Константиновна
+Леонидович Леонидовна Максимович=maximovich Максимовна=maximovna Михайлович=mikhailovich Михайловна=mikhailovna
+Николаевич=nikolayevich Николаевна=nikolayevna Олегович Олеговна Павлович Павловна Петрович Петровна
+Романович Романовна Сергеевич=sergeyevich Сергеевна=sergeyevna Станиславович Станиславовна
+Фёдорович=fyodorovich Фёдоровна=fyodorovna Юрьевич=yurievich=yuryevich Юрьевна=yurievna=yuryevna

@@ -55,14 +55,18 @@ import org.json.*
  }
 }
 @Composable fun RoomRow(v:Flow,r:Room,hold:(()->Unit)?=null,pinned:Boolean=false,open:()->Unit){
- val p=v.latest[r.id]
+ val p=v.latest[r.id]?.takeUnless{it.hiddenEvent(v.eventMode)}
+ if(v.page=="home"&&v.tab==0&&p!=null&&p.uid==v.me&&r.kind=="D")LaunchedEffect(v.api,r.id,p.id,v.live){v.watchPreview(r,p)}
  LaunchedEffect(r.id,r.time,v.flat(r)){v.loadPreview(r)}
  val unread=r.unread>0&&!r.muted
  val sender=when{p==null||p.deleted||p.event!=null->"";p.uid==v.me->"Вы";r.kind=="D"->"";else->v.author(p).substringBefore(' ')}
  val body=if(p!=null)preview(p,v.people) else when(r.kind){"D"->status(v.presence[r.peer]);"P"->"Закрытый канал";"G"->"Групповой чат";else->"Канал"}
  val name=v.title(r)
- Row(M.fillMaxWidth().combinedClickable(onClick=open,onLongClick=hold).padding(start=14.dp,end=16.dp,top=10.dp,bottom=10.dp),verticalAlignment=Alignment.CenterVertically){
-  Avatar(v,r.peer,name,52,r.kind)
+ Row(M.fillMaxWidth().combinedClickable(onClick=open,onLongClick=hold).padding(start=14.dp,end=16.dp,top=if(v.compactRows)5.dp else 10.dp,bottom=if(v.compactRows)5.dp else 10.dp),verticalAlignment=Alignment.CenterVertically){
+  if(v.showAvatars)Box{
+   Avatar(v,r.peer,name,if(v.compactRows)40 else 52,r.kind)
+   if(r.kind=="D")JiraBadge(v,r.peer)
+  }
   Column(M.padding(start=12.dp).weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
    Row(verticalAlignment=Alignment.CenterVertically){
     Row(M.weight(1f),verticalAlignment=Alignment.CenterVertically){
@@ -102,7 +106,7 @@ import org.json.*
  Column(M.fillMaxSize()){
   if(v.tab==0){
    Row(M.fillMaxWidth().padding(start=16.dp,end=4.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically){
-    Row(M.weight(1f).clickable{teams=true}.heightIn(min=52.dp),verticalAlignment=Alignment.CenterVertically){
+    Row(M.weight(1f).clickable{teams=true;v.reloadTeams()}.heightIn(min=52.dp),verticalAlignment=Alignment.CenterVertically){
      Image(painterResource(R.drawable.mark),null,M.size(32.dp))
      Spacer(M.width(10.dp))
      Column(M.weight(1f,false)){
@@ -122,6 +126,7 @@ import org.json.*
      }
     }
    }
+   if(v.switchingTeam.isNotEmpty())LinearProgressIndicator(M.fillMaxWidth().height(2.dp))
   }else if(!constrained)Bar(tabs[v.tab],v::goBack){if(v.tab==1)Ico(Icons.Outlined.Refresh,"Обновить"){v.discussions()}}
   Box(M.weight(1f).fillMaxWidth()){
    saved.SaveableStateProvider(v.tab){
@@ -169,7 +174,15 @@ import org.json.*
   RowItem(Icons.Outlined.Info,"Информация"){menu=null;v.open(r);v.info()}
  }}
  if(teams)ScrollingSheet({teams=false},containerColor=colors.surface){
-  v.teams.forEach{t->RowItem(if(t.id==v.team)Icons.Outlined.CheckCircle else Icons.Outlined.Groups,t.name){teams=false;if(t.id!=v.team)v.select(v.account!!.copy(team=t.id))}}
+  Section("Команды Mattermost")
+  v.teams.forEach{t->
+   val current=t.id==v.team
+   RowItem(if(current)Icons.Outlined.CheckCircle else Icons.Outlined.Groups,t.name,
+    when{t.id==v.switchingTeam->"Подключение…";current->"Выбрана · "+t.slug;else->t.slug},if(current)accent else fg){
+    teams=false;v.switchTeam(t.id)
+   }
+  }
+  if(v.teams.isEmpty())RowItem(Icons.Outlined.Refresh,"Обновить список команд"){v.reloadTeams()}
   HorizontalDivider(color=colors.outline)
   Accounts(v){teams=false}
  }
@@ -198,13 +211,18 @@ fun folderRows(id:String,rooms:List<Room>,folders:List<Folder>,hidden:Set<String
 }
 fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions>0)}
 @Composable fun Rooms(v:Flow,hold:(Room)->Unit){
- val list=remember(v.folders){v.folders.tabs()}
+ val group=v.board
+ val showJira=v.jira!=null&&group.options.linkPeople
+ val list=remember(v.folders,v.hideEmpty,showJira){v.folders.filterNot{v.hideEmpty&&it.ids.isEmpty()}.tabs()+if(showJira)listOf("jira" to "Jira")else emptyList()}
  val pinned=remember(v.folders){v.folders.favorites()?.ids.orEmpty().toSet()}
  val unread=remember(v.rooms){v.rooms.filter{it.unread>0}}
  val selected=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
  val pager=rememberPagerState(initialPage=selected,pageCount={list.size})
  val co=rememberCoroutineScope()
  val scroll=rememberLazyListState()
+ LaunchedEffect(selected){
+  if(!pager.isScrollInProgress&&pager.settledPage!=selected)pager.scrollToPage(selected)
+ }
  LaunchedEffect(list){
   val initial=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
   if(pager.currentPage!=initial)pager.scrollToPage(initial)
@@ -218,10 +236,11 @@ fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions
    state=scroll,contentPadding=PaddingValues(4.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)){
    itemsIndexed(list,key={_,f->f.first}){i,f->
     val active=i==pager.currentPage
-    val badge=remember(f.first,unread,v.folders,v.hidden){folderBadge(folderRows(f.first,unread,v.folders,v.hidden))}
+    val badge=remember(f.first,unread,v.folders,v.hidden,v.hideFiled,group.links){folderBadge(if(f.first=="jira")unread.filter{it.peer in group.links} else v.rowsFor(f.first,unread))}
     val fill by animateColorAsState(if(active)colors.primaryContainer else Color.Transparent,if(v.motion)tween(125)else snap(),label="folder")
     Row(M.clip(CircleShape).background(fill).clickable{co.launch{if(v.motion)pager.animateScrollToPage(i) else pager.scrollToPage(i)}}
       .heightIn(min=40.dp).padding(horizontal=13.dp),verticalAlignment=Alignment.CenterVertically){
+     if(f.first=="jira")Icon(Icons.Outlined.Assignment,null,M.padding(end=4.dp).size(16.dp),tint=accent)
      Line(f.second,size=15,color=if(active)accent else sub,bold=true)
      if(badge>0){
       Spacer(M.width(6.dp))
@@ -236,7 +255,8 @@ fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions
   else HorizontalDivider(color=colors.outline,thickness=1.dp)
   HorizontalPager(pager,M.fillMaxSize(),verticalAlignment=Alignment.Top,key={list[it].first}){i->
    val id=list[i].first
-   val rows=remember(id,v.rooms,v.folders,v.hidden){folderRows(id,v.rooms,v.folders,v.hidden)}
+   if(id=="jira"){JiraFolder(v,hold);return@HorizontalPager}
+   val rows=remember(id,v.rooms,v.folders,v.hidden,v.hideFiled){v.rowsFor(id,v.rooms)}
    val mode=v.sortMode(id)
    val sorted=remember(id,rows,mode,v.folders,v.people.toMap()){orderedRooms(id,rows,v.folders,mode,v::title)}
    LazyColumn(M.fillMaxSize(),contentPadding=PaddingValues(bottom=8.dp)){
@@ -255,9 +275,19 @@ fun replyLabel(n:Int):String{
 }
 @Composable fun Topics(v:Flow){
  LaunchedEffect(v.team){v.discussions()}
+ var query by rememberSaveable{mutableStateOf("")}
+ var unread by rememberSaveable{mutableStateOf(false)}
+ val topics=v.topics.filter{t->(!unread||t.unread>0)&&(query.isBlank()||t.root.text.contains(query,true)||v.author(t.root).contains(query,true)||v.rooms.find{it.id==t.root.ch}?.let{v.title(it).contains(query,true)}==true)}
  LazyColumn(M.fillMaxSize()){
-  if(v.topics.isEmpty())item{Empty("Здесь появятся обсуждения, на которые вы подписаны",Icons.Outlined.QuestionAnswer)}
-  items(v.topics,key={it.root.id}){t->
+  item{
+   SearchBox(query,"Поиск в загруженных обсуждениях"){query=it}
+   Row(M.padding(horizontal=12.dp).horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically){
+    Choice(!unread,"Все"){unread=false};Choice(unread,"Непрочитанные"){unread=true}
+   }
+   if(v.topicBusy)LinearProgressIndicator(M.fillMaxWidth())
+  }
+  if(!v.topicBusy&&topics.isEmpty())item{Empty(if(query.isNotBlank()||unread)"Нет подходящих обсуждений" else "Здесь появятся обсуждения, на которые вы подписаны",Icons.Outlined.QuestionAnswer)}
+  items(topics,key={it.root.id}){t->
    val r=v.rooms.find{it.id==t.root.ch}
    val name=v.author(t.root)
    Row(M.fillMaxWidth().clickable{if(r!=null)v.open(r,t.root.id)else v.locate(t.root)}.padding(16.dp)){
@@ -275,6 +305,7 @@ fun replyLabel(n:Int):String{
     }
    };HorizontalDivider(M.padding(start=72.dp),color=colors.outline)
   }
+  if(!v.topicBusy&&v.topicCursor.isNotEmpty())item{RowItem(Icons.Outlined.ExpandMore,"Ещё обсуждения"){v.discussions(true)}}
  }
 }
 @Composable fun Search(v:Flow){
@@ -287,12 +318,13 @@ fun replyLabel(n:Int):String{
   if(v.searching)LinearProgressIndicator(M.fillMaxWidth())
   LazyColumn{
    if(q.isBlank())item{
+    RowItem(Icons.Outlined.AttachFile,"Поиск файлов"){v.page="files"}
     RowItem(Icons.Outlined.GroupAdd,"Создать группу"){v.page="group"}
     RowItem(Icons.Outlined.AddCircleOutline,"Создать канал"){v.page="channel"}
     HorizontalDivider(color=colors.outline)
     Section("Недавние чаты")
    }
-   val rooms=v.rooms.filter{v.title(it).contains(q.trim(),true)}.sortedByDescending{it.time}
+   val rooms=v.rooms.filter{v.roomMatches(it,q)}.sortedByDescending{it.time}
    if(q.isNotBlank()){
     if(v.results.users.isNotEmpty())item{Section("Люди")}
     items(v.results.users){u->PersonRow(v,u){v.profile=u}}
@@ -315,14 +347,19 @@ fun replyLabel(n:Int):String{
 }
 @Composable fun Collection(v:Flow,pinned:Boolean){
  Column{Bar(if(pinned)"Закреплённые" else "Сохранённые",v::back)
- LazyColumn{if(v.pins.isEmpty())item{Empty("Нет сообщений",Icons.Outlined.BookmarkBorder)}
- items(v.pins){p->PostRow(v,p)}}}
+ LazyColumn{
+  if(v.pins.isEmpty()&&!v.collectionBusy)item{Empty("Нет сообщений",Icons.Outlined.BookmarkBorder)}
+  items(v.pins,key={it.id}){p->PostRow(v,p)}
+  if(v.collectionBusy)item{LinearProgressIndicator(M.fillMaxWidth())}
+  else if(!pinned&&v.savedNext>0)item{RowItem(Icons.Outlined.ExpandMore,"Показать ещё"){v.collection(true,true)}}
+ }}
 }
 @Composable fun Forward(v:Flow){
  var q by remember{mutableStateOf("")}
  Column{Bar("Переслать",v::back);SearchBox(q,"Выберите чат"){q=it}
- Line("Ссылка появится в черновике",M.padding(16.dp),14,sub)
- LazyColumn{items(v.rooms.filter{v.title(it).contains(q,true)}.sortedByDescending{it.time}){r->RoomRow(v,r){v.forwardTo(r)}}}}
+ Line(if(v.forwardFiles)"Оригиналы прикрепятся к черновику. Отправьте их вручную." else "Ссылка появится в черновике",M.padding(16.dp),14,sub)
+ LazyColumn{items(v.rooms.filter{v.roomMatches(it,q)}.sortedByDescending{it.time}){r->RoomRow(v,r){v.forwardTo(r)}}}}
 }
+private fun Flow.roomMatches(room:Room,q:String)=title(room).contains(q.trim(),true)||people[room.peer]?.let{names.policy.matches(it,q)}==true
 
 

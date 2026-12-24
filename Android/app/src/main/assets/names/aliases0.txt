@@ -1,0 +1,26 @@
+Александр=alexander=alexandr=aleksander Алексей=alexey=alexei=aleksei=aleksej
+Анатолий=anatoly=anatolii Андрей=andrei=andrej Антон Аркадий=arkady=arkadii
+Арсений=arseniy=arsenii Артём=artyom Артур Богдан Борис Вадим Валентин
+Валерий=valery=valerii Василий=vasily=vasilii=vasiliy Вениамин Виктор=victor
+Виталий=vitaly=vitalii Владимир Владислав Всеволод Вячеслав=viacheslav
+Геннадий=gennady=gennadii Георгий=georgy=georgii Глеб Григорий=grigory=grigorii
+Даниил Данил Денис Дмитрий=dmitry=dmitriy=dmitrii=dmitri=dmitrij Даниэль
+Евгений=evgeny=evgenii=yevgeniy=yevgeny Егор=yegor Захар=zahar Иван
+Игорь Илья=ilia=ilja=ilya Ильдар Кирилл Константин=constantin
+Лев Леонид Максим=maxim Михаил=mihail Никита Николай=nikolai=nikolaj
+Олег Павел Пётр=pyotr=piotr Роман Руслан Семён=semyon Сергей=sergei=sergej
+Станислав Степан Тимофей=timofei Тимур Фёдор=fyodor Юрий=yuriy=yury=yuri=iurii
+Ярослав=iaroslav Яков=iakov Рустам Марат Дамир Эдуард Эльдар
+Александра=alexandra Анастасия=anastasia=anastasiia Алина Алиса Алёна=alyona
+Алла Ангелина Анна Антонина Валентина Валерия=valeria=valeriia Варвара
+Вера Вероника Виктория=victoria=viktoria=viktoriia Галина
+Дарья=daria=dariia Диана Евгения=evgenia=evgeniia Екатерина=yekaterina
+Елена=yelena Елизавета=yelizaveta Жанна Зоя Инна Ирина Карина Кира
+Кристина=christina Ксения=ksenia=kseniia Лариса Лидия=lidia=lidiia
+Любовь=liubov Людмила=liudmila=ludmila Маргарита Марина Мария=maria=mariia
+Надежда Наталья=natalia=nataliia Нина Оксана Ольга Полина
+Светлана Софья=sofya София=sofia Татьяна=tatiana=tatjana
+Юлия=julia=yulia=iuliia=juliya Яна=iana Ринат Ренат Камиль Шамиль Алмаз Айдар
+Эмиль Эльвира Лилия=lilia Ляйсан Рамиль Амир Алия=alia Гульнара Равиль
+Матвей=matvei Артемий=artemii=artemy Мирослав Родион Савелий=savelii
+Феликс=felix Марк Григорий=grigorii=grigory Елисей=elisei

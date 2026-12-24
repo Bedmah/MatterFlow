@@ -97,7 +97,8 @@ internal fun nextVersionCheck(now:Long,last:Long,success:Boolean,foreground:Bool
  return (interval-(now-last)).coerceAtLeast(0)
 }
 
-class AppUpdates(private val config:SharedPreferences,private val scope:CoroutineScope){
+class AppUpdates(app:android.app.Application,private val config:SharedPreferences,private val scope:CoroutineScope){
+ internal val apk=AndroidUpgrade(app,config,scope)
  private var visible=false
  private var task:Job?=null
  var automatic by mutableStateOf(config.getBoolean("updates.auto",true))
@@ -120,11 +121,13 @@ class AppUpdates(private val config:SharedPreferences,private val scope:Coroutin
  fun foreground(active:Boolean){
   if(visible==active)return
   visible=active
+  if(active)apk.select(available)
   schedule()
  }
  fun enable(on:Boolean){
   automatic=on
   config.edit().putBoolean("updates.auto",on).apply()
+  if(!on)apk.auto(false)
   schedule(on)
  }
  fun onSettings(){
@@ -152,6 +155,8 @@ class AppUpdates(private val config:SharedPreferences,private val scope:Coroutin
      is VersionResult.Found->{
       published=result.version
       edit.putString("updates.android",published)
+      apk.select(available)
+      if(automatic)apk.offerAutomatic()
       ""
      }
      VersionResult.Missing->"Файл версий недоступен на GitHub"

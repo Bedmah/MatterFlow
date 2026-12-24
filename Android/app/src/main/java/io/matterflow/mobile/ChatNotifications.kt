@@ -8,6 +8,12 @@ import android.app.Person as Sender
 import android.content.*
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.BitmapShader
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Shader
+import androidx.compose.ui.graphics.toArgb
 import android.graphics.drawable.Icon
 import android.os.SystemClock
 import android.util.LruCache
@@ -31,11 +37,13 @@ internal fun Context.createNoticeChannels(){
 internal fun Context.connectionHidden()=getSystemService(NotificationManager::class.java)
  .getNotificationChannel(SERVICE_CHANNEL)?.importance==NotificationManager.IMPORTANCE_NONE
 
+internal fun Context.channelSettingsIntent(id:String)=Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+ .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName)
+ .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,id)
+
 internal fun Context.openNotificationChannel(id:String){
  createNoticeChannels()
- val intent=Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
-  .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName)
-  .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID,id)
+ val intent=channelSettingsIntent(id)
  val fallback=Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
   .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,packageName)
  runCatching{startActivity(intent)}.onFailure{runCatching{startActivity(fallback)}}
@@ -47,9 +55,64 @@ class NoticeDismiss:BroadcastReceiver(){
  }
 }
 
+// MessagingStyle may display either the conversation large icon or a Person icon.
+// Mask both in the supplied bitmap. The Android skin can apply another system mask.
+internal fun noticePortrait(source:Bitmap?,kind:String,uid:String,name:String):Bitmap{
+ val edge=96
+ val size=edge.toFloat()
+ val radius=if(kind=="D")size/2 else size*.27f
+ val out=Bitmap.createBitmap(edge,edge,Bitmap.Config.ARGB_8888)
+ val canvas=Canvas(out)
+ val paint=Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+ if(source!=null){
+  val photo=if(source.config==Bitmap.Config.HARDWARE)source.copy(Bitmap.Config.ARGB_8888,false)else source
+  val scale=size/minOf(photo.width,photo.height)
+  paint.shader=BitmapShader(photo,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP).apply{
+   setLocalMatrix(Matrix().apply{
+    setScale(scale,scale)
+    postTranslate((size-photo.width*scale)*.5f,(size-photo.height*scale)*.5f)
+   })
+  }
+ }else paint.color=avatarColors[(uid.hashCode() and Int.MAX_VALUE)%avatarColors.size].toArgb()
+ canvas.drawRoundRect(0f,0f,size,size,radius,radius,paint)
+ if(source==null){
+  val initials=name.trim().split(' ').filter{it.isNotBlank()}.take(2)
+   .joinToString(""){it.substring(0,Character.charCount(it.codePointAt(0)))}.uppercase()
+  paint.color=android.graphics.Color.WHITE;paint.textSize=36f;paint.textAlign=Paint.Align.CENTER
+  while(paint.measureText(initials)>size*.8f&&paint.textSize>14)paint.textSize-=2f
+  canvas.drawText(initials,size/2,size/2-(paint.ascent()+paint.descent())/2,paint)
+ }
+ return out
+}
+private class Portraits(source:Bitmap){
+ val direct=noticePortrait(source,"D","","")
+ val channel=noticePortrait(source,"G","","")
+}
+internal fun messageNotice(builder:Notification.Builder,kind:String,title:String?,tag:String,lines:List<NoticeLine>,portrait:(String)->Bitmap?):Notification{
+ val style=Notification.MessagingStyle(Sender.Builder().setName("Вы").build()).setGroupConversation(title!=null)
+ title?.let{style.setConversationTitle(it)}
+ val senders=mutableMapOf<String,Sender>()
+ val icons=mutableMapOf<String,Bitmap>()
+ for(line in lines){
+  val sender=senders.getOrPut(line.uid){
+   Sender.Builder().setName(line.name).apply{
+    if(line.uid.isNotBlank()){
+     setKey(tag+"-"+line.uid.hashCode())
+     val image=portrait(line.uid)?:noticePortrait(null,kind,line.uid,line.name)
+     icons[line.uid]=image
+     setIcon(Icon.createWithBitmap(image))
+    }
+   }.build()
+  }
+  style.addMessage(line.body,line.time,sender)
+ }
+ icons[lines.last().uid]?.let{builder.setLargeIcon(it)}
+ return builder.setStyle(style).setNumber(lines.size).build()
+}
+
 internal class ChatNotifications(private val app:Context) {
  private val nm=app.getSystemService(NotificationManager::class.java)
- private class Card(val key:Conversation,val title:String?,val mode:NoticeMode,val nonce:String){
+ private class Card(val key:Conversation,val kind:String,val title:String?,val mode:NoticeMode,val nonce:String){
   val tag=UUID.randomUUID().toString()
   val lines=NoticeWindow()
   var render:Job?=null
@@ -57,7 +120,7 @@ internal class ChatNotifications(private val app:Context) {
   var alert=false
  }
  private val cards=linkedMapOf<Conversation,Card>()
- private val avatars=LruCache<String,Bitmap>(40)
+ private val avatars=LruCache<String,Portraits>(40)
  private val failures=LruCache<String,Long>(64)
  private val lookups=mutableMapOf<String,Job>()
  private val workers=Dispatchers.IO.limitedParallelism(2)
@@ -89,7 +152,7 @@ internal class ChatNotifications(private val app:Context) {
   val key=Conversation(room.id,"")
   if(cards.containsKey(key))return
   val title=if(mode==NoticeMode.FULL)room.title.take(80).ifBlank{"Канал"} else null
-  val card=Card(key,title,mode,nonce)
+  val card=Card(key,room.kind,title,mode,nonce)
   if(cards.size>=18)drop(cards.values.first())
   cards[key]=card
   val text=if(mode==NoticeMode.FULL)"Есть непрочитанные упоминания" else "Новое сообщение"
@@ -97,7 +160,7 @@ internal class ChatNotifications(private val app:Context) {
   queue(scope,card,true)
  }
  fun add(scope:CoroutineScope,api:Api,nonce:String,room:Room,p:Post,root:String,
-         mode:NoticeMode,name:String,content:NoticeText,cached:Bitmap?){
+         mode:NoticeMode,name:String,content:NoticeText,cached:Bitmap?,label:(Person)->String){
   val key=Conversation(p.ch,root)
   val full=mode==NoticeMode.FULL
   val title=when{
@@ -108,7 +171,7 @@ internal class ChatNotifications(private val app:Context) {
   }
   val old=cards[key]
   if(old!=null&&(old.mode!=mode||old.nonce!=nonce))drop(old)
-  val card=cards.remove(key)?:Card(key,title,mode,nonce)
+  val card=cards.remove(key)?:Card(key,room.kind,title,mode,nonce)
   cards[key]=card
   if(cards.size>18)drop(cards.values.first())
   val identify=mode!=NoticeMode.HIDDEN&&p.event==null
@@ -121,10 +184,10 @@ internal class ChatNotifications(private val app:Context) {
   card.lines.remove(":mentions")
   if(!card.lines.add(NoticeLine(p.id,uid,p.time,sender,content.body)))return
   queue(scope,card,true)
-  if(uid.isNotEmpty())resolve(scope,api,uid,name.isBlank(),cached)
+  if(uid.isNotEmpty())resolve(scope,api,uid,name.isBlank(),cached,label)
  }
 
- private fun resolve(scope:CoroutineScope,api:Api,id:String,needName:Boolean,cached:Bitmap?){
+ private fun resolve(scope:CoroutineScope,api:Api,id:String,needName:Boolean,cached:Bitmap?,label:(Person)->String){
   if(id in lookups||lookups.size>=10||!needName&&avatars.get(id)!=null)return
   if((failures.get(id)?:0L)>SystemClock.elapsedRealtime())return
   val job=scope.launch(start=CoroutineStart.LAZY){
@@ -140,9 +203,9 @@ internal class ChatNotifications(private val app:Context) {
       while(maxOf(opts.outWidth,opts.outHeight)/opts.inSampleSize>192)opts.inSampleSize*=2
       BitmapFactory.decodeByteArray(data,0,data.size,opts)?:return@runCatching null
      }
-     Bitmap.createScaledBitmap(bitmap,80,80,true)
+     Portraits(bitmap)
     }.getOrNull()
-    val author=if(needName)runCatching{api.people(listOf(id)).firstOrNull{it.id==id}?.name}.getOrNull() else null
+    val author=if(needName)runCatching{api.people(listOf(id)).firstOrNull{it.id==id}?.let(label)}.getOrNull() else null
     picture to author
    }
    if(avatar!=null)avatars.put(id,avatar) else failures.put(id,SystemClock.elapsedRealtime()+120000)
@@ -195,22 +258,8 @@ internal class ChatNotifications(private val app:Context) {
    .setOnlyAlertOnce(!ring).setWhen(lines.last().time)
   if(card.mode==NoticeMode.HIDDEN)
    return result.setContentTitle("MatterFlow").setContentText("Новое сообщение").build()
-  val style=Notification.MessagingStyle(Sender.Builder().setName("Вы").build())
-    .setGroupConversation(card.title!=null)
-  card.title?.let{style.setConversationTitle(it)}
-  val senders=mutableMapOf<String,Sender>()
-  for(line in lines){
-   val sender=senders.getOrPut(line.uid){
-    Sender.Builder().setName(line.name).apply{
-     if(line.uid.isNotBlank()){
-      setKey(card.tag+"-"+line.uid.hashCode())
-      avatars.get(line.uid)?.let{setIcon(Icon.createWithBitmap(it))}
-     }
-    }.build()
-   }
-   style.addMessage(line.body,line.time,sender)
+  return messageNotice(result,card.kind,card.title,card.tag,lines){uid->
+   avatars.get(uid)?.let{if(card.kind=="D")it.direct else it.channel}
   }
-  if(card.title==null)avatars.get(lines.last().uid)?.let{result.setLargeIcon(it)}
-  return result.setStyle(style).setNumber(lines.size).build()
  }
 }

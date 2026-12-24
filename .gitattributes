@@ -5,6 +5,7 @@
 Windows/assets/spell/frequency-*.txt -text
 Windows/assets/spell/hunspell/** linguist-vendored=true
 Android/app/src/main/assets/spell/** -text
+Android/app/src/main/assets/names/trigrams.bin binary
 Android/app/src/main/res/raw/*.der binary
 Android/gradlew.bat text eol=crlf
 Android/gradle/wrapper/*.jar binary
