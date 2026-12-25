@@ -8,7 +8,7 @@
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/MatterFlow-0.2.4-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.4/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.4 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.3/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.3 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
 <p>В ZIP для Mac лежат установщик и инструкция. <a href="#macos-12">Что делать, если файл не открывается?</a></p>
@@ -17,7 +17,7 @@
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-024-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-003-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-024-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Windows за все версии" title="Загрузки установочных пакетов Windows за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Android за все версии" title="Загрузки установочных пакетов Android за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -51,11 +51,11 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 **Обновляетесь с 0.0.2?** Установите APK поверх текущего приложения. Начиная с 0.0.3 следующие версии можно скачивать прямо в настройках MatterFlow и подтверждать установку в Android.
 
-## macOS 0.0.3 Beta
+## macOS 0.0.4 Beta
 
-В папках красный счётчик показывает личные сообщения и упоминания, синий — остальные сообщения. Для Dock и строки меню можно выбрать разные счётчики. Добавили расписание тишины, исключения для чатов, фильтры обсуждений и настройку порядка источников имён.
+Счётчики в Dock и строке меню настраиваются отдельно и обновляются после сна. В диагностике уведомлений можно проверить разрешения macOS, стиль баннеров и расписание тишины. В личных сообщениях появились аватары и команда «Прочитать чат».
 
-**При обновлении.** При первом переходе на 0.0.3 локальные правила уведомлений всех аккаунтов вернутся к значениям по умолчанию. Проверьте баннеры, звук, паузы и исключения в «Уведомлениях и звуках». Настройки приватности и заглушение в Mattermost сохранятся.
+**Переход с 0.0.3** выполняется вручную через установщик из ZIP. Правила уведомлений и папки сохранятся. Мастер поможет проверить настройки. Следующие версии можно будет скачивать в приложении с проверкой подписи.
 
 Один установщик для Intel и Apple Silicon. Синхронизация Active Directory в разработке.
 
@@ -67,7 +67,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.4) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SBOM.json) |
 | Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
-| macOS 12+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.3) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/SHA256SUMS.txt) |
+| macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
 ### Windows x64
 
@@ -87,11 +87,11 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ### macOS 12+
 
-[Скачайте ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip) · [SHA-256 архива](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.pkg)
+[Скачайте ZIP с инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip) · [SHA-256 архива](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip.sha256) · [Только PKG](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.pkg)
 
 1. Откройте скачанный ZIP двойным щелчком.
 2. Если MatterFlow запущен, закройте его клавишами ⌘Q.
-3. Откройте `MatterFlow-0.0.3-universal.pkg` и нажмите «Продолжить» → «Установить».
+3. Откройте `MatterFlow-0.0.4-universal.pkg` и нажмите «Продолжить» → «Установить».
 4. После установки откройте Finder → «Программы» → MatterFlow.
 
 **Если Mac не может проверить разработчика**

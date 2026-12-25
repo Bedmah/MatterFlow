@@ -30,7 +30,7 @@ pub struct User {
 // The UI and desktop alerts share the same per-UI-thread display policy.
 // No replacement ever enters a server payload, mention or account identifier.
 type NamePolicy = (u8,bool,bool);
-#[derive(Clone,Copy,serde::Serialize,serde::Deserialize)]
+#[derive(Clone,Copy,PartialEq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
 pub struct NameRules {
     pub order: [u8;3], // Directory, local transliteration, server

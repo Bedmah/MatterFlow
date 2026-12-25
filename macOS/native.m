@@ -20,10 +20,98 @@ static void activate(NSWindow *w) {
     [w deminiaturize:nil];
     [w makeKeyAndOrderFront:nil];
 }
-// Accessed on the AppKit thread. A token is only valid for the active
-// Rust target, and a UUID prevents reusing an old process's notification.
-static NSString *activeNotice;
-static int noticeToken, noticeState;
+// Main queue only. No account names, credentials or message text in routing metadata.
+static NSMutableDictionary<NSString *, NSNumber *> *tokens;
+static NSMutableDictionary<NSNumber *, NSString *> *identifiers;
+static NSMutableDictionary<NSNumber *, NSNumber *> *states;
+static NSMutableArray<NSNumber *> *clicks;
+static BOOL readingChat;
+static void (*wakeUI)(void);
+void mf_waker(void (*wake)(void)) { wakeUI = wake; }
+static void redraw(void) { if (wakeUI) wakeUI(); }
+static void setNotice(NSString *identifier, int state) {
+    NSNumber *key = tokens[identifier];
+    if (key) { states[key] = @(state); redraw(); }
+}
+typedef struct {
+    int authorization, alerts, sound, badges, style, center;
+} MFPermissions;
+static MFPermissions permissions = {-1,-1,-1,-1,-1,-1};
+static const UNAuthorizationOptions notificationOptions =
+    UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge;
+static int64_t lastDock = INT64_MIN, lastMenu = INT64_MIN;
+static bool badgeRequested;
+static double nextSettingsRead;
+static unsigned settingsGeneration;
+
+void mf_badge(int64_t n, int64_t menu) {
+    if (n != lastDock) {
+        lastDock = n;
+        NSApp.dockTile.badgeLabel = n < 0 ? @"•" : n > 0 ? @(n).stringValue : nil;
+        [NSApp.dockTile display];
+    }
+    if (menu != lastMenu) {
+        lastMenu = menu;
+        status.button.title = menu < 0 ? @" •" : menu > 0 ? @(menu).stringValue : @"";
+    }
+}
+
+static void restoreBadges(void) {
+    if (lastDock == INT64_MIN) return;
+    int64_t dock = lastDock, menu = lastMenu;
+    lastDock = lastMenu = INT64_MIN;
+    mf_badge(dock,menu);
+}
+
+static void readPermissions(void) {
+    if (!NSBundle.mainBundle.bundleIdentifier) return;
+    unsigned generation = ++settingsGeneration;
+    nextSettingsRead = NSProcessInfo.processInfo.systemUptime + 5;
+    [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *s) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (generation != settingsGeneration) return;
+            MFPermissions current = {(int)s.authorizationStatus, (int)s.alertSetting,
+                (int)s.soundSetting, (int)s.badgeSetting, (int)s.alertStyle, (int)s.notificationCenterSetting};
+            if (memcmp(&permissions,&current,sizeof(current)) != 0) {
+                permissions = current;
+                restoreBadges();
+                redraw();
+            }
+        });
+    }];
+}
+
+MFPermissions mf_permissions(void) {
+    if (NSProcessInfo.processInfo.systemUptime >= nextSettingsRead) readPermissions();
+    return permissions;
+}
+
+void mf_request_badges(void) {
+    if (badgeRequested || !NSBundle.mainBundle.bundleIdentifier) return;
+    badgeRequested = true;
+    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:notificationOptions
+        completionHandler:^(BOOL granted, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                readPermissions();
+                if (granted && !error) restoreBadges();
+            });
+        }];
+}
+
+void mf_notification_settings(void) {
+    NSString *pane = @"com.apple.preference.notifications";
+    if (@available(macOS 13.0,*)) pane = @"com.apple.Notifications-Settings.extension";
+    NSString *url = [NSString stringWithFormat:@"x-apple.systempreferences:%@?id=%@",pane,NSBundle.mainBundle.bundleIdentifier];
+    if (![NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]])
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:"]];
+}
+
+static void resumeNotifications(void) {
+    restoreBadges();
+    readPermissions();
+    redraw();
+}
+
 enum { NoticeDenied = -2, NoticeFailed = -1, NoticeWaiting, NoticeAccepted, NoticeDelivered };
 
 static void removeNotice(UNUserNotificationCenter *center, NSString *identifier) {
@@ -31,9 +119,68 @@ static void removeNotice(UNUserNotificationCenter *center, NSString *identifier)
     [center removeDeliveredNotificationsWithIdentifiers:@[identifier]];
 }
 
+// Retain only routing metadata for notifications from an earlier process.
+static NSMutableDictionary<NSString *, NSString *> *prior;
+static NSMutableArray<NSArray *> *responses;
+static NSMutableSet<NSString *> *reconciled;
+void mf_clear_prior(void) {
+    if (prior.count)
+        [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:prior.allKeys];
+    [prior removeAllObjects];
+}
+bool mf_needs_installer(void) {
+    NSString *app = NSBundle.mainBundle.bundlePath;
+    return [app isEqual:@"/Applications/MatterFlow.app"] &&
+        (![[NSFileManager defaultManager] isWritableFileAtPath:app] ||
+         ![[NSFileManager defaultManager] isWritableFileAtPath:app.stringByDeletingLastPathComponent] ||
+         [[NSFileManager.defaultManager attributesOfItemAtPath:app error:nil] fileOwnerAccountID].intValue == 0);
+}
+void mf_refresh_notices(void) {
+    if (!NSBundle.mainBundle.bundleIdentifier) return;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    readPermissions();
+    NSDictionary *snapshot = tokens.copy;
+    [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *items) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableSet *present = [NSMutableSet set];
+            [prior removeAllObjects];
+            for (UNNotification *note in items) {
+                NSString *uid = note.request.identifier;
+                [present addObject:uid];
+                NSString *route = note.request.content.userInfo[@"route"];
+                if (!tokens[uid] && [route isKindOfClass:NSString.class] && prior.count < 128)
+                    prior[uid] = route;
+            }
+            for (NSString *uid in snapshot) {
+                NSNumber *key = tokens[uid];
+                if (!key || [present containsObject:uid]) continue;
+                if (states[key].intValue == NoticeDelivered || [reconciled containsObject:uid])
+                    setNotice(uid, NoticeFailed);
+                else if (states[key].intValue == NoticeAccepted) [reconciled addObject:uid];
+            }
+            [reconciled intersectSet:[NSSet setWithArray:tokens.allKeys ?: @[]]];
+            redraw();
+        });
+    }];
+}
+int mf_prior(char *buf, size_t size) {
+    if (!responses.count) return 0;
+    NSArray *item = responses.firstObject;
+    [responses removeObjectAtIndex:0];
+    return [item[0] getCString:buf maxLength:size encoding:NSUTF8StringEncoding] ? [item[1] intValue] : 0;
+}
+void mf_retire_prior(bool (*retire)(const char *,const void *), const void *context) {
+    for (NSString *uid in prior.allKeys) {
+        if (retire(prior[uid].UTF8String,context)) {
+            removeNotice(UNUserNotificationCenter.currentNotificationCenter,uid);
+            [prior removeObjectForKey:uid];
+        }
+    }
+}
+
 static void checkDelivery(UNUserNotificationCenter *center, NSString *identifier, int tries) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (![activeNotice isEqualToString:identifier]) return;
+        if (!tokens[identifier]) return;
         [center getDeliveredNotificationsWithCompletionHandler:^(NSArray<UNNotification *> *items) {
             BOOL delivered = NO;
             for (UNNotification *item in items) {
@@ -43,8 +190,8 @@ static void checkDelivery(UNUserNotificationCenter *center, NSString *identifier
                 }
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (![activeNotice isEqualToString:identifier]) return;
-                if (delivered) noticeState = NoticeDelivered;
+                if (!tokens[identifier]) return;
+                if (delivered) setNotice(identifier, NoticeDelivered);
                 else if (tries > 1) checkDelivery(center, identifier, tries - 1);
             });
         }];
@@ -52,7 +199,8 @@ static void checkDelivery(UNUserNotificationCenter *center, NSString *identifier
 }
 
 static void submitNotice(UNUserNotificationCenter *center, UNNotificationRequest *request) {
-    if (![activeNotice isEqualToString:request.identifier]) return;
+    NSNumber *initial = tokens[request.identifier];
+    if (!initial || states[initial].intValue != NoticeWaiting) return;
     __weak UNUserNotificationCenter *weakCenter = center;
     [center addNotificationRequest:request withCompletionHandler:^(NSError *error) {
         for (UNNotificationAttachment *item in request.content.attachments) {
@@ -61,20 +209,25 @@ static void submitNotice(UNUserNotificationCenter *center, UNNotificationRequest
         UNUserNotificationCenter *center = weakCenter;
         if (!center) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![activeNotice isEqualToString:request.identifier]) {
+            if (!tokens[request.identifier]) {
                 removeNotice(center, request.identifier);
                 return;
             }
-            noticeState = error ? NoticeFailed : NoticeAccepted;
-            if (!error) checkDelivery(center, request.identifier, 2);
+            setNotice(request.identifier,error ? NoticeFailed : NoticeAccepted);
+            if (!error) checkDelivery(center, request.identifier, 3);
         });
     }];
 }
 
 static UNNotificationRequest *makeNotice(const char *title, const char *body, int sound, int token) {
-    activeNotice = NSUUID.UUID.UUIDString;
-    noticeToken = token;
-    noticeState = NoticeWaiting;
+    if (!tokens) {
+        tokens = [NSMutableDictionary new]; identifiers = [NSMutableDictionary new];
+        states = [NSMutableDictionary new]; clicks = [NSMutableArray new];
+    }
+    NSString *activeNotice = NSUUID.UUID.UUIDString;
+    tokens[activeNotice] = @(token);
+    identifiers[@(token)] = activeNotice;
+    states[@(token)] = @(NoticeWaiting);
     UNMutableNotificationContent *c = [UNMutableNotificationContent new];
     c.title = str(title);
     c.body = str(body);
@@ -95,21 +248,61 @@ static NSURL *noticePhoto(const uint8_t *pixels, size_t width, size_t height) {
     NSURL *url = [[NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString] URLByAppendingPathExtension:@"png"];
     return [png writeToURL:url options:NSDataWritingWithoutOverwriting error:nil] ? url : nil;
 }
+static NSURL *noticeIcon(const uint8_t *pixels, size_t width, size_t height,
+                         NSString *label, uint32_t color, bool round) {
+    if (!label.length) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:96 pixelsHigh:96 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:384 bitsPerPixel:32];
+    if (!bitmap.bitmapData) return nil;
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    NSRect rect = NSMakeRect(0,0,96,96);
+    [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:round?48:20 yRadius:round?48:20] addClip];
+    [[NSColor colorWithRed:((color>>16)&255)/255.0 green:((color>>8)&255)/255.0 blue:(color&255)/255.0 alpha:1] setFill];
+    NSRectFill(rect);
+    if (pixels && width && height && width<=2048 && height<=2048) {
+        NSBitmapImageRep *photo = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+            pixelsWide:width pixelsHigh:height bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+            isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:width*4 bitsPerPixel:32];
+        if (photo.bitmapData) { memcpy(photo.bitmapData,pixels,width*height*4); [photo drawInRect:rect]; }
+    } else {
+        NSDictionary *style = @{NSFontAttributeName:[NSFont systemFontOfSize:38 weight:NSFontWeightSemibold],
+                                 NSForegroundColorAttributeName:NSColor.whiteColor};
+        NSSize size = [label sizeWithAttributes:style];
+        [label drawAtPoint:NSMakePoint((96-size.width)/2,(96-size.height)/2) withAttributes:style];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+    return noticePhoto(bitmap.bitmapData,96,96);
+}
 void mf_notify(const char *title, const char *body, int sound, int token,
-               const uint8_t *pixels, size_t width, size_t height) {
-    UNNotificationRequest *request = makeNotice(title, body, sound, token);
+               const uint8_t *pixels, size_t width, size_t height, const char *group, const char *label, uint32_t color, bool round, bool readable, bool english, const char *route) {
+    UNNotificationRequest *original = makeNotice(title, body, sound, token);
+    UNMutableNotificationContent *payload = [original.content mutableCopy];
+    if (route && *route) payload.userInfo = @{@"route":str(route)};
+    payload.threadIdentifier = str(group);
+    if (readable) payload.categoryIdentifier = english ? @"chat-en" : @"chat-ru";
+    UNNotificationRequest *request = [UNNotificationRequest requestWithIdentifier:original.identifier content:payload trigger:nil];
     if (!NSBundle.mainBundle.bundleIdentifier) {
-        noticeState = NoticeFailed;
+        setNotice(request.identifier,NoticeFailed);
         return;
     }
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-    NSURL *photo = noticePhoto(pixels, width, height);
-    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+    NSURL *photo = noticeIcon(pixels,width,height,str(label),color,round);
+    [center requestAuthorizationWithOptions:notificationOptions
                           completionHandler:^(BOOL granted, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![activeNotice isEqualToString:request.identifier] || error || !granted) {
+            if (!tokens[request.identifier] || error || !granted) {
                 if (photo) [NSFileManager.defaultManager removeItemAtURL:photo error:nil];
-                if ([activeNotice isEqualToString:request.identifier]) noticeState = error ? NoticeFailed : NoticeDenied;
+                if (tokens[request.identifier]) setNotice(request.identifier,error ? NoticeFailed : NoticeDenied);
+                return;
+            }
+            if (locked || inactive) {
+                if (photo) [NSFileManager.defaultManager removeItemAtURL:photo error:nil];
+                UNMutableNotificationContent *hidden = [request.content mutableCopy];
+                hidden.body = @"MatterFlow";
+                hidden.categoryIdentifier = @"";
+                submitNotice(center,[UNNotificationRequest requestWithIdentifier:request.identifier content:hidden trigger:nil]);
                 return;
             }
             UNNotificationAttachment *avatar = photo && !locked && !inactive ?
@@ -126,12 +319,16 @@ void mf_notify(const char *title, const char *body, int sound, int token,
     }];
 }
 int mf_notice_state(int token) {
-    return token == noticeToken ? noticeState : NoticeFailed;
+    if ([clicks containsObject:@(token)] || [clicks containsObject:@(-token)]) return NoticeDelivered;
+    return states[@(token)] ? states[@(token)].intValue : NoticeFailed;
 }
 void mf_dismiss(int token) {
-    if (!activeNotice || token != noticeToken) return;
-    NSString *identifier = activeNotice;
-    activeNotice = nil;
+    NSString *identifier = identifiers[@(token)];
+    if (!identifier) return;
+    [reconciled removeObject:identifier];
+    [tokens removeObjectForKey:identifier];
+    [states removeObjectForKey:@(token)];
+    [identifiers removeObjectForKey:@(token)];
     if (NSBundle.mainBundle.bundleIdentifier)
         removeNotice(UNUserNotificationCenter.currentNotificationCenter, identifier);
 }
@@ -164,8 +361,10 @@ int mf_check_notifications(void) {
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:6];
         while (!done && end.timeIntervalSinceNow > 0) {
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            int noticeState = mf_notice_state(1);
             if (sent && (noticeState < 0 || noticeState == NoticeDelivered)) break;
         }
+        int noticeState = mf_notice_state(1);
         printf("submitted=%d accepted=%d delivered=%d\n", sent, noticeState>0, noticeState==NoticeDelivered);
         if (sent) mf_dismiss(1);
         return (sent && noticeState == NoticeDelivered) ? 0 : 1;
@@ -176,7 +375,7 @@ int mf_check_notifications(void) {
 @end
 @implementation MFEvents
 - (void)menu:(NSMenuItem *)item {
-    action = (int)item.tag;
+    action = (int)item.tag; redraw();
     if (action != -3 && action != -4 && action != -6 && action != -7)
         activate(root);
 }
@@ -184,12 +383,13 @@ int mf_check_notifications(void) {
     NSString *s = [event paramDescriptorForKeyword:keyDirectObject].stringValue;
     if (s && s.length <= 8192 && urls.count < 16)
         [urls addObject:s];
+    redraw();
 }
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
        willPresentNotification:(UNNotification *)note
          withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (![activeNotice isEqualToString:note.request.identifier]) {
+        if (!tokens[note.request.identifier]) {
             done(UNNotificationPresentationOptionNone);
             return;
         }
@@ -202,13 +402,24 @@ int mf_check_notifications(void) {
     didReceiveNotificationResponse:(UNNotificationResponse *)response
              withCompletionHandler:(void (^)(void))done {
     dispatch_async(dispatch_get_main_queue(), ^{
-      if ([response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier]) {
-          if ([activeNotice isEqualToString:response.notification.request.identifier]) {
-              action = noticeToken;
-              activeNotice = nil;
-          }
-          activate(root);
+      BOOL read = [response.actionIdentifier isEqualToString:@"read-chat"];
+      BOOL open = [response.actionIdentifier isEqualToString:UNNotificationDefaultActionIdentifier];
+      NSNumber *key = tokens[response.notification.request.identifier];
+      if (key && (open || (read && !locked && !inactive))) {
+          if (clicks.count >= 128) [clicks removeObjectAtIndex:0];
+          [clicks addObject:read ? @(-key.intValue) : key];
+          mf_dismiss(key.intValue);
+          redraw();
       }
+      if (!key && (open || (read && !locked && !inactive))) {
+          NSString *route = response.notification.request.content.userInfo[@"route"];
+          if ([route isKindOfClass:NSString.class] && route.length < 512 && responses.count < 16) {
+              [responses addObject:@[route, read ? @2 : @1]];
+              [prior removeObjectForKey:response.notification.request.identifier];
+              redraw();
+          }
+      }
+      if (open) activate(root);
       done();
     });
 }
@@ -216,6 +427,11 @@ int mf_check_notifications(void) {
 static MFEvents *events;
 void mf_urls(void) {
     events = [MFEvents new];
+    responses = [NSMutableArray new];
+    prior = [NSMutableDictionary new];
+    reconciled = [NSMutableSet new];
+    if (NSBundle.mainBundle.bundleIdentifier)
+        UNUserNotificationCenter.currentNotificationCenter.delegate = events;
     urls = [NSMutableArray new];
     [[NSAppleEventManager sharedAppleEventManager] setEventHandler:events
                                                        andSelector:@selector(url:withReplyEvent:)
@@ -301,7 +517,12 @@ void mf_attach(void *ptr) {
                                                                     queue:NSOperationQueue.mainQueue
                                                                usingBlock:^(NSNotification *note) {
                                                                  locked = [note.name hasSuffix:@"IsLocked"];
+                                                                 if (locked) redraw(); else resumeNotifications();
                                                                }];
+    }
+    for (NSString *name in @[NSApplicationDidBecomeActiveNotification, NSApplicationDidUnhideNotification, NSWindowDidDeminiaturizeNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) { (void)note; resumeNotifications(); }];
     }
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
     for (NSString *name in @[
@@ -314,10 +535,22 @@ void mf_attach(void *ptr) {
                            usingBlock:^(NSNotification *note) {
                              inactive = [note.name isEqual:NSWorkspaceSessionDidResignActiveNotification] ||
                                         [note.name isEqual:NSWorkspaceWillSleepNotification];
+                             if (inactive) redraw(); else resumeNotifications();
                            }];
     }
-    if (NSBundle.mainBundle.bundleIdentifier)
-        UNUserNotificationCenter.currentNotificationCenter.delegate = events;
+    if (NSBundle.mainBundle.bundleIdentifier) {
+        UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+        center.delegate = events;
+        NSMutableSet *categories = [NSMutableSet set];
+        for (NSString *language in @[@"en",@"ru"]) {
+            NSString *title = [language isEqual:@"en"] ? @"Mark chat as read" : @"Прочитать чат";
+            UNNotificationAction *read = [UNNotificationAction actionWithIdentifier:@"read-chat"
+                title:title options:UNNotificationActionOptionAuthenticationRequired];
+            [categories addObject:[UNNotificationCategory categoryWithIdentifier:[@"chat-" stringByAppendingString:language]
+                actions:@[read] intentIdentifiers:@[] options:UNNotificationCategoryOptionNone]];
+        }
+        [center setNotificationCategories:categories];
+    }
 }
 bool mf_presenting(void) {
     for (NSScreen *screen in NSScreen.screens) {
@@ -331,7 +564,16 @@ bool mf_presenting(void) {
     return (opts & (NSApplicationPresentationFullScreen | NSApplicationPresentationHideMenuBar)) != 0;
 }
 bool mf_locked(void) { return locked || inactive; }
+bool mf_read_action(void) { return readingChat; }
 int mf_poll(void) {
+    readingChat = NO;
+    if (clicks.count) {
+        int value = clicks.firstObject.intValue;
+        [clicks removeObjectAtIndex:0];
+        if (clicks.count) redraw();
+        readingChat = value < 0;
+        return abs(value);
+    }
     int a = action;
     action = 0;
     return a;
@@ -346,15 +588,7 @@ bool mf_open_project(const char *url) {
     return project && [NSWorkspace.sharedWorkspace openURL:project];
 }
 
-void mf_badge(int64_t n, int64_t menu) {
-    static int64_t last = INT64_MIN, lastMenu = INT64_MIN;
-    if (n == last && menu == lastMenu)
-        return;
-    last = n;
-    NSApp.dockTile.badgeLabel = n < 0 ? @"•" : n > 0 ? @(n).stringValue : nil;
-    lastMenu = menu;
-    status.button.title = menu < 0 ? @" •" : menu > 0 ? @(menu).stringValue : @"";
-}
+bool mf_can_autorun(void) { if (@available(macOS 13.0, *)) return true; return false; }
 bool mf_autorun(bool enable) {
     if (@available(macOS 13.0, *)) {
         SMAppService *service = SMAppService.mainAppService;
@@ -644,8 +878,18 @@ static NSString *origin(NSURL *url) {
 @end
 @implementation MFWeb
 - (void)push:(NSString *)msg {
-    if (msg.length <= 8192 && self.messages.count < 64)
+    if (msg.length > 8192) return;
+    if ([msg hasPrefix:@"mf:unread:"]) {
+        NSUInteger index = [self.messages indexOfObjectPassingTest:^BOOL(NSString *value, NSUInteger i, BOOL *stop){
+            (void)i; (void)stop;
+            return [value hasPrefix:@"mf:unread:"];
+        }];
+        if (index != NSNotFound) [self.messages removeObjectAtIndex:index];
+    }
+    if (self.messages.count < 256) {
         [self.messages addObject:msg];
+        if (self.messages.count == 1) redraw();
+    }
 }
 - (void)userContentController:(WKUserContentController *)ctl didReceiveScriptMessage:(WKScriptMessage *)msg {
     WKSecurityOrigin *o = msg.frameInfo.securityOrigin;
@@ -760,7 +1004,7 @@ static NSString *origin(NSURL *url) {
         [self push:@"offline"];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
-    [self push:@"offline"];
+    [self push:@"terminated"]; redraw();
 }
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     [self push:@"closed"];

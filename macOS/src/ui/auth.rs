@@ -412,9 +412,10 @@ impl App {
             }
         });
         ui.add_space(if compact { 4. } else { 16. });
+        // The modal owns keyboard navigation, even before a session is restored.
+        let active = !self.state.form.busy && !self.initial_choices();
         let s = &mut self.state;
         let f = &mut s.form;
-        let active = !f.busy;
         let focus = active && self.focus;
         if active {
             self.focus = false

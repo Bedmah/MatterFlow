@@ -353,7 +353,7 @@ impl Express {
         let Some(v) = self.run.clone() else { return };
         let mut buf = [0; 16384];
         while unsafe { mf_web_event(v.0, buf.as_mut_ptr(), buf.len()) } {
-            let Ok(s) = CStr::from_bytes_until_nul(&buf).unwrap().to_str() else {
+            let Some(s) = CStr::from_bytes_until_nul(&buf).ok().and_then(|v|v.to_str().ok()) else {
                 continue;
             };
             match s {
@@ -369,6 +369,10 @@ impl Express {
                     return;
                 }
                 "closed" => self.detach_closed = true,
+                "terminated" => {
+                    self.phase=Phase::Failed;
+                    self.next_retry=Some(Instant::now()+std::time::Duration::from_secs(5));
+                }
                 "offline" => {
                     self.phase = Phase::Offline;
                     self.next_retry = Some(Instant::now() + std::time::Duration::from_secs(30));
@@ -390,6 +394,7 @@ impl Express {
                 }
                 _ => {
                     if let Some(url) = s.strip_prefix("loaded:") {
+                        self.next_retry=None;
                         self.loaded = true;
                         self.login_route = is_login_path(url);
                         self.phase = if self.login_route {

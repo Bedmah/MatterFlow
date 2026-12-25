@@ -182,7 +182,7 @@ fn chat_choices(ui: &mut Ui, s: &mut Controller, cfg: &mut services::Prefs, l: L
     sample(ui, l, cfg.classic, flat, cfg.link_cards);
 }
 use services::Page;
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq)]
 struct NameOptions {
     rules: matterflow::model::NameRules,
     transliterate: bool,
@@ -206,7 +206,7 @@ fn reorder_sources(order:&mut [u8;3],from:usize,to:usize) {
 fn name_sources(ui:&mut Ui,cfg:&mut NameOptions,l:Lang,_active:bool,restricted:bool,quick:bool){
     let t=|a,b|l.t(a,b);
     let mut rules=cfg.rules;
-    ui.label(small(if quick{t("Перетащите выше источник, который хотите использовать первым.","Drag the preferred source to the top.")}
+    ui.label(small(if quick{t("Перетащите источники в порядке приоритета.","Drag the preferred source to the top.")}
         else{t("Перетащите нужный источник выше. Ручное имя всегда в приоритете.","Drag to reorder sources. A manual name takes priority.")}));
     if restricted{ui.label(small(t("Отображение имён ограничено настройками сервера.","Name display is restricted by the server.")));}
     ui.add_space(3.);
@@ -283,7 +283,7 @@ fn name_sources(ui:&mut Ui,cfg:&mut NameOptions,l:Lang,_active:bool,restricted:b
         else {
             let mut u=ui.new_child(UiBuilder::new().id_salt(("source",key)).max_rect(Rect::from_center_size(right-vec2(29.,0.),vec2(38.,32.))).layout(Layout::left_to_right(Align::Center)));
             if key==0{u.disable();}
-            if kit::switch(&mut u,on).clicked() && key==1 && held.is_none(){cfg.transliterate=!on}
+            if kit::switch(&mut u,on).clicked() && key==1 && held.is_none(){cfg.transliterate = !on}
         }
     }
     if let Some((from,to))=move_to{reorder_sources(&mut rules.order,from,to);ui.ctx().request_repaint();}
@@ -324,6 +324,7 @@ struct Guide {
     language:Lang,
     employee_names:NameOptions,
     intro: Intro,
+    skip_updates: bool,
     skipped:[bool;5],
     integration:usize,
     dismissed:[bool;2],
@@ -360,13 +361,12 @@ impl Setup {
         let defer = std::env::args_os()
             .skip(1)
             .any(|s| s == "--autostart" || s == "--open-uri");
+        let stamp = if restore {
+            protocol::install_stamp().filter(|s| !defer || s.starts_with("update-"))
+        } else { None };
         Self {
-            stamp: if restore && !defer {
-                protocol::install_stamp()
-            } else {
-                None
-            },
-            defer,
+            defer: defer && stamp.is_none(),
+            stamp,
             request: false,
             draft: None,
             resume: None,
@@ -389,35 +389,42 @@ impl App {
         let v = self.dock.controller(&self.state, page);
         let scope = v.map_or_else(String::new, account_key);
         let identity = v.map_or_else(String::new, |v| v.chat.dm_scope.clone());
-        let pref = self
-            .desktop
-            .folders()
-            .get(&scope)
-            .cloned()
-            .unwrap_or_default();
+        let fallback = nav::Prefs::default();
+        let pref = self.desktop.folders().get(&scope).unwrap_or(&fallback);
+        let (recent, flags, transfer_counts, hide) = (
+            pref.mode("all") == "recent", pref.guide_flags(), !pref.no_inbox_badge, pref.hide_filed,
+        );
         Guide {
             language:self.lang,employee_names:NameOptions::from_cfg(cfg),
+            skip_updates:cfg.skip_update_guide,
             intro:Intro::Full,skipped:[false;5],integration:0,dismissed:[false;2],
             animations:cfg.animations,wheel:cfg.wheel_zoom,joins:cfg.hide_joins,hide_events:cfg.hide_events,ctrl:cfg.ctrl_enter,
-            spell:cfg.spell,quick:!cfg.hide_quick,recent:pref.mode("all")=="recent",standard:false,
+            spell:cfg.spell,quick:!cfg.hide_quick,recent,standard:false,
             page,
             identity,
             scope,
             manual,
-            step: if folders_only{2}else{4},
+            step: if folders_only{2}else{0},
             folders_only,
             light: self.light,graphite:cfg.graphite,graphite_tone:cfg.graphite_tone,
             compact: cfg.strip == 2,
             classic: cfg.classic,
             flat: v.filter(|v|!v.chat.dm_scope.is_empty()).map_or(cfg.flat_default,|v|cfg.inline_for(&v.chat.dm_scope)),
             quotes: cfg.link_cards,
-            flags: pref.guide_flags(),
-            transfer_counts: !pref.no_inbox_badge,
-            hide: pref.hide_filed,
+            flags, transfer_counts, hide,
             level: cfg.level(false),
             sound: self.desktop.setup_audio(),
         }
     }
+    #[cfg(test)]
+    pub(super) fn qa_update_start(&mut self, ctx:&Context) {
+        self.state.isolated=false;
+        self.setup.stamp=Some(concat!("update-",env!("CARGO_PKG_VERSION")).into());
+        self.setup_start(ctx);
+        self.state.isolated=true;
+    }
+    #[cfg(test)]
+    pub(super) fn qa_guide_page(&mut self, step:usize) { self.setup.draft.as_mut().unwrap().step=step; }
     #[cfg(test)]
     pub(super) fn qa_setup_start(&mut self,ctx:&Context){
         self.setup.request=true;
@@ -435,12 +442,14 @@ impl App {
             .as_ref()
             .is_some_and(|v| *v != cfg.setup_stamp);
         let manual = self.setup.request;
-        let upgrade=queued && self.setup.stamp.as_deref().is_some_and(|s|
-            s.starts_with("update-") || (s.starts_with("mac-") && cfg.setup_stamp.starts_with("mac-")));
-        if upgrade && !manual && cfg.news_seen==env!("MF_VERSION"){
-            self.dock.cfg.setup_stamp=self.setup.stamp.take().unwrap();
-            self.desktop.persist(&self.dock.cfg);
-            return
+        let upgrade=queued && self.setup.stamp.as_deref().is_some_and(|s|s.starts_with("update-") || (s.starts_with("mac-") && !cfg.setup_stamp.is_empty()));
+        if upgrade && !manual && (cfg.skip_update_guide || cfg.news_seen==env!("CARGO_PKG_VERSION")) {
+            if let Some(stamp) = self.setup.stamp.take() {
+                self.dock.cfg.setup_stamp = stamp;
+                self.dock.cfg.news_seen = env!("CARGO_PKG_VERSION").into();
+                self.desktop.persist(&self.dock.cfg);
+            }
+            return;
         }
         let signed = self.dock.controller(&self.state, page).is_some_and(|s| {
             !account_key(s).is_empty()
@@ -497,7 +506,14 @@ impl App {
             !manual && !queued && self.dock.cfg.deferred_folders && signed,
         ));
         if !manual && queued && let Some(g)=self.setup.draft.as_mut(){
-            if upgrade{g.intro=Intro::News}
+            if upgrade {
+                g.intro=Intro::News;
+                if let Some(stamp) = self.setup.stamp.take() {
+                    self.dock.cfg.setup_stamp = stamp;
+                    self.dock.cfg.news_seen = env!("CARGO_PKG_VERSION").into();
+                    self.desktop.persist(&self.dock.cfg);
+                }
+            }
             else if self.setup.stamp.as_deref().is_some_and(|s|s.starts_with("again-"))||!self.dock.cfg.setup_stamp.is_empty(){g.intro=Intro::Again;}
         }
         self.setup.request = false;
@@ -567,6 +583,7 @@ impl App {
             g.identity = tmp.identity;
             g.scope = tmp.scope;
             g.flags = tmp.flags;
+            g.transfer_counts = tmp.transfer_counts;
             g.recent=tmp.recent;
             g.hide = tmp.hide;
             g.flat = tmp.flat;
@@ -582,9 +599,9 @@ impl App {
         });
         if let Some(page)=pick{
             let tmp=self.guide_seed(page,g.manual,false);
-            g.page=page;g.scope=tmp.scope;g.identity=tmp.identity;g.flags=tmp.flags;g.hide=tmp.hide;g.flat=tmp.flat;
+            g.page=page;g.scope=tmp.scope;g.identity=tmp.identity;g.flags=tmp.flags;g.transfer_counts=tmp.transfer_counts;g.hide=tmp.hide;g.flat=tmp.flat;
             g.recent=tmp.recent;g.standard=false;
-            if g.page.web()!=web {g.step=4;g.skipped=[false;5];}
+            if g.page.web() != web {g.step=0;g.skipped=[false;5];}
         }
         if !skip && !commit && !res.should_close() {
             self.setup.draft = Some(g);
@@ -595,27 +612,45 @@ impl App {
             if g.intro==Intro::News || stamp.starts_with("update-"){self.dock.cfg.news_seen=env!("MF_VERSION").into();}
             self.dock.cfg.setup_stamp = stamp;
         }
+        let update = g.intro == Intro::News;
+        if update && !apply {
+            if let Some(p) = self.setup.resume.take() { self.dock.select(ctx, &mut self.state, p); }
+            return;
+        }
+        if update { self.dock.cfg.skip_update_guide = g.skip_updates; }
         let step=|i:usize|apply && !g.skipped[i] && (!g.folders_only||i==2||i==3);
-        if !g.manual && !web {
+        if !update && !g.manual && !web {
             self.dock.cfg.deferred_folders = !active && (step(2)||step(3));
             self.dock.cfg.setup_skip = !active && !apply;
         }
         if active {
             // Marking setup complete must not change the default for this identity.
             let flat=if step(1){g.flat}else{self.dock.cfg.inline_for(&g.identity)};
-            if flat {self.dock.cfg.flat_dms.insert(g.identity.clone());}else{self.dock.cfg.flat_dms.remove(&g.identity);}
-            if step(1){
-                self.dock.cfg.flat_chosen.insert(g.identity.clone());
-                if let Some(s)=self.dock.controller_mut(&mut self.state,g.page){s.set_inline_dm(flat);}
+            let change_flat = !update || flat != self.dock.cfg.inline_for(&g.identity);
+            if change_flat {
+                if flat {
+                    self.dock.cfg.flat_dms.insert(g.identity.clone());
+                } else {
+                    self.dock.cfg.flat_dms.remove(&g.identity);
+                }
+                if step(1) {
+                    self.dock.cfg.flat_chosen.insert(g.identity.clone());
+                    if let Some(s) = self.dock.controller_mut(&mut self.state, g.page) {
+                        s.set_inline_dm(flat);
+                    }
+                }
             }
-            self.dock.cfg.chat_setup.insert(g.identity.clone());
-            self.dock.cfg.jira_seen.insert(g.identity.clone());
-            self.dock.cfg.ad_seen.insert(g.identity.clone());
+            if !update {
+                self.dock.cfg.chat_setup.insert(g.identity.clone());
+                self.dock.cfg.jira_seen.insert(g.identity.clone());
+                self.dock.cfg.ad_seen.insert(g.identity.clone());
+            }
             if step(2){
                 let pref=self.desktop.folders().entry(g.scope).or_default();
-                pref.apply_flags(g.flags);pref.hide_filed=g.hide;
-                if !g.flags[0]{pref.no_inbox_badge=!g.transfer_counts;}
-                if g.recent{pref.use_recent();}
+                if g.flags != pref.guide_flags() {pref.apply_flags(g.flags);}
+                pref.hide_filed=g.hide;
+                if !g.flags[0]{pref.no_inbox_badge = !g.transfer_counts;}
+                if g.recent && pref.mode("all")!="recent"{pref.use_recent();}
             }
             if step(0)&&g.standard && let Some(s)=self.dock.controller(&self.state,g.page){
                 for key in [false,true].map(|light|wallpaper::scope(s,light)){
@@ -633,8 +668,8 @@ impl App {
         if step(4){
             self.lang=g.language;
             if !web{
-                cfg.spell=g.spell;cfg.hide_quick=!g.quick;
-                g.employee_names.save(cfg);
+                cfg.spell=g.spell;cfg.hide_quick = !g.quick;
+                if !update || g.employee_names != NameOptions::from_cfg(cfg) {g.employee_names.save(cfg);}
             }
         }
         let sound=if !web && step(2){g.sound}else{self.desktop.setup_audio()};
@@ -817,6 +852,7 @@ for(i,(icon,label,sub))in groups.iter().enumerate(){
 ui.separator();
 let run=kit::row(ui,"sliders-horizontal",t("Пройти быструю настройку","Run quick setup"),"");
 qa_rect(ui,s,"qa_restart_setup",run.rect);
+kit::toggle(ui,&mut cfg.skip_update_guide,t("Не показывать после обновлений","Skip setup after updates"));
 if run.clicked(){self.setup.request=true;close=true;}
    }
    19=>spell::spelling(ui,s,&mut cfg.spell,l),
@@ -871,7 +907,7 @@ event_setting(ui,&mut cfg.hide_joins,&mut cfg.hide_events,l);
 kit::toggle(ui,&mut cfg.ctrl_enter,t(desktop_text!("Отправлять по ⌘Enter","Отправлять по ⌘Enter"),desktop_text!("Send with ⌘Enter","Send with ⌘Enter")));
    }
    18=>{
-let mut quick=!cfg.hide_quick;kit::toggle(ui,&mut quick,t("Быстрые реакции в меню сообщения","Quick reactions in the message menu"));cfg.hide_quick=!quick;
+let mut quick = !cfg.hide_quick;kit::toggle(ui,&mut quick,t("Быстрые реакции в меню сообщения","Quick reactions in the message menu"));cfg.hide_quick = !quick;
 kit::section(ui,&format!("{}   {} / 6",t("Быстрые реакции","Quick reactions"),s.chat.quick.favorites.len()));
 ui.label(small(t("До шести избранных. Перетащите для сортировки или нажмите, чтобы убрать.","Pick up to six. Drag to reorder, click to remove.")));
 let favorites=s.chat.quick.favorites.clone();
@@ -1105,11 +1141,11 @@ fn mac_update_shows_new_settings_once() {
     let ctx=Context::default();
     let mut app=App::new(&ctx,false);
     app.state.isolated=false;
-    app.dock.cfg.setup_stamp="mac-0.0.2".into();
+    app.dock.cfg.setup_stamp="mac-0.0.3".into();
     app.setup.stamp=Some(format!("mac-{}",env!("MF_VERSION")));
     app.setup_start(&ctx);
     let g=app.setup.draft.take().unwrap();
-    assert!(g.intro==Intro::News && g.step==4);
+    assert!(g.intro==Intro::News && g.step==0);
     app.dock.cfg.news_seen=env!("MF_VERSION").into();
     app.setup_start(&ctx);
     assert!(!app.initial_choices());
@@ -1128,7 +1164,7 @@ fn setup_only_on_interactive_install_and_reinstall() {
     assert!(app.initial_choices());
     let draft = app.setup.draft.take().unwrap();
     assert!(draft.scope.is_empty());
-    assert_eq!(draft.step, 4);
+    assert_eq!(draft.step, 0);
     app.dock.cfg.setup_stamp = "install".into();
     app.setup_start(&ctx);
     assert!(!app.initial_choices());
@@ -1163,9 +1199,117 @@ mod priority_ui_tests {
         (a,ctx)
     }
     #[test]
+    fn guide24_escape_with_login_behind_modal() {
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.dock.welcome=false;
+        a.qa_update_start(&ctx);
+        for n in 0..7 {
+            let events=if n==6 { vec![Event::Key{key:Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}] } else {vec![]};
+            let _=ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(920.,690.))),events,..Default::default()},|ctx| {
+                a.auth(ctx);
+                a.first_chat(ctx);
+            });
+        }
+        assert!(!a.initial_choices());
+        assert!(!a.dock.welcome);
+    }
+    #[test]
+    fn guide24_navigation_matrix() {
+        for dpi in [1.,1.25,1.5,1.75,2.] {
+            for en in [false,true] {
+                for light in [false,true] {
+                    let ctx=Context::default();
+                    let mut a=App::new(&ctx,false);
+                    a.state.chat.dm_scope="fixture".into();
+                    a.state.chat.team="team".into();
+                    a.lang=Lang(en); a.light=light;
+                    a.qa_update_start(&ctx);
+                    let screen=Rect::from_min_size(Pos2::ZERO,vec2(720.,700.)/dpi);
+                    let render=|a:&mut App, events| {
+                        let mut raw=RawInput{screen_rect:Some(screen),events,..Default::default()};
+                        raw.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point=Some(dpi);
+                        let _=ctx.run(raw,|ctx| {IS_LIGHT.set(light);palette(ctx,light);a.first_chat(ctx);});
+                    };
+                    let get=|key|ctx.data(|d|d.get_temp::<Rect>(Id::new(key)).unwrap());
+                    let mut initial=None;
+                    for (step,back) in [(0,false),(1,true),(0,false),(1,false),(4,false),(2,false)] {
+                        for _ in 0..4 {render(&mut a,vec![]);}
+                        assert_eq!(a.setup.draft.as_ref().unwrap().step,step);
+                        let next=get("qa_guide_next");
+                        let skip=get("qa_guide_skip");
+                        let body=get("qa_guide_body");
+                        let mid=if step==0{next}else{get("qa_guide_back")};
+                        let state=(body,next.right(),next.bottom(),skip.left());
+                        let original=initial.get_or_insert(state);
+                        assert_eq!(*original,state,"{dpi} {en} {step}");
+                        assert!(screen.contains_rect(next)&&screen.contains_rect(body)&&screen.contains_rect(skip)
+                            && skip.right()<mid.left() && (step==0||mid.right()<next.left())
+                            && (skip.center().y-next.center().y).abs()<1.5 && body.bottom()<next.top(),
+                            "{dpi} {en} {step} {skip:?} {mid:?} {next:?}");
+                        if step==4 {
+                            render(&mut a,vec![Event::Key{key:Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);
+                        }else{
+                            let p=if back{mid}else{next}.center();
+                            render(&mut a,vec![Event::PointerMoved(p),button(p,true)]);
+                            render(&mut a,vec![button(p,false)]);
+                        }
+                    }
+                    assert!(!a.initial_choices());
+                }
+            }
+        }
+    }
+    #[test]
+    fn guide24_skip_close_apply_and_manual() {
+        for action in ["skip","close","apply","disabled"] {
+            let ctx=Context::default();
+            let mut a=App::new(&ctx,false);
+            a.state.chat.dm_scope="test".into();
+            a.state.chat.team="team".into();
+            a.dock.cfg.skip_update_guide=action=="disabled";
+            a.dock.cfg.signals.thread_new=false;
+            a.dock.cfg.ctrl_enter=true;
+            a.qa_update_start(&ctx);
+            let before=serde_json::to_value(&a.dock.cfg).unwrap();
+            let folders=serde_json::to_value(a.desktop.folders()).unwrap();
+            if action!="disabled" {
+                let g=a.setup.draft.as_mut().unwrap();
+                assert!(g.intro==Intro::News && g.ctrl);
+                g.ctrl=false;
+                g.skip_updates=true;
+                for _ in 0..5 { frame(&mut a,&ctx,vec![]); }
+                if action=="close" {
+                    frame(&mut a,&ctx,vec![Event::Key{key:Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()}]);
+                } else {
+                    for _ in 0..if action=="apply" {4} else {1} {
+                        for _ in 0..4 {frame(&mut a,&ctx,vec![]);}
+                        let p=pos(&ctx,if action=="apply" {"qa_guide_next"} else {"qa_guide_skip"});
+                        frame(&mut a,&ctx,vec![Event::PointerMoved(p),button(p,true)]);
+                        frame(&mut a,&ctx,vec![button(p,false)]);
+                    }
+                }
+            }
+            assert!(!a.initial_choices(),"{action}");
+            assert_eq!(a.dock.cfg.news_seen,env!("CARGO_PKG_VERSION"));
+            if action=="apply" {
+                assert!(a.dock.cfg.skip_update_guide && !a.dock.cfg.ctrl_enter && !a.dock.cfg.signals.thread_new);
+            } else {
+                assert_eq!(before,serde_json::to_value(&a.dock.cfg).unwrap());
+                assert_eq!(folders,serde_json::to_value(a.desktop.folders()).unwrap());
+            }
+            a.qa_update_start(&ctx);
+            assert!(!a.initial_choices());
+            a.qa_setup_start(&ctx);
+            assert!(a.initial_choices());
+        }
+    }
+    #[test]
     fn names23_drag_first_to_last_and_cancel(){
         for cancel in [false,true]{
             let (mut a,ctx)=start();
+            a.setup.draft.as_mut().unwrap().step=4;
+            for _ in 0..5 {frame(&mut a,&ctx,vec![]);}
             let top=pos(&ctx,"qa_source_area")-vec2(130.,49.);
             let bottom=top+vec2(0.,98.);
             frame(&mut a,&ctx,vec![Event::PointerMoved(top),button(top,true)]);
@@ -1201,13 +1345,13 @@ mod priority_ui_tests {
     #[test]
     fn names23_click_through_and_restore_settings(){
         let (mut a,ctx)=start();
-        assert_eq!(guide_order(true,false),[4,0]);
+        assert_eq!(guide_order(true,false),[0,4]);
         assert_eq!(guide_order(false,true),[2,3]);
         let g=a.setup.draft.as_mut().unwrap();
         g.language=Lang(true);
         g.employee_names.rules.order=[1,2,0];
         g.employee_names.transliterate=true;
-        for i in [4,0,1,2,3]{
+        for i in [0,1,4,2,3]{
             assert_eq!(a.setup.draft.as_ref().unwrap().step,i);
             for _ in 0..4{frame(&mut a,&ctx,vec![]);}
             let p=pos(&ctx,"qa_guide_next");

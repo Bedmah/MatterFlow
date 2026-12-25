@@ -53,6 +53,8 @@ pub struct Prefs {
     pub chat_setup: HashSet<String>,
     pub setup_stamp: String,
     pub news_seen:String,
+    #[serde(default)]
+    pub skip_update_guide: bool,
     pub hide_quick:bool,
     pub interface_zoom: i32,
     pub channel_notice: HashMap<String, String>,
@@ -156,7 +158,7 @@ impl Default for Prefs {
             flat_default:true,flat_chosen:Default::default(),jira_seen:Default::default(),
             chat_setup: HashSet::new(),
             setup_stamp: String::new(),
-            news_seen:String::new(),hide_quick:false,
+            news_seen:String::new(),skip_update_guide:false,hide_quick:false,
             interface_zoom: 100,
             channel_notice: HashMap::new(),
             animations: true,
@@ -485,9 +487,7 @@ impl Services {
         if self.lab && url != express::LAB {
             return None;
         }
-        if express::trusted_origins(&a.trusted).is_none() {
-            return None;
-        }
+        express::trusted_origins(&a.trusted)?;
         a.url = url;
         a.name = if a.name.trim().is_empty(){self.next_express_name()}else{a.name.trim().into()};
         a.consent = a.background;
@@ -597,10 +597,9 @@ impl Services {
                 }
             }
             _ => {
-                if !self.webs[&p].active() {
-                    self.open_web(ctx, p, false)
-                }
-                self.webs.get_mut(&p).unwrap().focus()
+                let Some(web) = self.webs.get(&p) else { return };
+                if !web.active() { self.open_web(ctx, p, false); }
+                if let Some(web) = self.webs.get_mut(&p) { web.focus(); }
             }
         }
         if !floating {
@@ -679,7 +678,7 @@ impl Services {
         };
         for a in &mut self.cfg.accounts {
             let p = a.id;
-            let w = self.webs.get_mut(&p).unwrap();
+            let Some(w) = self.webs.get_mut(&p) else { continue };
             if !self.initialized
                 && a.enabled
                 && a.auto
@@ -1589,8 +1588,8 @@ impl App {
             {
                 action = Some(None)
             }
-            if let Some(v) = action {
-                d.webs.get_mut(&p).unwrap().answer(v);
+            if let Some(v) = action && let Some(web) = d.webs.get_mut(&p) {
+                web.answer(v);
                 ctx.request_repaint()
             }
         }
@@ -1703,6 +1702,10 @@ impl App {
     }
     fn web_backdrop(&mut self, ctx: &Context) {
         let d = &mut self.dock;
+        if !d.webs.contains_key(&d.page) {
+            d.select(ctx,&mut self.state,Page::Settings);
+            return
+        }
         CentralPanel::default()
             .frame(Frame::NONE.fill(bg_color()))
             .show(ctx, |ui| {
@@ -1743,9 +1746,7 @@ impl App {
                             d.open_web(ctx, d.page, false)
                         }
                         if d.webs[&d.page].phase == Phase::Unavailable {
-                            ui.label(small(self.lang.t(desktop_text!("Для eXpress нужен WebView2 Runtime. Mattermost можно использовать отдельно.","Для eXpress нужен WebKit. Mattermost можно использовать отдельно."),desktop_text!("eXpress requires WebView2 Runtime. You can still use Mattermost.","eXpress requires WebKit. You can still use Mattermost."))));ui.hyperlink_to(desktop_text!("Microsoft Edge WebView2 Runtime","Microsoft Edge WebKit"),
-                                "https://developer.microsoft.com/microsoft-edge/webview2/",
-                            );
+                            ui.label(small(self.lang.t(desktop_text!("Для eXpress нужен WebView2 Runtime. Mattermost можно использовать отдельно.","Для eXpress нужен WebKit. Mattermost можно использовать отдельно."),desktop_text!("eXpress requires WebView2 Runtime. You can still use Mattermost.","eXpress requires WebKit. You can still use Mattermost."))));
                         } else {
                             ui.label(small(d.name(d.page)));
                         }
@@ -1762,7 +1763,7 @@ impl App {
         self.state.foreground = if self.dock.detached.contains(&Page::Mattermost) {
             self.dock.mm_focused
         } else {
-            self.dock.page == Page::Mattermost && !self.desktop.hidden && ctx.input(|i| i.focused)
+            self.dock.page == Page::Mattermost && !self.desktop.hidden && ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
         };
     }
 

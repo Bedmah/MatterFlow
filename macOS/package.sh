@@ -33,6 +33,13 @@ for n in 16 32 128 256 512; do
  sips -z "$((n*2))" "$((n*2))" "$work/icon.png" --out "$icons/icon_${n}x$n@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$bundle/Contents/Resources/MatterFlow.icns"
+cp assets/update.pub "$bundle/Contents/Resources/"
+for slice in arm64 x86_64; do
+ swiftc -O -target "$slice-apple-macos12.0" tools/Updater.swift -o "$work/helper-$slice"
+done
+helper="$bundle/Contents/MacOS/MFUpdate"
+lipo -create "$work/helper-arm64" "$work/helper-x86_64" -output "$helper"
+codesign --force --sign "${SIGN_IDENTITY:--}" "$helper"
 codesign --force --sign "${SIGN_IDENTITY:--}" "$bundle"
 codesign --verify --strict --all-architectures "$bundle"
 pkg="MatterFlow-$version-universal.pkg"
@@ -50,11 +57,23 @@ productbuild --distribution "$work/Distribution" --resources "$work/resources" \
   --package-path "$work/components" "$work/$pkg"
 pkgutil --expand-full "$work/$pkg" "$work/verify"
 installed="$work/verify/MatterFlowCore.pkg/Payload/MatterFlow.app"
-codesign --verify --strict --all-architectures "$installed"
-lipo "$installed/Contents/MacOS/MatterFlow" -verify_arch arm64 x86_64
-cmp "$bin" "$installed/Contents/MacOS/MatterFlow"
+codesign --verify --strict --deep --all-architectures "$installed"
+for exe in MatterFlow MFUpdate; do
+  cmp "$bundle/Contents/MacOS/$exe" "$installed/Contents/MacOS/$exe"
+done
+# Catch thin binaries even when nested in a future plug-in or framework.
+while IFS= read -r -d '' binary; do
+  if [[ $(file -b "$binary") == *Mach-O* ]]; then
+    lipo "$binary" -verify_arch arm64 x86_64
+  fi
+done < <(find "$installed" -type f -print0)
 python3 tools/sbom.py > "$work/SBOM.json"
 (cd "$work"; shasum -a 256 "$pkg" SBOM.json > SHA256SUMS.txt)
 cp "$work/$pkg" "$work/SBOM.json" "$work/SHA256SUMS.txt" "$dest/"
 (cd "$dest"; shasum -a 256 -c SHA256SUMS.txt)
 ./tools/bundle.sh
+if [[ -e "$dest/MatterFlow.app" ]]; then
+ mv "$dest/MatterFlow.app" "$work/previous.app"
+fi
+ditto "$bundle" "$dest/MatterFlow.app"
+codesign --verify --strict --deep --all-architectures "$dest/MatterFlow.app"

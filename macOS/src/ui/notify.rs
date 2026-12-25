@@ -25,14 +25,12 @@ fn clock(ui: &mut Ui, ms: &mut u16) {
 }
 pub(super) fn mac_badges(ui:&mut Ui,l:Lang,c:&mut Config){
     let t=|a,b|l.t(a,b);
-            ui.label(small(t("Значок в Dock","Dock badge")));
-            choices(ui,&mut c.taskbar,&[t("Чаты","Chats"),t("Сообщения","Messages"),t("Важные","Important"),"@",t("Точка","Dot"),t("Скрыть","Hide")]);
-            ui.label(small(t("Строка меню","Menu bar badge")));
-            choices(
-                ui,
-                &mut c.tray,
-            &[t("Чаты","Chats"),t("Сообщения","Messages"),t("Важные","Important"),"@",t("Точка","Dot"),t("Скрыть","Hide")],
-        );
+    let modes = [t("Чаты","Chats"),t("Сообщения","Messages"),t("Важные","Important"),t("Упоминания","Mentions"),t("Точка","Dot"),t("Скрыть","Hide")];
+    ui.label(small(t("Значок в Dock","Dock badge")));
+    choices(ui, &mut c.taskbar, &modes);
+    if c.taskbar < 5 { super::desktop::dock_permissions(ui,l); }
+    ui.label(small(t("Строка меню","Menu bar badge")));
+    choices(ui, &mut c.tray, &modes);
         flag(ui,t("Учитывать чаты вне «Новых»","Include chats outside Unread"),&mut c.shell_all);
         flag(ui,t("Добавлять число из eXpress","Add eXpress count"),&mut c.shell_web);
         ui.label(small(t("По умолчанию учитываем «Новые» всех аккаунтов Mattermost. Каждый чат считается один раз. Для eXpress доступно только общее число.","Unread across Mattermost accounts by default. Each chat counts once. eXpress only supplies a total.")));

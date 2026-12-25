@@ -2,6 +2,11 @@ use super::*;
 use image::{AnimationDecoder, ImageReader};
 use std::{collections::HashMap, io::Cursor, time::Instant};
 use tokio::{sync::mpsc, task::JoinHandle};
+pub(super) fn visible_viewport(ctx: &Context) -> bool {
+    !(ctx.viewport_id() == ViewportId::ROOT && in_tray())
+        && !ctx.input(|i| i.viewport().minimized == Some(true))
+}
+
 type Frames = Vec<(ColorImage, Duration)>;
 type Packet = (MediaKey, Option<Frames>);
 struct Item {
@@ -47,13 +52,13 @@ impl Drop for Media {
         }
     }
 }
-pub(super) fn decode(key: &MediaKey, data: Vec<u8>) -> Option<Frames> {
+pub(super) fn decode(key: &MediaKey, data: &[u8]) -> Option<Frames> {
     let full = matches!(key, MediaKey::Full(_));
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(if full { 32768 } else { 8192 });
     limits.max_image_height = Some(if full { 32768 } else { 8192 });
     limits.max_alloc = Some(if full { 256 << 20 } else { 16 << 20 });
-    let mut reader = ImageReader::new(Cursor::new(&data))
+    let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
     reader.limits(limits.clone());
@@ -61,7 +66,7 @@ pub(super) fn decode(key: &MediaKey, data: Vec<u8>) -> Option<Frames> {
         && reader.format() == Some(image::ImageFormat::Gif)
     {
         use image::ImageDecoder;
-        let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(&data)).ok()?;
+        let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(data)).ok()?;
         gif.set_limits(limits).ok()?;
         let (w, h) = gif.dimensions();
         let cost = w as usize * h as usize * 4;
@@ -126,30 +131,24 @@ impl Media {
         self.poll_cover(ctx);
         while let Ok((key, frames)) = self.rx.try_recv() {
             self.jobs.remove(&key);
-            self.cache(ctx, key, frames);
+            self.cache(ctx, key, frames, Some(s));
         }
     }
-    fn cache(&mut self, ctx: &Context, key: MediaKey, frames: Option<Frames>) {
+    fn cache(&mut self, ctx: &Context, key: MediaKey, frames: Option<Frames>, owner: Option<&Controller>) {
         if let Some(prev) = self.items.remove(&key) {
             self.bytes -= prev.cost;
         }
         let mut cost = 0;
-        let frames = frames
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(img, d)| {
-                cost += img.pixels.len() * 4;
-                (
-                    ctx.load_texture("local media", img, TextureOptions::LINEAR),
-                    d,
-                )
-            })
-            .collect();
+        let frames = frames.unwrap_or_default().into_iter().map(|(img, d)| {
+            let img = std::sync::Arc::new(img);
+            if cost == 0 && matches!(key, MediaKey::Avatar(..))
+                && let Some(s) = owner {
+                s.portraits.put(s.serial_session, key.clone(), img.clone());
+            }
+            cost += img.pixels.len() * 4;
+            (ctx.load_texture("local media", ImageData::Color(img), TextureOptions::LINEAR), d)
+        }).collect();
         let now = Instant::now();
-        if matches!(key, MediaKey::Full(_)) {
-            self.items.retain(|k, _| !matches!(k, MediaKey::Full(_)));
-            self.bytes = self.items.values().map(|v| v.cost).sum()
-        }
         self.items.insert(
             key,
             Item {
@@ -170,7 +169,9 @@ impl Media {
             else {
                 break;
             };
-            self.bytes -= self.items.remove(&k).unwrap().cost;
+            if let Some(item) = self.items.remove(&k) {
+                self.bytes -= item.cost;
+            }
         }
     }
     // Posters share the session's bounded texture cache, never a disk cache.
@@ -191,7 +192,7 @@ impl Media {
         let ctx = ui.ctx();
         if !visible
             || self.movie.is_some()
-            || !ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+            || !visible_viewport(ui.ctx()) || !ctx.input(|i| i.focused)
         {
             return None;
         }
@@ -252,7 +253,7 @@ impl Media {
             MediaKey::Thumbnail(p.id.clone())
         };
         self.poster = None;
-        self.cache(ctx, key, frame.map(|img| vec![(img, Duration::ZERO)]));
+        self.cache(ctx, key, frame.map(|img| vec![(img, Duration::ZERO)]), None);
         ctx.request_repaint();
     }
     pub fn start_clip(&mut self, ctx: &Context, f: &FileInfo, poster: bool) {
@@ -329,7 +330,7 @@ impl Media {
                 return None;
             }
             item.last = now;
-            if item.frames.len() > 1 {
+            if item.frames.len() > 1 && visible_viewport(ctx) {
                 if item.deadline <= now {
                     item.frame = (item.frame + 1) % item.frames.len();
                     item.deadline = now + item.frames[item.frame].1
@@ -339,7 +340,7 @@ impl Media {
             let texture = &item.frames[item.frame].0;
             return Some((texture.id(), texture.size_vec2()));
         }
-        if self.jobs.contains_key(&key) || self.jobs.len() >= 6 {
+        if self.jobs.contains_key(&key) || self.jobs.len() >= 6 || !visible_viewport(ctx) {
             return None;
         }
         let api = self.api.clone()?;
@@ -358,7 +359,7 @@ impl Media {
             }
             let data = data.ok();
             let key2 = k.clone();
-            let frames = tokio::task::spawn_blocking(move || decode(&key2, data?))
+            let frames = tokio::task::spawn_blocking(move || decode(&key2, &data?))
                 .await
                 .ok()
                 .flatten();
@@ -392,4 +393,40 @@ impl Media {
             ui.painter().circle_filled(pos, 4., color);
         }
     }
+}
+
+// A bounded CPU copy of decoded avatars for notification attachments, scoped to one controller.
+type Portrait = (u64,MediaKey,std::sync::Arc<ColorImage>);
+#[derive(Default)]
+pub(crate) struct Portraits(std::sync::Mutex<std::collections::VecDeque<Portrait>>);
+impl Portraits {
+    pub(super) fn put(&self,rev:u64,key:MediaKey,img:std::sync::Arc<ColorImage>){
+        if let Ok(mut cache)=self.0.lock() {
+            cache.retain(|(session,k,_)|*session==rev && *k!=key);
+            cache.truncate(95);
+            cache.push_front((rev,key,img));
+        }
+    }
+    pub(super) fn get(&self,rev:u64,key:&MediaKey)->Option<std::sync::Arc<ColorImage>>{
+        let mut cache=self.0.lock().ok()?;
+        let i=cache.iter().position(|(session,k,_)|*session==rev && k==key)?;
+        let item=cache.remove(i)?;
+        let img=item.2.clone();
+        cache.push_front(item);
+        Some(img)
+    }
+}
+
+#[test]
+fn notification_portrait_cache_is_scoped_and_bounded() {
+    let c=Portraits::default();
+    let img=std::sync::Arc::new(ColorImage::filled([4,4],Color32::WHITE));
+    let key=|i|MediaKey::Avatar(format!("qa-{i}"),7);
+    for i in 0..96 {c.put(2,key(i),img.clone())}
+    assert!(std::sync::Arc::ptr_eq(&img,&c.get(2,&key(0)).unwrap()));
+    assert!(c.get(3,&key(0)).is_none());
+    c.put(2,key(96),img.clone());
+    assert!(c.get(2,&key(1)).is_none() && c.get(2,&key(0)).is_some());
+    c.put(3,key(4),img);
+    assert!(c.get(2,&key(0)).is_none());
 }

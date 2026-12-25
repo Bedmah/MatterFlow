@@ -587,8 +587,14 @@ impl Controller {
         }
     }
     pub fn jump(&mut self, pid: String) {
+        self.jump_checked(pid, None)
+    }
+    pub fn jump_notice(&mut self, pid: String, channel: String) {
+        self.jump_checked(pid, Some(channel))
+    }
+    fn jump_checked(&mut self, pid: String, expected: Option<String>) {
         if self.chat.feed.posts.iter().any(|p| {
-            p.id == pid
+            p.id == pid && expected.as_ref().is_none_or(|id| id == &p.channel_id)
                 && p.channel_id == self.chat.current
                 && p.delete_at == 0
                 && (p.root_id.is_empty() || self.chat.inline(&p.channel_id))
@@ -619,7 +625,7 @@ impl Controller {
         self.run("jump", async move {
             let found = async {
                 let p = a.get_post(&pid).await?;
-                if p.id != pid || p.delete_at != 0 {
+                if p.id != pid || p.delete_at != 0 || expected.as_ref().is_some_and(|id| id != &p.channel_id) {
                     return Err(Error::Missing);
                 }
                 let ch = p.channel_id.clone();
@@ -1682,7 +1688,7 @@ impl Controller {
  && (self.chat.signals.active||!self.foreground||p.channel_id!=self.chat.current)
  && self.chat.extra.presence.get(&self.chat.me.id).is_none_or(|v|v!="dnd")
  && self.chat.members.get(&p.channel_id).is_some_and(|m|m.notify_props["desktop"]!="none"&&m.notify_props["mark_unread"]!="mention")
- && self.chat.me.notify_props["desktop"]!="none" && self.chat.extra.alerts.len()<32{
+ && self.chat.me.notify_props["desktop"]!="none"{
  self.chat.extra.alerts.push_back((p.channel_id.clone(),p.id.clone(),Alert{event:alerts::REACTION,explicit:false,audible:false,enqueued:Instant::now(),user:r.user_id.clone(),channel:p.channel_id.clone(),at:alerts::now(),body:String::new(),attachment:None,reply:false}));
  }
  let log = &mut self.chat.extra.reaction_log;
@@ -1863,9 +1869,7 @@ impl Controller {
                     reply: !inline && !p.root_id.is_empty(),
                 },
             ));
-            if ex.alerts.len() > 32 {
-                ex.alerts.pop_front();
-            }
+
         }
         if mention && let Some(m) = self.chat.members.get_mut(ch) {
             m.mention_count += 1;

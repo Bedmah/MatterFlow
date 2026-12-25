@@ -268,6 +268,18 @@ async fn decode<T: DeserializeOwned>(r: Response) -> Result<T> {
     serde_json::from_slice(&data).map_err(|_| Error::Protocol)
 }
 impl Api {
+    // Bind old notification actions to this exact account and login.
+    pub fn notice_scope(&self, account: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if self.token.is_empty() || account.is_empty() {return None}
+        let mut hash = Sha256::new();
+        hash.update(b"matterflow/notification/v1\0");
+        hash.update(account.as_bytes());
+        hash.update([0]);
+        hash.update(self.token.as_bytes());
+        Some(format!("{:x}", hash.finalize()))
+    }
+
     pub fn new(base: &str) -> Result<Self> {
         Self::scoped(base, false)
     }

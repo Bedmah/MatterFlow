@@ -58,6 +58,7 @@ unsafe extern "C" fn mf_drop_promise(task: *const Batch) {
 #[derive(Default)]
 pub(crate) struct Transfer(Option<Arc<Batch>>);
 impl Transfer {
+    pub fn busy(&self) -> bool { self.0.is_some() }
     pub fn cancel(&mut self) {
         if let Some(batch) = self.0.take() {
             batch.cancelled.store(true, Ordering::Release);

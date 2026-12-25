@@ -42,7 +42,7 @@ mod feed;
 mod forward;
 mod invite;
 mod lookup;
-mod media;
+pub(crate) mod media;
 mod motion;
 mod travel;
 mod nav;
@@ -257,13 +257,17 @@ fn text(ui: &Ui, at: Pos2, s: &str, f: FontId, color: Color32) {
     ui.painter().text(at, Align2::LEFT_CENTER, s, f, color);
 }
 fn truncated(ui: &Ui, at: Pos2, s: &str, f: FontId, color: Color32, w: f32) {
+    truncated_rect(ui, at, s, f, color, w);
+}
+fn truncated_rect(ui: &Ui, at: Pos2, s: &str, f: FontId, color: Color32, w: f32) -> Rect {
     let mut job = egui::text::LayoutJob::simple_singleline(s.into(), f, color);
     job.wrap.max_width = w.max(8.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let g = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    ui.painter()
-        .galley(at - vec2(0., g.size().y * 0.5), g, color);
+    let rect = Rect::from_min_size(at - vec2(0., g.size().y * 0.5), g.size());
+    ui.painter().galley(rect.min, g, color);
+    rect
 }
 fn button(s: &str) -> Button<'static> {
     Button::new(RichText::new(s.to_owned()).size(14.).color(acc_color()))
@@ -377,6 +381,7 @@ fn palette(ctx: &Context, light: bool) {
         v.widgets.open.bg_stroke.color=line_color();
     }
     ctx.set_visuals(v);
+    let hint_width = (ctx.content_rect().width() - 36.).clamp(48., 360.);
     ctx.style_mut(|s| {
         s.text_styles.insert(TextStyle::Body, font(15.));
         s.text_styles.insert(TextStyle::Button, font(14.));
@@ -386,6 +391,7 @@ fn palette(ctx: &Context, light: bool) {
         s.spacing.menu_margin = Margin::same(8);
         s.spacing.scroll.bar_width = 6.;
         s.interaction.tooltip_delay = 0.36;
+        s.spacing.tooltip_width = hint_width;
         s.animation_time = 0.10;
     });
 }
@@ -535,6 +541,9 @@ impl App {
     pub fn render(&mut self, ctx: &Context) {
         self.fit_window(ctx);
         if desktop::policy_changed() {
+            let policy=matterflow::policy::Policy::read();
+            self.state.restrict_site(&policy);
+            for n in self.dock.natives.values_mut(){ n.state.restrict_site(&policy); }
             self.upgrade.invalidate_policy()
         }
         self.upgrade.tick(ctx, &mut self.state, &mut self.dock);
@@ -667,7 +676,9 @@ impl App {
 }
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        self.render_native(ctx, frame)
+        self.render_native(ctx, frame);
+        #[cfg(target_os="macos")]
+        self.desktop.confirm_update(ctx);
     }
 }
 fn name_policy(

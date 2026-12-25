@@ -54,11 +54,19 @@ impl FrameSet {
     }
     fn sync(&mut self, ctx: &Context, paused: bool) {
         let now = Instant::now();
-        if self.frames.len() > 1 && !paused {
+        if self.frames.len() > 1 && !paused && media::visible_viewport(ctx) {
             if self.deadline <= now {
                 self.index = (self.index + 1) % self.frames.len();
                 self.deadline = now + self.frames[self.index].1;
-                self.textures.clear()
+                // GIF frames share their canvas. Keep the texture when it fits in one tile.
+                let next = &self.frames[self.index].0;
+                if let [(_, texture)] = self.textures.as_mut_slice()
+                    && texture.size() == next.size
+                {
+                    texture.set_partial([0, 0], ImageData::Color(next.clone()), TextureOptions::LINEAR);
+                } else {
+                    self.textures.clear();
+                }
             }
             ctx.request_repaint_after(self.deadline.saturating_duration_since(now));
         }
@@ -275,22 +283,24 @@ impl Viewer {
         self.job = Some(s.rt.spawn(async move {
             let key = MediaKey::Full(id.clone());
             let data = match data {
-                Some(bytes) => Some(bytes),
-                None=>if let Some((cfg,f))=jira {
-                    match Secret::load(&cfg).and_then(|sec|ClientV2::new(&cfg,&sec)){
-                        Ok(client)=>client.original(&f).await.ok().map(|data|{
-                            let _=tx.try_send(Packet::Original(id.clone(),Arc::new(data.clone())));data
+                Some(bytes) => Some(Arc::new(bytes)),
+                None => if let Some((cfg, f)) = jira {
+                    match Secret::load(&cfg).and_then(|sec| ClientV2::new(&cfg, &sec)) {
+                        Ok(client) => client.original(&f).await.ok().map(Arc::new).inspect(|bytes| {
+                            let _ = tx.try_send(Packet::Original(id.clone(), bytes.clone()));
                         }),
-                        Err(_)=>None,
+                        Err(_) => None,
                     }
-                }else if let Some(api)=api{api.media(portrait.as_ref().unwrap_or(&key)).await.ok()}else{None},
+                } else if let Some(api) = api {
+                    api.media(portrait.as_ref().unwrap_or(&key)).await.ok().map(Arc::new)
+                } else { None },
             };
             static ONE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
             let permit = ONE.acquire().await.ok();
             let img = tokio::task::spawn_blocking(move || {
                 let _held = permit;
                 Some(
-                    media::decode(&key, data?)?
+                    media::decode(&key, data.as_deref()?)?
                         .into_iter()
                         .map(|(im, d)| (Arc::new(im), d))
                         .collect::<Vec<_>>(),
@@ -1085,6 +1095,44 @@ mod tests {
         assert!(Viewer::open(&s,&ctx).is_none());
     }
     #[test]
+    fn gif24_hidden_and_reopened_release_textures() {
+        let ctx=Context::default();
+        theme(&ctx);
+        let mut s=Controller::new(ctx.clone(),false);
+        s.isolated=true;
+        s.chat.current="room".into();
+        let file=FileInfo{id:"gif".into(),mime_type:"image/gif".into(),..Default::default()};
+        s.chat.feed.upsert(Post{id:"post".into(),channel_id:"room".into(),create_at:1,
+            metadata:Some(Metadata{files:Some(vec![file.clone()]),..Default::default()}),..Default::default()});
+        s.chat.extra.viewer=Some((vec![file],0,1.));
+        let _=ctx.run(RawInput::default(), |_|{});
+        let count=||ctx.tex_manager().read().num_allocated();
+        let before=count();
+        for _ in 0..50 {
+            let mut v=Viewer::open(&s,&ctx).unwrap();
+            let picture=v.picture.insert(FrameSet{
+                frames:[Color32::RED,Color32::BLUE].map(|color|
+                    (Arc::new(ColorImage::filled([256,128],color)),Duration::from_millis(50))).to_vec(),
+                index:0,deadline:Instant::now(),textures:vec![]});
+            let weak=Arc::downgrade(picture.current());
+            let _=ctx.run(RawInput::default(),|ctx|{
+                picture.sync(ctx,true);
+                let id=picture.textures[0].1.id();
+                IN_TRAY.set(true);
+                picture.sync(ctx,false);
+                IN_TRAY.set(false);
+                assert_eq!(picture.index,0);
+                picture.sync(ctx,false);
+                assert_eq!(picture.index,1);
+                assert_eq!(id,picture.textures[0].1.id());
+                assert_eq!(count(),before+1);
+            });
+            drop(v);
+            assert!(weak.upgrade().is_none());
+            assert_eq!(count(),before);
+        }
+    }
+    #[test]
     fn wheel_zoom_opt_in_and_ctrl_do_not_change_ui_scale() {
         for (on, ctrl) in [(false, false), (true, false), (false, true), (true, true)] {
             let ctx = Context::default();
@@ -1214,7 +1262,7 @@ mod tests {
     fn originals_and_transparency() {
         use image::{Frame, ImageFormat, RgbaImage, codecs::gif::GifEncoder};
         let key = MediaKey::Full("x".into());
-        assert!(media::decode(&key, vec![42; 63]).is_none());
+        assert!(media::decode(&key, &[42; 63]).is_none());
         for (w, h, fmt) in [
             (240, 810, ImageFormat::WebP),
             (76, 16900, ImageFormat::Png),
@@ -1224,7 +1272,7 @@ mod tests {
         ] {
             let mut bytes = std::io::Cursor::new(Vec::new());
             RgbaImage::new(w, h).write_to(&mut bytes, fmt).unwrap();
-            let decoded = media::decode(&key, bytes.into_inner());
+            let decoded = media::decode(&key, bytes.get_ref());
             if h > 32768 {
                 assert!(decoded.is_none());
                 continue;
@@ -1240,6 +1288,6 @@ mod tests {
                 Frame::new(RgbaImage::new(4, 4)),
             ])
             .unwrap();
-        assert_eq!(media::decode(&key, bytes).unwrap().len(), 2);
+        assert_eq!(media::decode(&key, &bytes).unwrap().len(), 2);
     }
 }

@@ -1,3 +1,4 @@
+include!("install.rs");
 use super::*;
 use matterflow::{
     policy::Policy,
@@ -17,6 +18,7 @@ fn now() -> i64 {
 #[serde(default)]
 struct Options {
     off: bool,
+    background: bool,
     last: i64,
     published: String,
     skip: String,
@@ -36,6 +38,8 @@ impl Drop for Job {
 pub(crate) struct Manager {
     enabled: bool,
     opts: Options,
+    damaged: bool,
+    install: Install,
     job: Option<Job>,
     next: i64,
     error: Option<UpdateError>,
@@ -45,30 +49,48 @@ pub(crate) struct Manager {
     startup: bool,
     settings_frame: Option<u64>,
     storage: Option<std::path::PathBuf>,
-    link_error: bool,
-    #[cfg(test)]
-    pub(crate) opened: Vec<String>,
 }
 
 impl Manager {
     pub fn new(enabled: bool) -> Self {
         let storage = enabled.then(|| updates::local().ok()).flatten();
-        let opts = storage
-            .as_ref()
-            .and_then(|d| std::fs::read(d.join("updates.json")).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut storage = storage;
+        let mut damaged = false;
+        let mut opts = Options::default();
+        if let Some(dir) = storage.as_ref() {
+            let path = dir.join("updates.json");
+            match std::fs::read(&path) {
+                Ok(data) => match serde_json::from_slice(&data) {
+                    Ok(saved) => opts = saved,
+                    Err(_) => {
+                        let backup = dir.join(format!("updates.damaged-{}.json", now()));
+                        if std::fs::hard_link(&path, backup).is_err() {
+                            storage = None;
+                        }
+                        damaged = true;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    storage = None;
+                    damaged = true;
+                }
+            }
+        }
+        if damaged {
+            opts.off = true;
+        }
         Self {
             enabled,
             opts,
+            damaged,
+            install: Install::default(),
             job: None,
             next: 0,
             startup: true,
             settings_frame: None,
             storage,
-            link_error: false,
-            #[cfg(test)]
-            opened: Vec::new(),
+
             error: None,
             offer: None,
             focused: false,
@@ -80,8 +102,8 @@ impl Manager {
             return;
         }
         if let Some(dir) = self.storage.as_ref()
-            && std::fs::create_dir_all(&dir).is_ok()
-            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir)
+            && std::fs::create_dir_all(dir).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
             && serde_json::to_writer(&mut tmp, &self.opts).is_ok()
         {
             let _ = tmp.persist(dir.join("updates.json"));
@@ -91,12 +113,12 @@ impl Manager {
         self.offer.as_ref().map(|p| p.version.as_str())
     }
     pub fn invalidate_policy(&mut self) {
+        self.install = Install::default();
         self.job = None;
         self.offer = None;
         self.error = None;
         self.next = 0;
         self.startup = true;
-        self.link_error = false;
     }
     pub(super) fn check(&mut self, s: &Controller, ctx: &Context) {
         self.start(s, ctx, true)
@@ -136,9 +158,7 @@ impl Manager {
                         INTERVAL
                     };
                 self.opts.last = at;
-                if self.opts.published != info.version {
-                    self.link_error = false;
-                }
+
                 self.opts.published = info.version.clone();
                 let show = manual || (self.opts.skip != info.version && at >= self.opts.later);
                 self.offer = (show && updates::newer(&info.version, INSTALLED)).then_some(info);
@@ -157,8 +177,17 @@ impl Manager {
         if !self.enabled {
             return;
         }
-        if !self.opts.off || self.job.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(2));
+        self.install.tick(
+            ctx,
+            s,
+            _d,
+            self.offer.as_ref(),
+            self.opts.background && !self.opts.off,
+        );
+        if !self.opts.off && self.job.is_none() {
+            ctx.request_repaint_after(Duration::from_secs(
+                (self.next.max(self.opts.later) - now()).clamp(2, 60) as u64,
+            ));
         }
         let at = now();
         let focused = ctx.input(|i| i.focused);
@@ -179,7 +208,7 @@ impl Manager {
             self.start(s, ctx, false)
         }
     }
-    fn actions(&mut self, ui: &mut Ui, l: Lang) {
+    fn actions(&mut self, ui: &mut Ui, l: Lang, s: &Controller) {
         let Some(info) = self.offer.as_ref() else {
             return;
         };
@@ -190,24 +219,12 @@ impl Manager {
             ui.label(small(&info.notes));
         }
         let installer = info.download();
+        self.install.controls(ui, l, &v, s);
+        ui.hyperlink_to(
+            t("Страница выпуска", "Release page"),
+            format!("{}/releases/tag/macos-v{v}", updates::PROJECT),
+        );
         ui.horizontal_wrapped(|ui| {
-            let download = ui
-                .add(primary(t("Скачать ↗", "Download ↗")).fill(BLUE))
-                .on_hover_text(t(
-                    "Открыть репозиторий на GitHub",
-                    "Open repository on GitHub",
-                ));
-            if download.clicked() {
-                self.visit(&v);
-            }
-            if self.link_error {
-                ui.label(t("Браузер не открылся", "Could not open browser"));
-                if ui.button(t("Скопировать ссылку", "Copy link")).clicked()
-                    && Policy::read().updates
-                {
-                    ui.ctx().copy_text(updates::PROJECT.to_owned());
-                }
-            }
             if ui
                 .button(t("Напомнить завтра", "Remind tomorrow"))
                 .clicked()
@@ -241,33 +258,16 @@ impl Manager {
         }
     }
 
-    // As in Windows 0.2.1, switch to About only if the browser could not open.
-    fn visit(&mut self, expected: &str) -> bool {
-        if self.available() != Some(expected) || !Policy::read().updates {
-            return false;
-        }
-        if !self.enabled {
-            #[cfg(test)]
-            self.opened.push(updates::PROJECT.into());
-            return false;
-        }
-        unsafe extern "C" {
-            fn mf_open_project(url: *const std::ffi::c_char) -> bool;
-        }
-        let url = std::ffi::CString::new(updates::PROJECT).expect("fixed GitHub URL");
-        self.link_error = !unsafe { mf_open_project(url.as_ptr()) };
-        self.link_error
-    }
     pub fn header(&mut self, ui: &mut Ui, l: Lang, s: &Controller, compact: bool) -> bool {
         let Some(v) = self.available().map(str::to_owned) else {
             return false;
         };
-        let label = format!("{} {v} ↗", l.t("Скачать", "Download"));
+        let label = format!("{} {v}", l.t("Обновить", "Update"));
         let hint = format!(
             "{} {}  →  {v}\n{}",
             l.t("Установлена", "Installed"),
             INSTALLED,
-            l.t("Открыть репозиторий на GitHub", "Open repository on GitHub")
+            l.t("Открыть обновление", "Open update")
         );
         let b = if compact {
             ui.scope(|ui| {
@@ -282,7 +282,13 @@ impl Manager {
         .on_hover_text(hint);
         b.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
         qa_rect(ui, s, "qa_upgrade", b.rect);
-        b.clicked() && self.visit(&v)
+        if b.clicked() {
+            if self.enabled && self.install.version.is_empty() {
+                self.install.start(v, s, ui.ctx());
+            }
+            return true;
+        }
+        false
     }
     pub fn controls(&mut self, ui: &mut Ui, l: Lang, s: &Controller) {
         let t = |a, b| l.t(a, b);
@@ -307,6 +313,9 @@ impl Manager {
         {
             self.start(s, ui.ctx(), false);
         }
+        if self.damaged {
+            ui.label(small(t("Не удалось прочитать updates.json. Автопроверка приостановлена. Проверьте настройки.","Could not read updates.json. Automatic checks paused. Review settings.")));
+        }
         let mut auto = !self.opts.off;
         if kit::toggle(
             ui,
@@ -319,12 +328,25 @@ impl Manager {
         .clicked()
         {
             self.opts.off = !auto;
+            self.damaged = self.storage.is_none();
             self.save();
             if auto {
                 self.next = 0
             } else if self.job.as_ref().is_some_and(|j| !j.manual) {
                 self.job = None
             }
+        }
+        if kit::toggle(
+            ui,
+            &mut self.opts.background,
+            t(
+                "Скачивать обновления в фоне",
+                "Download updates in the background",
+            ),
+        )
+        .clicked()
+        {
+            self.save();
         }
         let busy = self.job.is_some();
         let label = if busy {
@@ -380,13 +402,28 @@ impl Manager {
                 ui.label(small(format!("macOS {} · {status}", self.opts.published)));
             }
         }
-        self.actions(ui, l);
+        self.actions(ui, l, s);
     }
     #[cfg(test)]
     #[allow(dead_code)]
+    pub fn fixture_stage(&mut self, mode: u8) {
+        self.fixture();
+        if mode == 1 {
+            let (_tx, rx) = mpsc::channel();
+            self.install.receive = Some(rx);
+            self.install.progress.store(56, Ordering::Relaxed);
+        } else if mode == 2 || mode == 5 {
+            let dir = tempfile::tempdir().unwrap();
+            if mode == 5 { std::fs::write(dir.path().join("update.pkg"), []).unwrap(); }
+            self.install.ready = Some(dir);
+        } else if mode == 3 {
+            self.install.problem = Some(Problem::Invalid);
+        }
+    }
+    #[cfg(test)]
     pub fn fixture(&mut self) {
         self.offer = Some(Published {
-            version: "0.0.2".into(),
+            version: "0.0.5".into(),
             asset: true,
             notes: String::new(),
         });

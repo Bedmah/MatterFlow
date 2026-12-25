@@ -43,9 +43,9 @@ for name, version, license_name in [
     components[name] = dict(type="library",name=name,version=version,
                             licenses=[{"license":{"id":license_name}}])
 for f in sorted(Path("assets/spell").glob("*.*")) + sorted(Path("assets/names").glob("*")) + [
-    *sorted(Path("assets").glob("russian-trusted-*.der")), Path("private/yadro.a8")
+    *sorted(Path("assets").glob("russian-trusted-*.der")), Path("private/yadro.a8"), Path("assets/update.pub"), Path("tools/Updater.swift")
 ]:
-    if f.is_file() and f.suffix in {".aff",".dic",".a8",".der",".tsv",".bin",".txt"} and not f.name.startswith(("README","NAMES-LICENSE","FREQUENCY")):
+    if f.is_file() and f.suffix in {".pub",".swift",".aff",".dic",".a8",".der",".tsv",".bin",".txt"} and not f.name.startswith(("README","NAMES-LICENSE","FREQUENCY")):
         components[str(f)] = dict(type="file",name=f.name,
             hashes=[{"alg":"SHA-256","content":hashlib.sha256(f.read_bytes()).hexdigest()}])
 app=dict(type="application", name="MatterFlow", version=app_version,

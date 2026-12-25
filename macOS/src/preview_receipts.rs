@@ -64,7 +64,7 @@ impl Controller {
                     .map(|(_, t)| *t);
                 let delay = match wall.saturating_sub(p.create_at) {
                     ..=600_000 => 25,
-                    ..=86_400_000 => 90,
+                    600_001..=86_400_000 => 90,
                     _ => 900,
                 };
                 let standard = b.progress.cache.get(&ch.id).is_none_or(|d| {

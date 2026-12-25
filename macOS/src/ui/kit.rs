@@ -1,6 +1,33 @@
 //! Shared controls. Sizes in logical points. No geometry changes on hover.
 use super::*;
 pub const ROW: f32 = 40.;
+// A painted sub-region must not inherit hover from the entire clickable row.
+pub(super) fn detail_hint(r: &Response, body: impl FnOnce(&mut Ui)) {
+    let ctx = &r.ctx;
+    let keyboard = r.has_focus() && ctx.input(|i| i.pointer.hover_pos().is_none());
+    if !r.enabled() || (!keyboard && (!r.contains_pointer()
+        || !Tooltip::should_show_tooltip(r, false))) {
+        return;
+    }
+    let area = ctx.content_rect();
+    let width = (area.width() - 36.).clamp(48., 360.);
+    let height = (area.height() - r.rect.height() - 48.).max(40.);
+    Tooltip::for_widget(r).width(width).show(|ui| {
+        ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
+        ui.set_max_width(width);
+        ScrollArea::vertical().max_height(height).show(ui, body);
+    });
+}
+pub(super) fn avatar_hint(ui: &Ui, r: &Response, center: Pos2, radius: f32, name: &str, presence: Option<&String>, l: Lang) {
+    if !r.hovered() { return; }
+    let dot = Rect::from_center_size(center + Vec2::splat(radius * 0.72), Vec2::splat(11.));
+    let state = presence.map(String::as_str).unwrap_or_default();
+    let on_dot = matches!(state, "online" | "away" | "dnd" | "ooo") && ui.rect_contains_pointer(dot);
+    let mut target = r.clone();
+    target.rect = if on_dot { dot } else { Rect::from_center_size(center, Vec2::splat(radius*2.)) };
+    target.id = r.id.with(if on_dot { "presence" } else { "avatar" });
+    detail_hint(&target, |ui| { ui.label(if on_dot { panel::status(l, state) } else { name }); });
+}
 pub fn sheet(ctx: &Context, ui: &mut Ui, width: f32) {
     ui.set_max_height((ctx.content_rect().height() - 56.).max(112.));
     ui.set_width(width.min((ctx.content_rect().width() - 56.).max(200.)));
@@ -72,7 +99,11 @@ pub fn heading(ui: &mut Ui, l: Lang, name: &str, back: bool) -> (bool, bool) {
         if back {
             prev = tool(ui, "arrow-left", l.t("Назад", "Back"), 32.).clicked();
         }
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width() - 40., 36.), Sense::hover());
+        let space = (ui.available_width() - ui.spacing().item_spacing.x - 32.).max(0.);
+        let (r, heading) = ui.allocate_exact_size(vec2(space, 36.), Sense::hover());
+        if heading.hovered() && ui.painter().layout_no_wrap(name.into(), semibold(19.), txt_color()).size().x > space {
+            detail_hint(&heading, |ui| {ui.label(name);});
+        }
         truncated(
             ui,
             r.left_center(),

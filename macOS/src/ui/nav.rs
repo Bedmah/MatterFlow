@@ -221,10 +221,10 @@ fn labels(l: Lang) -> [&'static str; 8] {
     ]
 }
 fn bits(c: &Chat, ch: &Channel, fav: bool) -> u16 {
-    row_info(c, ch, fav).0
+    row_info(c, ch, fav, c.signals_for(ch)).0
 }
-fn row_info(c: &Chat, ch: &Channel, fav: bool) -> (u16, i64) {
-    let info=c.signals_for(ch); let (n,mentions,muted)=(info.total(),info.at,info.muted);
+fn row_info(c: &Chat, ch: &Channel, fav: bool, info: Counts) -> (u16, i64) {
+    let (n,mentions,muted)=(info.total(),info.at,info.muted);
     let bot = ch
         .peer(&c.me.id)
         .and_then(|u| c.users.get(u))
@@ -505,8 +505,8 @@ let mut unique=HashSet::with_capacity(c.channels.len());
 for (i,ch) in c.channels.iter().enumerate(){
  if !unique.insert(ch.id.as_str()){continue}
  let slots=map.get(ch.id.as_str()).map_or(&[][..],Vec::as_slice);
- let (mut b,n)=row_info(c,ch,slots.iter().any(|k|v[*k].icon==7));
  let root=c.signals_for(ch);
+ let (mut b,n)=row_info(c,ch,slots.iter().any(|k|v[*k].icon==7),root);
  let mut combined=root;
  if let Some(t)=threads.get(ch.id.as_str()){combined.combine(*t)}
  if combined.at>0{b|=32}
@@ -548,7 +548,7 @@ if c.extra.crt{
  let mut f=Folder::new("threads",l.t("Обсуждения","Threads"),8);
  let mut seen=HashSet::new();
  for t in c.extra.unread_topics(){
- if let Some(post)=&t.post && c.members.contains_key(&post.channel_id)&& !c.inline(&post.channel_id)&&seen.insert(&t.id)&&!c.policy(&post.channel_id).skip_counts{
+ if let Some(post)=&t.post && c.members.contains_key(&post.channel_id)&& threads.contains_key(post.channel_id.as_str())&&seen.insert(&t.id)&&!c.policy(&post.channel_id).skip_counts{
  let r=c.thread_signals(t).visible(cfg);
  f.tally.add(r,cfg); f.unread+=i64::from(r.total()>0);f.mentioned|=r.at>0;
  }}
@@ -560,8 +560,9 @@ if let Some(board)=jira {
         for (i,ch) in c.channels.iter().enumerate(){
             let Some(user)=ch.peer(&c.me.id).and_then(|id|c.users.get(id)) else{continue};
             if user.contactable() && user.id!=c.me.id && board.index.contains_key(&user.username.to_ascii_lowercase())&&seen.insert(&user.id){
-               let (bits,n)=row_info(c,ch,false);
- if !c.policy(&ch.id).skip_counts{let mut v=c.signals_for(ch);if let Some(t)=threads.get(ch.id.as_str()){v.combine(*t)}f.tally.add(v.visible(cfg),cfg);}
+               let mut v=c.signals_for(ch);
+               let (bits,n)=row_info(c,ch,false,v);
+ if !c.policy(&ch.id).skip_counts{if let Some(t)=threads.get(ch.id.as_str()){v.combine(*t)}f.tally.add(v.visible(cfg),cfg);}
                f.push(i,if bits&64==0{n}else{0},bits&32!=0 && bits&64==0);
             }
         }
@@ -1623,7 +1624,7 @@ fn editor(
  kit::sheet(ctx,ui,464.);
  ui.horizontal(|ui|{
  close=tool(ui,"arrow-left",t("Назад","Back"),32.).clicked();
- let(r,_)=ui.allocate_exact_size(vec2(ui.available_width()-122.,36.),Sense::hover());
+ let(r,_)=ui.allocate_exact_size(vec2((ui.available_width()-122.).max(0.),36.),Sense::hover());
  truncated(ui,r.left_center(),if smart.id.is_empty(){t("Новая папка","New folder")}else{t("Редактирование папки","Edit folder")},semibold(18.),txt_color(),r.width());
  save=ui.add_enabled(!smart.title.trim().is_empty(),primary(t("Сохранить","Save"))).clicked();
  });
@@ -1797,7 +1798,8 @@ fn row(
     }
     if avatar {
  if primary{pair(ui,avatar_badge_end(r),info,&c.signals,Some(r));}
- return b.on_hover_text(title);
+ kit::avatar_hint(ui, &b, at, radius, &title, peer.and_then(|id| c.extra.presence.get(id)).filter(|_| !selected), l);
+ return b;
     }
     let x = r.left() + 62.;
     let end = r.right() - 14.;
@@ -2641,7 +2643,9 @@ impl App {
                             ui.close()
                         }
                     });
-                    user.on_hover_text(c.me.title());
+                    if user.hovered() && (!badge || ui.rect_contains_pointer(Rect::from_center_size(center, Vec2::splat(40.)))) {
+                        kit::avatar_hint(ui, &user, center, 15., &c.me.title(), c.extra.presence.get(&c.me.id), l);
+                    }
                     let manage = tool(
                         ui,
                         "list-filter",
@@ -3562,6 +3566,45 @@ mod tests {
         assert_eq!(f.items,[1]);assert!(f.server.is_none()&&!p.visible(f,&c));
         p.enabled.insert("jira".into());assert!(p.visible(f,&c));
         b.index.clear();assert!(with_jira(&c,Lang(false),&p,Some(&b)).iter().find(|f|f.key=="jira").unwrap().items.is_empty());
+    }
+    #[test]
+    #[ignore = "short synthetic profile with --nocapture"]
+    fn profile24() {
+        use std::{hint::black_box,time::Instant};
+        fn run(label:&str,mut work:impl FnMut()){
+            let mut timings=Vec::new();
+            for batch in 0..10 {
+                let t=Instant::now();
+                for _ in 0..10 {work()}
+                if batch>0 {timings.push(t.elapsed().as_micros()/10)}
+            }
+            timings.sort_unstable();
+            println!("PROFILE {label} us median={} min={} max={}",timings[4],timings[0],timings[8]);
+        }
+        let ctx=Context::default();
+        let mut a=App::new(&ctx,false);
+        a.state.isolated=true;
+        let c=&mut a.state.chat;
+        c.me.id="m".repeat(26); c.dm_scope="synthetic".into(); c.team="z".repeat(26);
+        c.extra.crt=true;
+        for i in 0..500 {
+            let id=format!("{i:026}");
+            c.channels.push(Channel{id:id.clone(),name:id.clone(),display_name:format!("Канал {i}"),kind:"O".into(),total_msg_count_root:100,total_msg_count:100,..Default::default()});
+            c.members.insert(id.clone(),Membership{channel_id:id.clone(),msg_count_root: i%101,msg_count:i%101,..Default::default()});
+            if i%5==0{
+                c.extra.tracked.push(matterflow::model::Thread{id:format!("t{i}"),last_viewed_at:0,last_reply_at:30,participants:None,unread_mentions:0,unread_replies:2,reply_count:4,post:Some(Post{id:format!("t{i}"),channel_id:id.clone(),..Default::default()})});
+            }
+        }
+        c.current=c.channels[0].id.clone();
+        let p=Prefs::default();
+        run("folders",|| {black_box(views(c,Lang(false),&p));});
+        run("shell",|| {black_box(c.shell_totals(None,true));});
+        let mut frame=0usize;
+        run("workspace",|| {
+            let _=ctx.run(RawInput{time:Some(frame as f64/60.),screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1100.,720.))),..Default::default()},|ctx| {
+                palette(ctx,false); a.workspace(ctx);
+            });frame+=1;
+        });
     }
     fn chat() -> Chat {
         let mut c = Chat::default();

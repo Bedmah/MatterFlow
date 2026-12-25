@@ -8,7 +8,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/MatterFlow-0.2.4-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.4/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.4 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.3/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.3 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.3 Beta · Android 9+ · APK"></a>
 </p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
@@ -17,7 +17,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-024-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-003-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-024-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -51,11 +51,11 @@ Set up how names, replies and notifications appear when you first sign in. Attac
 
 **Updating from 0.0.2?** Install the APK over your existing app. Starting with 0.0.3, you can download future updates in Settings and confirm installation in Android.
 
-## macOS 0.0.3 Beta
+## macOS 0.0.4 Beta
 
-Folder badges show direct messages and mentions in red and other messages in blue. Choose separate counters for the Dock and menu bar. New options include quiet hours, per-chat exceptions, thread filters and the order of display name sources.
+Dock and menu bar counters have separate settings and refresh after sleep. Notification diagnostics show macOS permissions, banner style and quiet hours. Direct message notifications now support avatars and a mark-as-read action.
 
-**Upgrading to 0.0.3 resets local notification rules for all accounts.** Review banners, sounds, pauses and exceptions in Notifications and Sounds. Privacy settings and Mattermost mutes are preserved.
+**Upgrading from 0.0.3?** Run the installer from the ZIP manually. Your folders and notification rules are preserved. A setup wizard helps you review them. Future updates can be downloaded and verified in the app.
 
 One installer supports Intel and Apple Silicon. Active Directory sync is in development.
 
@@ -67,7 +67,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.4) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SBOM.json) |
 | Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
-| macOS 12+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.3) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/SHA256SUMS.txt) |
+| macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
 ### Windows x64
 
@@ -87,9 +87,9 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### macOS 12+
 
-[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/MatterFlow-0.0.3-universal.pkg)
+[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.pkg)
 
-1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.3/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
+1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
 2. Open the PKG and follow the installer. Administrator approval may be required. Launch MatterFlow from Applications.
 
 **If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.

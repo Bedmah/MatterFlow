@@ -1,26 +1,8 @@
 use super::*;
 pub(super) fn avatar(ui: &Ui, center: Pos2, r: f32, name: &str, id: &str) {
-    let palette = [
-        (68, 125, 175),
-        (69, 144, 139),
-        (136, 109, 184),
-        (176, 107, 117),
-        (56, 132, 164),
-        (180, 128, 73),
-    ];
-    let index = id
-        .bytes()
-        .fold(0usize, |x, b| x.wrapping_mul(37).wrapping_add(b as usize))
-        % palette.len();
-    let (a, b, c) = palette[index];
+    let ((a,b,c),initials)=avatar_style(name,id);
     ui.painter()
         .circle_filled(center, r, Color32::from_rgb(a, b, c));
-    let initials: String = name
-        .split_whitespace()
-        .take(2)
-        .filter_map(|s| s.chars().next())
-        .collect::<String>()
-        .to_uppercase();
     ui.painter().text(
         center - vec2(0., 1.),
         Align2::CENTER_CENTER,
@@ -1548,4 +1530,27 @@ fn team22_switch_from_sidebar(){
             }
         }
     }
+}
+
+pub(super) fn avatar_style(name:&str,id:&str)->((u8,u8,u8),String){
+    let palette = [
+        (68, 125, 175),
+        (69, 144, 139),
+        (136, 109, 184),
+        (176, 107, 117),
+        (56, 132, 164),
+        (180, 128, 73),
+    ];
+    let index = id
+        .bytes()
+        .fold(0usize, |x, b| x.wrapping_mul(37).wrapping_add(b as usize))
+        % palette.len();
+    let (a, b, c) = palette[index];
+    let initials: String = name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|s| s.chars().next())
+        .collect::<String>()
+        .to_uppercase();
+    ((a,b,c),initials)
 }

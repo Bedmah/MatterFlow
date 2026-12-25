@@ -511,11 +511,12 @@ impl Chat {
         self.signals.get(&self.dm_scope, ch)
     }
     pub fn is_muted(&self, ch: &str) -> bool {
+        self.muted_member(ch, self.members.get(ch))
+    }
+    fn muted_member(&self, ch: &str, member: Option<&Membership>) -> bool {
+        if member.is_some_and(|m| m.notify_props["mark_unread"] == "mention") {return true;}
         let local = self.policy(ch);
-        self.members
-            .get(ch)
-            .is_some_and(|m| m.notify_props["mark_unread"] == "mention")
-            || local.until > 0 && local.paused(now())
+        local.until > 0 && local.paused(now())
     }
     pub fn classify(&self, p: &Post) -> usize {
         let wide = self.members.get(&p.channel_id).is_none_or(|m| {
@@ -572,8 +573,7 @@ impl Chat {
         }
         m.insert(p.id.clone(), (p.create_at, p.update_at, ev));
     }
-    fn classified(&self, key: &str, ch: &str, edge: i64, n: i64, dm: bool, thread: bool) -> Counts {
-        let muted = self.is_muted(ch);
+    fn classified(&self, key: &str, muted: bool, edge: i64, n: i64, dm: bool, thread: bool) -> Counts {
         let cfg = &self.signals;
         let at = if n <= 0 || muted && !cfg.muted_at || thread && !cfg.thread_at {
             0
@@ -595,9 +595,9 @@ impl Chat {
         };
         self.classified(
             &ch.id,
-            &ch.id,
+            self.muted_member(&ch.id, Some(m)),
             m.last_viewed_at,
-            self.unread_count(ch),
+            self.unread_values(ch, m).0,
             ch.kind == "D",
             false,
         )
@@ -611,7 +611,7 @@ impl Chat {
         }
         self.classified(
             &t.id,
-            ch,
+            self.is_muted(ch),
             t.last_viewed_at,
             t.unread_replies.max(t.unread_mentions).max(0),
             false,
@@ -622,9 +622,14 @@ impl Chat {
         let mut out: HashMap<&str, Counts> = HashMap::new();
         if self.extra.crt {
             let mut seen = HashSet::new();
-            for t in self.extra.unread_topics() {
+            let mut unread = self.extra.unread_topics().peekable();
+            if unread.peek().is_none() { return out; }
+            let inline = self.inline_dm.then(|| self.channels.iter()
+                .filter(|ch| self.peer_dialog(ch))
+                .map(|ch| ch.id.as_str()).collect::<HashSet<_>>());
+            for t in unread {
                 if let Some(p) = &t.post
-                    && !self.inline(&p.channel_id)
+                    && !inline.as_ref().is_some_and(|ids| ids.contains(p.channel_id.as_str()))
                     && seen.insert(&t.id)
                 {
                     out.entry(&p.channel_id)
