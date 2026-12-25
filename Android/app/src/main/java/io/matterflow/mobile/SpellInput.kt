@@ -30,10 +30,10 @@ import kotlinx.coroutines.*
  var ignored by remember(owner,enabled){mutableStateOf(setOf<String>())}
  var issues by remember(owner,enabled){mutableStateOf(emptyList<Mark>())}
  val value=input.text
- LaunchedEffect(owner,enabled,value){
+ LaunchedEffect(owner,enabled,value,v.technical){
   if(!enabled||value.isBlank()){issues=emptyList();return@LaunchedEffect}
   delay(if(value.last().isLetter())550 else 180)
-  issues=withContext(Dispatchers.Default){checker.check(value)}
+  issues=withContext(Dispatchers.Default){checker.check(value,v.technical)}
  }
  val composition=input.composition
  val marks=remember(value,issues,ignored,composition,v.personal){
@@ -152,4 +152,3 @@ import kotlinx.coroutines.*
   }
  }
 }
-

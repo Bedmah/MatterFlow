@@ -15,6 +15,7 @@ internal fun latinName(text:String)=buildString{
 internal fun nameQueries(text:String):List<String>{
  val q=text.trim().replace(spaces," ")
  val terms=linkedSetOf(q)
+ if(q.contains("ё",true))terms+=q.lowercase().replace('ё','е')
  val latin=latinName(q)
  if(latin!=q.lowercase()){
   terms+=latin
@@ -24,7 +25,8 @@ internal fun nameQueries(text:String):List<String>{
  }
  val w=latin.split(" ")
  if(w.size>=2){if(w.size>2)terms+=w.take(2).joinToString(" ");terms+=w[1]+" "+w[0]}
- return terms.filter{it.isNotBlank()}.take(5)
+ if(w.size==2)terms+=q.split(" ").asReversed().joinToString(" ")
+ return terms.filter{it.isNotBlank()}.distinctBy{it.lowercase()}.take(6)
 }
 
 internal data class NameChoice(val mode:Int=1,val translate:Boolean=false,val force:Boolean=false)
@@ -44,7 +46,7 @@ internal data class DisplayPolicy(val mode:Int=3,val full:Boolean=false,val tran
  fun original(p:Person)=p.original.takeIf{allowed(p)&&translate&&!p.bot&&it!=p.name}
  fun matches(p:Person,input:String):Boolean{
   val q=folded(input.trim().trimStart('@'))
-  if(q.isEmpty())return false
+  if(p.inactive||q.isEmpty())return false
   val fields=listOf(p.login,p.name,if(full&&mode!=3)p.original else "").map(::folded)
   return listOf(q,latinName(q)).any{it.isNotBlank()&&it.split(' ').all{w->fields.any{field->w in field}}}
  }

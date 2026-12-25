@@ -173,7 +173,7 @@ private val tools=listOf(
     val draft=v.draft
     if(session!==v.api||room!=v.key||v.sending||draft.files.none{it===pick})return@launch
     if(bytes.size>v.maxFile||!v.copyFits(pick,bytes.size)){problem="Слишком большой файл. Уменьшите область обрезки.";return@launch}
-    val copy=pick.copy(name=pick.name.substringBeforeLast(".").removeSuffix("-edit")+"-edit.png",mime="image/png",size=bytes.size.toLong(),copyBytes=bytes)
+    val copy=pick.copy(name=pick.name.substringBeforeLast(".").removeSuffix("-edit")+"-edit.png",mime="image/png",size=bytes.size.toLong(),copyBytes=bytes,stored=null,vaultId=java.util.UUID.randomUUID().toString())
     v.editDraft(draft.copy(files=draft.files.map{if(it===pick)copy else it}));close()
    }catch(e:CancellationException){throw e}catch(_:Exception){problem="Не удалось создать копию"}finally{busy=false}
   }

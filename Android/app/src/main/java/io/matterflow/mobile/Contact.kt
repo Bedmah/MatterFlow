@@ -149,7 +149,7 @@ import java.time.format.DateTimeFormatter
      },confirmButton={TextButton({v.labelUser(id,value);alias=null}){Text("Сохранить")}},dismissButton={TextButton({alias=null}){Text("Отмена")}})
     }
    }
-   v.board.links[id]?.let{list->
+   if(!v.hideJira)v.board.links[id]?.let{list->
     Section("Активные заявки")
     for(ticket in list)IssueCard(v,ticket,id)
    }
@@ -172,4 +172,3 @@ import java.time.format.DateTimeFormatter
   Icon(Icons.Outlined.ContentCopy,"Копировать",M.padding(start=12.dp).size(17.dp),tint=sub)
  }
 }
-

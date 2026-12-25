@@ -57,10 +57,10 @@ import org.json.*
 @Composable fun RoomRow(v:Flow,r:Room,hold:(()->Unit)?=null,pinned:Boolean=false,open:()->Unit){
  val p=v.latest[r.id]?.takeUnless{it.hiddenEvent(v.eventMode)}
  if(v.page=="home"&&v.tab==0&&p!=null&&p.uid==v.me&&r.kind=="D")LaunchedEffect(v.api,r.id,p.id,v.live){v.watchPreview(r,p)}
- LaunchedEffect(r.id,r.time,v.flat(r)){v.loadPreview(r)}
+ LaunchedEffect(r.id,r.time,v.flat(r),v.eventMode){v.loadPreview(r)}
  val unread=r.unread>0&&!r.muted
- val sender=when{p==null||p.deleted||p.event!=null->"";p.uid==v.me->"Вы";r.kind=="D"->"";else->v.author(p).substringBefore(' ')}
- val body=if(p!=null)preview(p,v.people) else when(r.kind){"D"->status(v.presence[r.peer]);"P"->"Закрытый канал";"G"->"Групповой чат";else->"Канал"}
+ val sender=when{p==null||p.deleted||p.event!=null->"";p.uid==v.me->"Вы";r.kind=="D"->"";else->v.author(p)}
+ val body=if(p!=null)remember(p){derivedStateOf{preview(p,v.people)}}.value else when(r.kind){"D"->status(v.presence[r.peer]);"P"->"Закрытый канал";"G"->"Групповой чат";else->"Канал"}
  val name=v.title(r)
  Row(M.fillMaxWidth().combinedClickable(onClick=open,onLongClick=hold).padding(start=14.dp,end=16.dp,top=if(v.compactRows)5.dp else 10.dp,bottom=if(v.compactRows)5.dp else 10.dp),verticalAlignment=Alignment.CenterVertically){
   if(v.showAvatars)Box{
@@ -87,7 +87,7 @@ import org.json.*
      if(sender.isNotBlank())withStyle(SpanStyle(color=if(r.muted)sub else accent)){append(sender+": ")}
      icons.appendTo(this,body)
     },M.weight(1f),inlineContent=icons.content,fontSize=15.sp,lineHeight=20.sp,maxLines=1,overflow=TextOverflow.Ellipsis,color=if(unread)fg.copy(.87f)else sub)
-    if(r.unread>0){Spacer(M.width(8.dp));Count(r.unread,r.mentions>0&&!r.muted,r.muted)}
+    if(r.unread>0&&v.smart.mode("rows",true)!=Badge.OFF){Spacer(M.width(8.dp));UnreadBadge(tally(listOf(r),true,true),v.smart.mode("rows",true),r.muted)}
    }
   }
  }
@@ -189,33 +189,32 @@ import org.json.*
 }
 @Composable fun RoomOptions(v:Flow,r:Room,close:()->Unit){
  RowItem(Icons.Outlined.NotificationsOff,if(r.muted)"Включить уведомления" else "Заглушить чат"){v.mute(r);close()}
+ PinAction(v,r,v.folder,close)
  if(!v.folders.managed(r.id)){
   val current=v.folders.location(r.id)
-  v.folders.favorites()?.let{fav->
-   val pinned=current==fav
-   RowItem(Icons.Outlined.PushPin,if(pinned)"Открепить чат" else "Закрепить чат",
-    when{pinned->"Убрать из избранного Mattermost";current!=null->"Из «"+current.label+"» в избранное Mattermost";else->"Добавить в избранное Mattermost"}){
-     close();v.moveRoom(r,if(pinned)null else fav)
-   }
-  }
   RowItem(Icons.Outlined.FolderOpen,"Переместить в папку…",current?.label.orEmpty()){close();v.folderEditor=r}
  }
+ ChatRule(v,r)
  RowItem(Icons.Outlined.Inbox,if(r.id in v.hidden)"Показывать в «Новых»" else "Скрыть из «Новых»"){v.hide(r);close()}
 }
 fun folderRows(id:String,rooms:List<Room>,folders:List<Folder>,hidden:Set<String>):List<Room> = when(id){
  "all"->rooms
  "new"->rooms.filter{it.unread>0&&it.id !in hidden}
- "dm"->rooms.filter{it.kind=="D"||it.kind=="G"}
+ "dm"->rooms.filter{it.kind=="D"}
+ "groups"->rooms.filter{it.kind=="G"}
  "channels"->rooms.filter{it.kind=="O"||it.kind=="P"}
  else->{val ids=folders.find{it.id==id}?.ids.orEmpty().toSet();rooms.filter{it.id in ids}}
 }
-fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions>0)}
+fun folderBadge(rows:List<Room>,messages:Boolean=false):Int{
+ val seen=hashSetOf<String>()
+ return rows.sumOf{if(it.unread<=0||it.muted&&it.mentions<=0||!seen.add(it.id))0L
+  else if(!messages)1L else if(it.muted)it.mentions.toLong() else it.unread.toLong()}.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+}
 @Composable fun Rooms(v:Flow,hold:(Room)->Unit){
- val group=v.board
- val showJira=v.jira!=null&&group.options.linkPeople
- val list=remember(v.folders,v.hideEmpty,showJira){v.folders.filterNot{v.hideEmpty&&it.ids.isEmpty()}.tabs()+if(showJira)listOf("jira" to "Jira")else emptyList()}
- val pinned=remember(v.folders){v.folders.favorites()?.ids.orEmpty().toSet()}
- val unread=remember(v.rooms){v.rooms.filter{it.unread>0}}
+ var menu by remember{mutableStateOf<String?>(null)}
+ val data by remember(v){derivedStateOf{v.tabData()}}
+ val list=remember(data){data.map{it.first}}
+ menu?.let{id->FolderSheet(v,id){menu=null}}
  val selected=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
  val pager=rememberPagerState(initialPage=selected,pageCount={list.size})
  val co=rememberCoroutineScope()
@@ -236,17 +235,16 @@ fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions
    state=scroll,contentPadding=PaddingValues(4.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)){
    itemsIndexed(list,key={_,f->f.first}){i,f->
     val active=i==pager.currentPage
-    val badge=remember(f.first,unread,v.folders,v.hidden,v.hideFiled,group.links){folderBadge(if(f.first=="jira")unread.filter{it.peer in group.links} else v.rowsFor(f.first,unread))}
+    val badge=data[i].second
     val fill by animateColorAsState(if(active)colors.primaryContainer else Color.Transparent,if(v.motion)tween(125)else snap(),label="folder")
-    Row(M.clip(CircleShape).background(fill).clickable{co.launch{if(v.motion)pager.animateScrollToPage(i) else pager.scrollToPage(i)}}
+    Row(M.clip(CircleShape).background(fill).combinedClickable(onLongClick={menu=f.first},onClick={co.launch{if(v.motion)pager.animateScrollToPage(i) else pager.scrollToPage(i)}})
       .heightIn(min=40.dp).padding(horizontal=13.dp),verticalAlignment=Alignment.CenterVertically){
      if(f.first=="jira")Icon(Icons.Outlined.Assignment,null,M.padding(end=4.dp).size(16.dp),tint=accent)
-     Line(f.second,size=15,color=if(active)accent else sub,bold=true)
-     if(badge>0){
-      Spacer(M.width(6.dp))
-      Box(M.background(if(active)blue else sub.copy(.19f),CircleShape).defaultMinSize(20.dp,20.dp).padding(horizontal=5.dp),contentAlignment=Alignment.Center){
-       Line(if(badge>99)"99+" else badge.toString(),size=12,color=if(active)Color.White else fg,bold=true)
-      }
+     Line(f.second,M.widthIn(max=195.dp),size=15,color=if(active)accent else sub,bold=true)
+     val mode=v.smart.mode(f.first,v.showBadges,v.compactDefault)
+     if(badge.count.total>0&&mode!=Badge.OFF){
+      Spacer(M.width(if(mode==Badge.COMPACT)4.dp else 6.dp))
+      UnreadBadge(badge.count,mode,mode==Badge.COMPACT&&badge.onlyMuted)
      }
     }
    }
@@ -256,9 +254,8 @@ fun folderBadge(rows:List<Room>)=rows.count{it.unread>0&&(!it.muted||it.mentions
   HorizontalPager(pager,M.fillMaxSize(),verticalAlignment=Alignment.Top,key={list[it].first}){i->
    val id=list[i].first
    if(id=="jira"){JiraFolder(v,hold);return@HorizontalPager}
-   val rows=remember(id,v.rooms,v.folders,v.hidden,v.hideFiled){v.rowsFor(id,v.rooms)}
-   val mode=v.sortMode(id)
-   val sorted=remember(id,rows,mode,v.folders,v.people.toMap()){orderedRooms(id,rows,v.folders,mode,v::title)}
+   val sorted by remember(v,id){derivedStateOf{v.sortedRows(id,v.rowsFor(id,v.rooms))}}
+   val pinned by remember(v,id){derivedStateOf{v.pinsFor(id).toSet()}}
    LazyColumn(M.fillMaxSize(),contentPadding=PaddingValues(bottom=8.dp)){
     // At the top, anchor the list to its beginning rather than a chat that may move down.
     // Once scrolled, the visible room ID remains the anchor.
@@ -327,7 +324,8 @@ fun replyLabel(n:Int):String{
    val rooms=v.rooms.filter{v.roomMatches(it,q)}.sortedByDescending{it.time}
    if(q.isNotBlank()){
     if(v.results.users.isNotEmpty())item{Section("Люди")}
-    items(v.results.users){u->PersonRow(v,u){v.profile=u}}
+    items(v.results.users){u->val current=v.people[u.id]?:u;if(!current.inactive)PersonRow(v,current){v.profile=current}}
+    if(v.morePeople&&!v.searching)item{TextButton({v.moreEmployees()}){Text("Показать ещё сотрудников")}}
     if(v.results.channels.isNotEmpty())item{Section("Каналы")}
     items(v.results.channels){r->RowItem(Icons.Outlined.Tag,r.title,"Вступить в канал"){joining=r}}
    }
@@ -360,6 +358,25 @@ fun replyLabel(n:Int):String{
  Line(if(v.forwardFiles)"Оригиналы прикрепятся к черновику. Отправьте их вручную." else "Ссылка появится в черновике",M.padding(16.dp),14,sub)
  LazyColumn{items(v.rooms.filter{v.roomMatches(it,q)}.sortedByDescending{it.time}){r->RoomRow(v,r){v.forwardTo(r)}}}}
 }
+@Composable internal fun SharePicker(v:Flow,data:SharedMaterial){
+ var q by remember(data,v.account?.scope){mutableStateOf("")}
+ androidx.compose.ui.window.Dialog({v.sharing=null},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)){
+  Surface(M.fillMaxSize(),color=colors.surface){
+   Column(M.safeDrawingPadding().imePadding()){
+    Bar("В черновик",{v.sharing=null})
+    Row(M.horizontalScroll(rememberScrollState()).padding(horizontal=12.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+     v.sessions.forEach{s->FilterChip(selected=s.scope==v.account?.scope,onClick={if(s.scope!=v.account?.scope&&!v.sending&&!v.importing)v.select(s)},
+      label={Line("@"+s.user.login+" · "+Uri.parse(s.base).host,M.widthIn(max=300.dp),13)})}
+    }
+    Line(if(data.items.isEmpty())data.text else "Вложений · "+data.items.size+"   "+data.text,M.padding(horizontal=16.dp,vertical=6.dp),14,sub,n=2)
+    SearchBox(q,"Найти чат"){q=it}
+    if(v.importing||v.loading)LinearProgressIndicator(M.fillMaxWidth())
+    if(v.error.isNotEmpty())Line(v.error,M.padding(12.dp),14,colors.error,n=3)
+    val rows=v.rooms.filter{it.id !in v.hidden&&v.roomMatches(it,q)}.sortedByDescending{it.time}
+    if(rows.isEmpty()&&!v.loading)Line("Нет доступных чатов",M.padding(16.dp),14,sub)
+    LazyColumn{items(rows,key={it.id}){r->RoomRow(v,r){v.importShared(r,data)}}}
+   }
+  }
+ }
+}
 private fun Flow.roomMatches(room:Room,q:String)=title(room).contains(q.trim(),true)||people[room.peer]?.let{names.policy.matches(it,q)}==true
-
-

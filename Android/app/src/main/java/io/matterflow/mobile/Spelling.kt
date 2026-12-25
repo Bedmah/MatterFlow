@@ -93,14 +93,14 @@ internal class Spelling(private val open:(String)->InputStream){
  private val terms="android ios linux macos windows git github gitlab telegram matterflow mattermost express jira hunspell api vpn url dns tcp http https json xml ssh rdp usb wifi sql ldap tls pdf png jpg gif docx xlsx apk ip sdk adb cpu gpu чат чаты чате чата тред треды треде эмодзи скрин скриншот".split(' ').toSet()
  private val tokens=Regex("""(?m)^\s*/[a-zA-Z][^\n]*|\x60{3}[\s\S]*?(?:\x60{3}|\z)|\x60[^\x60\n]*(?:\x60|$)|(?:[a-zA-Z]+://|www\.|[a-zA-Z]:[\\/]|\\\\|/)\S+|[\w.+-]+@[\w.-]+|[@#~][\p{L}\d._-]+|:[\w+-]+:|[\p{L}\d_-]+(?:\.[\p{L}\d_-]+)+(?:/\S*)?|[\p{L}\d_]+(?:['’-][\p{L}\d_]+)*""")
  private val word=Regex("""(?:[А-Яа-яЁё]+|[a-zA-Z]+(?:['’][a-zA-Z]+)?)""")
- suspend fun check(text:String):List<Mark>{
+ suspend fun check(text:String,ignoreTechnical:Boolean=true):List<Mark>{
   val seen=hashMapOf<String,Boolean>()
   val bad=mutableListOf<Mark>()
   for(m in tokens.findAll(text)){
    currentCoroutineContext().ensureActive()
    val italic=m.value.length>2&&m.value.first()=='_'&&m.value.last()=='_'
    val s=if(italic)m.value.drop(1).dropLast(1) else m.value
-   if(s.length !in 2..48||!word.matches(s)||s.length<=6&&s.all{it.isUpperCase()}||s.lowercase() in terms)continue
+   if(s.length !in 2..48||!word.matches(s)||ignoreTechnical&&(s.length<=6&&s.all{it.isUpperCase()}||s.lowercase() in terms))continue
    val start=m.range.first+if(italic)1 else 0
    if(!seen.getOrPut(s){lex(s).accepts(s)})bad.add(Mark(start,start+s.length,s))
   }
@@ -123,7 +123,8 @@ internal class Spelling(private val open:(String)->InputStream){
    if(i<s.length)offer(s.removeRange(i,i+1),if(i>0&&s[i]==s[i-1])0 else 2)
    for(c in alphabet){
     if(i<s.length){
-     val nearby=rows.any{r->c in r&&s[i] in r&&kotlin.math.abs(r.indexOf(c)-r.indexOf(s[i]))==1}
+     val a=rows.indexOfFirst{s[i] in it};val b=rows.indexOfFirst{c in it}
+     val nearby=a>=0&&b>=0&&kotlin.math.abs(a-b)<=1&&kotlin.math.abs(rows[a].indexOf(s[i])-rows[b].indexOf(c))<=1
      offer(s.replaceRange(i,i+1,c.toString()),if(nearby)1 else 3)
     }
     offer(s.replaceRange(i,i,c.toString()),if(s.getOrNull(i)==c||s.getOrNull(i-1)==c)0 else 2)
@@ -131,7 +132,7 @@ internal class Spelling(private val open:(String)->InputStream){
   }
   val usage=if(dict===ru)ruCommon else enCommon
   return choices.keys.sortedByDescending{
-   kotlin.math.ln(1.0+(usage[it]?:0))-choices.getValue(it)*.85
+   kotlin.math.ln(1.0+(usage[it]?:0))-choices.getValue(it)*1.15
   }.take(5).map{w->when{
    raw.all{it.isUpperCase()}->w.uppercase()
    raw.first().isUpperCase()->w.replaceFirstChar{it.uppercase()}

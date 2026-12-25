@@ -51,14 +51,12 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
 @Composable fun Organize(v:Flow,close:()->Unit){
  val folders=v.folders
  val fav=folders.favorites()
- val tabs=remember(folders){editorTabs(folders)}
+ val tabs=remember(folders,v.smart.order){editorTabs(folders)+builtIns.toList().filter{pair->folders.tabs(true).none{it.first==pair.first}}}
  val id=v.folder.takeIf{key->tabs.any{it.first==key}}?:"all"
  val mode=v.sortMode(id)
  val current=folders.find{it.id==id}
- val liveRows=remember(id,v.rooms,folders,v.hidden,mode,v.people.toMap()){
-  orderedRooms(id,folderRows(id,v.rooms,folders,v.hidden),folders,mode,v::title)
- }
- val pinned=remember(fav){fav?.ids.orEmpty().toSet()}
+ val liveRows by remember(id,v,mode){derivedStateOf{v.sortedRows(id,v.rowsFor(id,v.rooms))}}
+ val pinned=v.smart.pins[id].orEmpty().toSet()
  val locations=remember(folders){folders.filter{it.editable}.flatMap{f->f.ids.map{it to f}}.toMap()}
  val blocked=remember(folders){folders.filter{it.type=="managed"}.flatMap{it.ids}.toSet()}
  var options by remember(id){mutableStateOf(false)}
@@ -73,7 +71,9 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
  val list=rememberLazyListState()
  val drag=held
  val source=drag?.let{locations[it.room.id]}
- val reorder=source?.takeIf{it==fav||it==current}
+ val localPins=v.smart.pins[id].orEmpty()
+ val draggingPin=drag?.room?.id in localPins
+ val reorder=if(draggingPin)Folder(id,"",localPins,"local")else source?.takeIf{it==current||id=="all"&&it==fav}
  val haptic=LocalHapticFeedback.current
  val density=LocalDensity.current
  // Keep the grip outside the system back gesture and leave avatars available for scrolling.
@@ -111,7 +111,9 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
    if(v.motion)landing=Landing(item,Offset(x,tabsEnd/2))
    pending=FolderTransfer(room.id,dest?.id,dest?.label)
    v.moveRoom(room,dest)
-  }else if(to!=null&&origin!=null&&(origin==fav||origin==current)){
+  }else if(to!=null&&room.id in localPins){
+   v.rules(v.smart.copy().moved(id,room.id,to))
+  }else if(to!=null&&to !in localPins&&origin!=null&&(origin==current||id=="all"&&origin==fav)){
    reorderVisible(origin,item.rows,room.id,to)?.let{edit->
     val index=item.rows.indexOfFirst{it.id==to}
     savingOrder=item.rows.toMutableList().apply{remove(room);add(index,room)}
@@ -264,9 +266,9 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
         Line(locations[r.id]?.label?:when{v.sidebarUnavailable->"Нет связи с папками";locked->"Управляется сервером";r.kind=="D"->"Личный чат";r.kind=="G"->"Группа";else->"Канал"},size=13,color=if(pin)accent else sub)
        }
        if(!locked){
-        if(fav!=null)Ico(Icons.Outlined.PushPin,if(pin)"Открепить" else "Закрепить",if(pin)accent else sub){
+        Ico(Icons.Outlined.PushPin,if(pin)"Открепить на телефоне" else "Закрепить на телефоне",if(pin)accent else sub){
          if(!v.savingFolder){
-          if(!pin&&locations[r.id]!=null)actions=r.id else v.moveRoom(r,if(pin)null else fav)
+          v.togglePin(r,id)
          }
         }
         Ico(Icons.Outlined.FolderOpen,"Переместить в папку"){if(!v.savingFolder)v.folderEditor=r}
@@ -318,7 +320,7 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
  }
  actions?.let{key->rows.find{it.id==key}?.let{r->
   val from=locations[key]
-  val f=from?.takeIf{it==fav||it==current}
+  val f=from?.takeIf{key !in localPins&&(it==current||id=="all"&&it==fav)}
   val group=if(f==null)emptyList()else rows.filter{locations[it.id]==f}
   val i=group.indexOf(r)
   ScrollingSheet({actions=null},colors.surface){
@@ -328,12 +330,14 @@ private fun LazyListState.at(pos:Float)=layoutInfo.visibleItemsInfo.firstOrNull{
     if(i>0)RowItem(Icons.Outlined.ArrowUpward,"Поднять выше"){shift(-1)}
     if(i>=0&&i<group.lastIndex)RowItem(Icons.Outlined.ArrowDownward,"Опустить ниже"){shift(1)}
    }
-   if(fav!=null)RowItem(Icons.Outlined.PushPin,if(from==fav)"Открепить чат" else "Закрепить чат",
-    when{from==fav->"Убрать из избранного Mattermost";from!=null->"Из «"+from.label+"» в избранное Mattermost";else->"Добавить в избранное Mattermost"}){
-     actions=null;v.moveRoom(r,if(from==fav)null else fav)
+   if(key in localPins){
+    val order=localPins.filter{pin->rows.any{it.id==pin}}
+    val pos=order.indexOf(key)
+    if(pos>0)RowItem(Icons.Outlined.ArrowUpward,"Поднять выше"){v.rules(v.smart.moved(id,key,order[pos-1]));actions=null}
+    if(pos in 0 until order.lastIndex)RowItem(Icons.Outlined.ArrowDownward,"Опустить ниже"){v.rules(v.smart.moved(id,key,order[pos+1]));actions=null}
    }
+   PinAction(v,r,id){actions=null}
    RowItem(Icons.Outlined.FolderOpen,"Переместить в папку…"){actions=null;v.folderEditor=r}
   }
  }}
 }
-

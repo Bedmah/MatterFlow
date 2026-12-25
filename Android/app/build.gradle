@@ -12,10 +12,10 @@ android {
   applicationId="io.matterflow.mobile"
   minSdk=28
   targetSdk=36
-  versionCode=21
+  versionCode=24
   testInstrumentationRunner="androidx.test.runner.AndroidJUnitRunner"
   buildConfigField "boolean","PUBLIC_VERSION_TEST","false"
-  versionName="0.0.3"
+  versionName="0.0.4"
  }
  // Optional artwork for local builds. The directory is outside the source tree.
  if(project.hasProperty("mfLocalArt")) {
@@ -26,7 +26,7 @@ android {
  buildFeatures { compose=true; buildConfig=true }
  compileOptions { sourceCompatibility=JavaVersion.VERSION_17; targetCompatibility=JavaVersion.VERSION_17 }
  buildTypes {
-  debug { buildConfigField "boolean","PUBLIC_VERSION_TEST", (project.findProperty("mfPublicVersionTest")=="true").toString(); applicationIdSuffix=project.hasProperty("mfDeviceTests")?".parityqa":".lab"; debuggable=project.hasProperty("mfDeviceTests"); minifyEnabled=!project.hasProperty("mfDeviceTests"); proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
+  debug { buildConfigField "boolean","PUBLIC_VERSION_TEST", (project.findProperty("mfPublicVersionTest")=="true").toString(); applicationIdSuffix=project.hasProperty("mfDeviceTests")?".parityqa":(project.hasProperty("mfStage")?".stageqa":".lab"); debuggable=project.hasProperty("mfDeviceTests"); minifyEnabled=!project.hasProperty("mfDeviceTests"); proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
   release { minifyEnabled=true; shrinkResources=true; proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"),"rules.pro" }
  }
 }
@@ -48,5 +48,3 @@ dependencies {
  testImplementation "junit:junit:4.13.2"
  testImplementation "org.json:json:20250107"
 }
-
-

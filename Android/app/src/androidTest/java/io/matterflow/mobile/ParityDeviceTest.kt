@@ -103,7 +103,7 @@ class ParityDeviceTest {
   Thread.sleep(400)
   main{f.tag=null}
   val posts=mock.posts.size
-  main{f.notice(android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse("mattermost://127.0.0.1:18081/studio/pl/"+mock.id(23))))
+  main{f.notice(android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(Lab.base.replace("http://","mattermost://")+"/studio/pl/"+mock.id(23))))
    assertEquals(mock.id(23),f.externalLink?.value);f.externalLink=null}
   main{
    val from=f.posts.first{!it.deleted}

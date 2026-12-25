@@ -40,6 +40,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.text.selection.SelectionContainer
 
 @Composable internal fun JiraBadge(v:Flow,id:String){
+ if(v.hideJira)return
  val items=v.board.links[id]?:return
  var open by remember(id){mutableStateOf(false)}
  Box(M.offset((-5).dp,(-5).dp).size(28.dp).clip(CircleShape).background(colors.surface).clickable{open=true},contentAlignment=Alignment.Center){
@@ -79,6 +80,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 @Composable internal fun JiraFolder(v:Flow,hold:(Room)->Unit){
  val b=v.board
  val peers=remember(v.rooms){v.rooms.filter{it.kind=="D"}.associateBy{it.peer}}
+ val pins=v.pinsFor("jira")
+ fun rank(id:String)=pins.indexOf(peers[id]?.id).takeIf{it>=0}?:Int.MAX_VALUE
  var more by remember{mutableStateOf<List<JSONObject>?>(null)}
  LaunchedEffect(v.live){b.sync()}
  LazyColumn(M.fillMaxSize()){
@@ -90,13 +93,14 @@ import androidx.compose.foundation.text.selection.SelectionContainer
    Ico(Icons.Outlined.Launch,"Мои заявки"){v.tickets()}
   }}
   if(v.jiraLoading)item{LinearProgressIndicator(M.fillMaxWidth())}
+  if(b.successAt>0)item{Line("Обновлено · "+stamp(b.successAt,"dd.MM HH:mm"),M.padding(horizontal=14.dp,vertical=4.dp),12,sub)}
   if(b.message.isNotBlank())item{Text(b.message,M.padding(14.dp),color=sub)}
   if(b.links.isEmpty()&&!v.jiraLoading)item{Empty("Нет связанных сотрудников Mattermost")}
   fun LazyListScope.personRow(id:String,group:String){
    item(key=group+"."+id){
     val p=v.people[id]
     val room=peers[id]
-    if(room!=null)RoomRow(v,room,{hold(room)}){v.open(room)}
+    if(room!=null)RoomRow(v,room,{hold(room)},pinned=room.id in pins){v.open(room)}
     else if(p!=null)PersonRow(v,p,"Написать · @"+p.login){v.profile=p}
     if(group.isNotEmpty())b.issueGroups.firstOrNull{it.tickets.first().s("key")==group}?.let{g->
      val roles=g.tickets.map{t->t.roles(b.effective).filterKeys{b.confirmed[it]==id}.values.flatten().distinct().joinToString(" и ")}.distinct()
@@ -104,7 +108,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
     }
    }
   }
-  if(b.byTicket)for(g in b.issueGroups){
+  if(b.byTicket)for(g in b.issueGroups.sortedBy{it.people.minOfOrNull(::rank)?:Int.MAX_VALUE}){
    val main=g.tickets.first()
    val key=main.s("key")
    val signature=g.people.joinToString(":")
@@ -120,8 +124,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
      }
     }
    }
-   if(!folded)for(id in g.people)personRow(id,key)
-  }else for(id in b.links.keys.sortedByDescending{peers[it]?.time?:0L})personRow(id,"")
+   if(!folded)for(id in g.people.sortedBy(::rank))personRow(id,key)
+  }else for(id in b.links.keys.sortedWith(compareBy<String>{rank(it)}.thenByDescending{peers[it]?.time?:0L}))personRow(id,"")
  }
  more?.let{TicketSheet(v,it,null){more=null}}
 }
@@ -191,6 +195,7 @@ private fun filterKey(label:String)=java.security.MessageDigest.getInstance("SHA
   }
   if(v.jiraLoading)LinearProgressIndicator(M.fillMaxWidth())
   LazyColumn{
+   if(b.successAt>0)item{Line("Обновлено · "+stamp(b.successAt,"dd.MM HH:mm"),M.padding(horizontal=14.dp,vertical=4.dp),12,sub)}
    if(b.message.isNotEmpty())item{Text(b.message,M.padding(14.dp),color=sub)}
    item{Section("Найдено · "+shown.size)}
    items(shown,key={it.s("key")}){IssueCard(v,it)}
@@ -256,6 +261,7 @@ internal fun wikiLine(line:String):String{
    Line(user?.name?:title,bold=true,n=2)
    Line(role,size=12,color=sub)
   }
+  if(user!=null&&!user.inactive&&!user.bot)Ico(Icons.Outlined.ChatBubbleOutline,"Написать"){v.direct(user)}
  }
 }
 @Composable private fun Ticket(v:Flow){
@@ -292,6 +298,8 @@ internal fun wikiLine(line:String):String{
    }
   }
   if(f.s("description").isNotBlank())item{Wiki(v,f.s("description"))}
+  val photos=f.a("attachment").rows().filter{it.s("mimeType").lowercase() in jiraFormats&&safeJiraFile(v.jiraHost,it)!=null}
+  if(photos.isNotEmpty())item{JiraPhotos(v,j,photos){photo->pick=photo;destination.launch(photo.s("filename"))}}
   items(f.a("attachment").rows()){file->
    val name=file.s("filename")
    if(safeJiraFile(v.jiraHost,file)!=null)RowItem(Icons.Outlined.FileDownload,name,bytes(file.optLong("size"))){pick=file;destination.launch(name)}

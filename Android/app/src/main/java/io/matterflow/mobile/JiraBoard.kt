@@ -120,6 +120,9 @@ internal class JiraBoard(private val flow:Flow){
  private var job:Job?=null
  private var detail:Job?=null
  private var epoch=0L
+ var successAt by mutableStateOf(0L)
+ private var mappedAt=0L
+ private var lookedUp=setOf<String>()
  private var lastSync=0L
  private var failures=0
  private var key=""
@@ -131,7 +134,7 @@ internal class JiraBoard(private val flow:Flow){
   effective=JiraSettings();ready=false;checking=false;verified="";available=emptyList();message="";query="";detailError="";collapsed=emptySet()
   confirmed=emptyMap();issueGroups=emptyList();links=emptyMap();options=JiraSettings()
   flow.jiraLoading=false;flow.issue=null;flow.issues=emptyList();flow.truncated=false
-  lastSync=0;failures=0
+  lastSync=0;failures=0;successAt=0L;mappedAt=0;lookedUp=emptySet()
  }
  fun restore(o:JSONObject){
   reset()
@@ -170,6 +173,7 @@ internal class JiraBoard(private val flow:Flow){
  }
  fun invalidate(){picked++;verified="";checking=false;available=emptyList()}
  fun sync(manual:Boolean=false){
+  if(flow.hideJira)return
   val j=flow.jira?:return
   val mm=flow.api?:return
   val me=flow.me
@@ -195,19 +199,23 @@ internal class JiraBoard(private val flow:Flow){
     }
     if(j!==flow.jira||stamp!=epoch)return@runTask
     if(mode.linkPeople&&mode.users&&resolved.fields.isEmpty())message="Выберите поле User в подключениях. Сейчас доступны связи по автору."
-    val persons=if(!mode.linkPeople)emptyList()else withContext(Dispatchers.IO){
-     val required=items.filterNot{it.done()}.flatMap{it.roles(resolved).keys}.toSet()
+    val required=if(!mode.linkPeople)emptySet() else items.filterNot{it.done()}.flatMap{it.roles(resolved).keys}.toSet()
+    val reuse=!manual&&required==lookedUp&&mappedAt>0&&time-mappedAt<300000&&confirmed.all{(login,id)->flow.people[id]?.let{!it.inactive&&!it.bot&&it.login.lowercase()==login}==true}
+    val persons=if(reuse)emptyList()else withContext(Dispatchers.IO){
      required.chunked(30).flatMapIndexed{i,chunk->
       if(i>0)delay(500)
       confirmedUsers(JSONArray(mm.raw("users/usernames","POST",JSONArray(chunk))).rows(),chunk.toSet(),me)
      }
     }
     if(j!==flow.jira||stamp!=epoch)return@runTask
-    flow.names.accept(persons)
-    confirmed=persons.associate{it.login.lowercase() to it.id}
+    if(!reuse){
+     flow.names.accept(persons)
+     confirmed=persons.associate{it.login.lowercase() to it.id}
+     mappedAt=time;lookedUp=required
+    }
     issueGroups=jiraGroups(items,resolved,confirmed)
     links=issueGroups.flatMap{group->group.people.flatMap{id->group.tickets.map{id to it}}}.groupBy({it.first},{it.second})
-    flow.issues=items;failures=0
+    flow.issues=items;failures=0;successAt=System.currentTimeMillis()
     effective=resolved
    }catch(e:CancellationException){throw e}
    catch(e:Exception){if(stamp==epoch){failures++;message="Не удалось полностью обновить Jira. "+problem(e)+" Предыдущий список сохранён."}}

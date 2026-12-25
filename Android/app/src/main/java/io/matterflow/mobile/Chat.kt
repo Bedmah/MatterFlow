@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.text.style.*
 import androidx.compose.ui.unit.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 import java.util.*
 import java.text.SimpleDateFormat
 import org.json.*
@@ -200,24 +201,39 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
  LaunchedEffect(v.tailRequest){
   if(v.tailRequest!=handled&&v.chat==state){handled=v.tailRequest;list.requestScrollToItem(0)}
  }
- LaunchedEffect(bottom,v.newer,v.jump,v.posts.firstOrNull()?.id){if(bottom&&v.newer&&v.jump.isEmpty()&&!v.feedBusy){delay(180);if(v.chat==state)v.reload(after=true)}}
+ LaunchedEffect(bottom,v.newer,v.jump,v.feedBusy,v.posts.firstOrNull()?.id){if(bottom&&v.newer&&v.jump.isEmpty()&&!v.feedBusy){delay(180);if(v.chat===state&&bottom&&v.newer&&v.jump.isEmpty()&&!v.feedBusy)v.reload(after=true)}}
  LaunchedEffect(end,v.more,v.feedBusy,visible.size){if(v.more&&visible.isNotEmpty()&&end>=visible.size-5&&!v.feedBusy)v.reload(older=true)}
- LaunchedEffect(v.jump,v.feedBusy){
-  if(v.jump.isNotBlank()&&!v.feedBusy){
-   val i=visible.indexOfFirst{it.id==v.jump}
-   if(i<0){v.jump=""}else{list.scrollToItem(i,-list.layoutInfo.viewportSize.height/3);focus=v.jump;delay(1550);focus="";v.jump=""}
+ // Use a single composition snapshot. A fast response can arrive between
+ // composing an empty list and starting its effect.
+ val target=v.jump
+ val busy=v.feedBusy
+ LaunchedEffect(state,target,busy,visible){
+  if(target.isEmpty()||busy||v.jump!=target||v.chat!==state||v.feedBusy)return@LaunchedEffect
+  val i=visible.indexOfFirst{it.id==target}
+  if(i<0){if(v.posts.isNotEmpty()&&v.posts.none{it.id==target})v.jump="";return@LaunchedEffect}
+  snapshotFlow{list.layoutInfo}.first{it.totalItemsCount==visible.size&&it.viewportSize.height>0}
+  if(v.jump!=target||v.chat!==state)return@LaunchedEffect
+  if(list.layoutInfo.visibleItemsInfo.none{it.key==target})list.scrollToItem(i)
+  val size=list.layoutInfo.visibleItemsInfo.firstOrNull{it.key==target}?.size?:0
+  val h=list.layoutInfo.viewportSize.height
+  if(v.chat===state&&v.jump==target&&!v.feedBusy){
+   list.scrollToItem(i,if(size>h)size-h else -(h-size)/2)
+   v.jump=""
+   if(target!=v.divider)focus=target
   }
  }
- LaunchedEffect(v.posts.firstOrNull()?.id,bottom,v.feedBusy,v.jump,v.newer){
-  if(!v.feedBusy&&v.posts.isNotEmpty()&&bottom&&v.jump.isEmpty()){
+ LaunchedEffect(focus){if(focus.isNotEmpty()){delay(1550);focus=""}}
+ LaunchedEffect(visible.firstOrNull()?.id,bottom,v.feedBusy,v.jump,v.newer,v.profile,v.picture,v.playback,v.sharing,v.page){
+  if(!v.feedBusy&&visible.isNotEmpty()&&bottom&&v.jump.isEmpty()&&!v.newer){
    delay(400)
-   if(v.page=="chat"&&v.chat==state&&v.profile==null&&v.picture==null&&(thread||r.unread>0||v.posts.first().time>r.seen))v.read(r,state.root,automatic=true)
+   if(v.page=="chat"&&v.chat===state&&v.profile==null&&v.picture==null&&v.playback==null&&v.sharing==null&&!v.feedBusy&&
+     list.layoutInfo.visibleItemsInfo.any{it.key==visible.first().id}&&(thread||r.unread>0||visible.first().time>r.seen))v.read(r,state.root,automatic=true)
   }
  }
  BoxWithConstraints(M.fillMaxSize()){
  val compact=maxHeight<320.dp
  val dense=LocalDensity.current.fontScale>1.3f
- val extra=(if(v.draft.reply!=null||v.draft.edit.isNotEmpty())56 else 0)+(if(v.draft.files.isNotEmpty())48 else 0)
+ val extra=(if(v.draft.pending.isNotEmpty()||v.draft.reply!=null||v.draft.edit.isNotEmpty())56 else 0)+(if(v.draft.files.isNotEmpty())48 else 0)
  val showHeader=maxHeight>=(182+extra).dp
  val editorLines=((maxHeight.value-extra-145f)/(21f*LocalDensity.current.fontScale)).toInt().coerceIn(1,5)
  Column(M.fillMaxSize()){
@@ -313,7 +329,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
       Line(level.label,M.padding(start=8.dp),13,sub,n=2)
      }
     }
-    if(p.event==null)RowItem(Icons.Outlined.Reply,"Ответить"){chosen=null;v.editDraft(v.draft.copy(reply=p,edit=""))}
+    if(p.event==null)RowItem(Icons.Outlined.Reply,"Ответить"){chosen=null;v.editDraft(v.draft.copy(pending="",reply=p,edit=""))}
     if(!thread&&!v.flat(r)&&(p.event==null||p.count>0))RowItem(Icons.Outlined.QuestionAnswer,"Обсуждение"){chosen=null;v.open(r,p.root.ifBlank{p.id},push=true)}
     RowItem(Icons.Outlined.Alarm,"Напомнить"){chosen=null;reminder=p}
     RowItem(Icons.Outlined.Forward,"Переслать"){chosen=null;v.forwardFiles=false;v.forward=p}
@@ -423,7 +439,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
   Row(M.fillMaxWidth().padding(horizontal=10.dp,vertical=if(first)4.dp else 2.dp)
     .then(if(p.deleted)M else M.sideDrag(p.id,-1,{x->release?.cancel();dx=x.coerceAtMost(threshold*1.35f)},{x,_->
       if(x>=threshold&&v.chat?.room?.id==current.ch&&v.draft.edit.isEmpty()){
-       v.editDraft(v.draft.copy(reply=current))
+       v.editDraft(v.draft.copy(pending="",reply=current))
        haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
       }
       if(v.motion)release=co.launch{animate(dx,0f,animationSpec=tween(138)){value,_->dx=value}}else dx=0f
@@ -536,16 +552,22 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
  }
  Column(M.fillMaxWidth().background(colors.surface).padding(horizontal=8.dp,vertical=if(compact)2.dp else 8.dp)){
   if(!compact)MentionSuggestions(v,input,::update)
-  if(d.reply!=null||d.edit.isNotEmpty())Row(M.padding(start=8.dp,bottom=if(compact)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically){
+  if(d.pending.isNotEmpty()||d.reply!=null||d.edit.isNotEmpty())Row(M.padding(start=8.dp,bottom=if(compact)0.dp else 8.dp),verticalAlignment=Alignment.CenterVertically){
    Box(M.size(3.dp,36.dp).background(accent,CircleShape))
    Column(M.weight(1f).padding(start=12.dp)){
-    Line(d.reply?.let{v.author(it)+(if(compact)" · "+preview(it,v.people) else "")}?:"Редактирование",color=accent,bold=true)
+    Line(if(d.pending.isNotEmpty())"Ответ пока недоступен" else d.reply?.let{v.author(it)+(if(compact)" · "+preview(it,v.people) else "")}?:"Редактирование",color=accent,bold=true)
     if(!compact)d.reply?.let{Line(preview(it,v.people),size=13,color=sub)}
    }
-   Ico(Icons.Outlined.Close,"Отмена"){if(d.edit.isNotEmpty())v.cancelEdit()else v.editDraft(d.copy(reply=null))}
+   Ico(Icons.Outlined.Close,"Отмена"){if(d.edit.isNotEmpty())v.cancelEdit()else v.editDraft(d.copy(pending="",reply=null))}
   }
   var markup by remember(owner,v.api){mutableStateOf<Pick?>(null)}
   markup?.takeIf{file->d.files.any{it===file}}?.let{file->PhotoMarkup(v,file){markup=null}}
+  if(d.missing){
+   Column(M.fillMaxWidth().padding(horizontal=14.dp)){
+    Line("Вложение недоступно. Прикрепите его заново или продолжите без него.",size=13,color=colors.error,n=4)
+    TextButton({v.editDraft(d.copy(missing=false))}){Text(if(d.files.isEmpty())"Продолжить без вложения" else "Оставить только эти файлы")}
+   }
+  }
   if(d.files.isNotEmpty())DraftFiles(v,d.files){markup=it}
   if(v.progress>=0)LinearProgressIndicator(progress={v.progress/100f},modifier=M.fillMaxWidth())
   Row(M.fillMaxWidth(),verticalAlignment=Alignment.Bottom,horizontalArrangement=Arrangement.spacedBy(8.dp)){
@@ -574,11 +596,11 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
     }
    }
    var confirmCommand by remember(owner,d.text){mutableStateOf(false)}
-   val isCommand=d.text.matches(Regex("/[a-zA-Z0-9_-]+(?: .*|)"))&&d.files.isEmpty()&&d.reply==null&&d.edit.isEmpty()
+   val isCommand=d.text.matches(Regex("/[a-zA-Z0-9_-]+(?: .*|)"))&&d.files.isEmpty()&&d.reply==null&&d.pending.isEmpty()&&d.edit.isEmpty()
    if(confirmCommand)AlertDialog(onDismissRequest={confirmCommand=false},title={Text("Команда Mattermost")},text={Text(d.text.take(160))},
     confirmButton={TextButton({confirmCommand=false;v.command()}){Text("Выполнить")}},
     dismissButton={TextButton({confirmCommand=false;v.send()}){Text("Отправить текстом")}})
-   val enabled=d.text.isNotBlank()||d.files.isNotEmpty()
+   val enabled=!d.missing&&(d.text.isNotBlank()||d.files.isNotEmpty())
    val buttonColor by animateColorAsState(if(enabled)blue else colors.primaryContainer,if(v.motion)tween(110)else snap(),label="send")
    Box(M.size(48.dp).clip(CircleShape).background(buttonColor)
     .combinedClickable(enabled=enabled&&!v.sending,onClick={if(isCommand)confirmCommand=true else v.send()},onLongClickLabel="Запланировать отправку",onLongClick=if(d.edit.isEmpty())({schedule=true})else null),contentAlignment=Alignment.Center){
@@ -646,4 +668,3 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
   }
  }
 }
-

@@ -20,11 +20,14 @@ import android.util.LruCache
 import kotlinx.coroutines.*
 import java.util.UUID
 
+internal const val QUIET_CHANNEL="messages_quiet"
 internal const val CHAT_CHANNEL="chat"
 internal const val SERVICE_CHANNEL="connection"
 
 internal fun Context.createNoticeChannels(){
  val nm=getSystemService(NotificationManager::class.java)
+ if(nm.getNotificationChannel(QUIET_CHANNEL)==null)
+  nm.createNotificationChannel(NotificationChannel(QUIET_CHANNEL,"Без звука",NotificationManager.IMPORTANCE_LOW).apply{setSound(null,null);enableVibration(false)})
  if(nm.getNotificationChannel(CHAT_CHANNEL)==null)
   nm.createNotificationChannel(NotificationChannel(CHAT_CHANNEL,"Сообщения",NotificationManager.IMPORTANCE_HIGH))
  if(nm.getNotificationChannel(SERVICE_CHANNEL)==null)
@@ -88,7 +91,7 @@ private class Portraits(source:Bitmap){
  val direct=noticePortrait(source,"D","","")
  val channel=noticePortrait(source,"G","","")
 }
-internal fun messageNotice(builder:Notification.Builder,kind:String,title:String?,tag:String,lines:List<NoticeLine>,portrait:(String)->Bitmap?):Notification{
+internal fun messageNotice(builder:Notification.Builder,kind:String,title:String?,tag:String,lines:List<NoticeLine>,faces:Boolean=true,portrait:(String)->Bitmap?):Notification{
  val style=Notification.MessagingStyle(Sender.Builder().setName("Вы").build()).setGroupConversation(title!=null)
  title?.let{style.setConversationTitle(it)}
  val senders=mutableMapOf<String,Sender>()
@@ -98,9 +101,11 @@ internal fun messageNotice(builder:Notification.Builder,kind:String,title:String
    Sender.Builder().setName(line.name).apply{
     if(line.uid.isNotBlank()){
      setKey(tag+"-"+line.uid.hashCode())
-     val image=portrait(line.uid)?:noticePortrait(null,kind,line.uid,line.name)
-     icons[line.uid]=image
-     setIcon(Icon.createWithBitmap(image))
+     if(faces){
+      val image=portrait(line.uid)?:noticePortrait(null,kind,line.uid,line.name)
+      icons[line.uid]=image
+      setIcon(Icon.createWithBitmap(image))
+     }
     }
    }.build()
   }
@@ -112,22 +117,45 @@ internal fun messageNotice(builder:Notification.Builder,kind:String,title:String
 
 internal class ChatNotifications(private val app:Context) {
  private val nm=app.getSystemService(NotificationManager::class.java)
- private class Card(val key:Conversation,val kind:String,val title:String?,val mode:NoticeMode,val nonce:String){
+ private class Card(val key:Conversation,val kind:String,val title:String?,val mode:NoticeMode,val nonce:String,val look:NoticeLook,val account:String?){
+  var group:String?=null
   val tag=UUID.randomUUID().toString()
   val lines=NoticeWindow()
   var render:Job?=null
   var published=false
   var alert=false
+  var silent=false
  }
  private val cards=linkedMapOf<Conversation,Card>()
  private val avatars=LruCache<String,Portraits>(40)
  private val failures=LruCache<String,Long>(64)
  private val lookups=mutableMapOf<String,Job>()
  private val workers=Dispatchers.IO.limitedParallelism(2)
+ // Group identifiers are opaque and live only while related cards are active.
+ private fun groupFor(card:Card):String?{
+  val mode=card.look.grouping
+  if(mode!=Bundling.ACCOUNT&&mode!=Bundling.CHAT)return null
+  return cards.values.firstOrNull{
+   it.nonce==card.nonce&&it.look.grouping==mode&&(mode==Bundling.ACCOUNT||it.key.channel==card.key.channel)
+  }?.group?:UUID.randomUUID().toString()
+ }
+ private fun cap(){
+  while(cards.size>(if(cards.values.firstOrNull()?.look?.grouping==Bundling.SINGLE)8 else 32)){
+   val old=cards.values.firstOrNull{it.kind !in listOf("D","G")&&it.lines.messages.none{line->line.id==":mentions"}}?:cards.values.first()
+   drop(old)
+  }
+ }
+ fun revise(scope:CoroutineScope,p:Post,body:String){
+  cards.values.filter{it.key.channel==p.ch&&it.mode.textVisible}.forEach{card->
+   val old=card.lines.messages.find{it.id==p.id}?:return@forEach
+   card.lines.remove(p.id);card.lines.add(old.copy(body=body));queue(scope,card,false)
+  }
+ }
  private fun drop(card:Card,cancel:Boolean=true){
   card.render?.cancel()
   cards.remove(card.key)
   if(cancel&&card.published)nm.cancel(card.tag,2)
+  card.group?.let{group->if(cards.values.none{it.group==group&&it.published})nm.cancel(group,6)}
  }
  fun dismiss(tag:String){cards.values.firstOrNull{it.tag==tag}?.let{drop(it,false)}}
  fun readThread(root:String){cards.values.filter{it.key.root==root}.forEach{drop(it)}}
@@ -138,7 +166,7 @@ internal class ChatNotifications(private val app:Context) {
   lookups.values.toList().forEach{it.cancel()};lookups.clear()
   avatars.evictAll();failures.evictAll()
   cards.values.toList().forEach{drop(it)}
-  nm.activeNotifications.filter{it.id==2&&it.tag!=null}.forEach{nm.cancel(it.tag,it.id)}
+  nm.activeNotifications.filter{(it.id==2||it.id==6)&&it.tag!=null}.forEach{nm.cancel(it.tag,it.id)}
  }
  fun remove(scope:CoroutineScope,ch:String,id:String){
   for(card in cards.values.filter{it.key.channel==ch}){
@@ -148,21 +176,23 @@ internal class ChatNotifications(private val app:Context) {
   }
  }
  // The server can confirm a count without revealing which individual posts mentioned us.
- fun mentionSummary(scope:CoroutineScope,nonce:String,room:Room,mode:NoticeMode){
-  val key=Conversation(room.id,"")
-  if(cards.containsKey(key))return
-  val title=if(mode==NoticeMode.FULL)room.title.take(80).ifBlank{"Канал"} else null
-  val card=Card(key,room.kind,title,mode,nonce)
-  if(cards.size>=18)drop(cards.values.first())
-  cards[key]=card
-  val text=if(mode==NoticeMode.FULL)"Есть непрочитанные упоминания" else "Новое сообщение"
+ fun mentionSummary(scope:CoroutineScope,nonce:String,room:Room,mode:NoticeMode,silent:Boolean=false,look:NoticeLook=NoticeLook(),account:String?=null){
+  val key=look.grouping.key(room.id,"",":mentions")
+  val previous=cards[key]
+  if(previous?.lines?.messages?.any{it.id==":mentions"&&it.time>=room.time}==true)return
+  val title=if(mode==NoticeMode.FULL&&look.title)room.title.take(80).ifBlank{"Канал"} else null
+  val card=previous?:Card(key,room.kind,title,mode,nonce,look,account)
+  card.lines.remove(":mentions")
+  if(card.group==null)card.group=groupFor(card)
+  cards[key]=card;card.silent=silent
+  val text=if(mode.textVisible)"Есть непрочитанные упоминания" else "Новое сообщение"
   card.lines.add(NoticeLine(":mentions","",room.time,"MatterFlow",text))
-  queue(scope,card,true)
+  cap();if(cards[key]===card)queue(scope,card,true)
  }
  fun add(scope:CoroutineScope,api:Api,nonce:String,room:Room,p:Post,root:String,
-         mode:NoticeMode,name:String,content:NoticeText,cached:Bitmap?,label:(Person)->String){
-  val key=Conversation(p.ch,root)
-  val full=mode==NoticeMode.FULL
+         mode:NoticeMode,name:String,content:NoticeText,cached:Bitmap?,label:(Person)->String,silent:Boolean=false,look:NoticeLook=NoticeLook(),account:String?=null){
+  val key=look.grouping.key(p.ch,root,p.id)
+  val full=mode==NoticeMode.FULL&&look.title
   val title=when{
    !full->null
    root.isNotEmpty()->if(room.kind=="D")"Обсуждение" else "Обсуждение · "+room.title.take(65)
@@ -171,28 +201,28 @@ internal class ChatNotifications(private val app:Context) {
   }
   val old=cards[key]
   if(old!=null&&(old.mode!=mode||old.nonce!=nonce))drop(old)
-  val card=cards.remove(key)?:Card(key,room.kind,title,mode,nonce)
-  cards[key]=card
-  if(cards.size>18)drop(cards.values.first())
-  val identify=mode!=NoticeMode.HIDDEN&&p.event==null
+  val card=cards.remove(key)?:Card(key,room.kind,title,mode,nonce,look,account)
+  if(card.group==null)card.group=groupFor(card)
+  cards[key]=card;card.silent=silent
+  cap();if(cards[key]!==card)return
+  val identify=mode.identify&&p.event==null
   val uid=if(identify)p.uid else ""
   val sender=when{
    !identify->"MatterFlow"
    name.isNotBlank()->name.take(80)
    else->"Пользователь"
   }
-  card.lines.remove(":mentions")
   if(!card.lines.add(NoticeLine(p.id,uid,p.time,sender,content.body)))return
   queue(scope,card,true)
-  if(uid.isNotEmpty())resolve(scope,api,uid,name.isBlank(),cached,label)
+  if(uid.isNotEmpty()&&(look.avatars||name.isBlank()))resolve(scope,api,uid,name.isBlank(),cached,label,look.avatars)
  }
 
- private fun resolve(scope:CoroutineScope,api:Api,id:String,needName:Boolean,cached:Bitmap?,label:(Person)->String){
+ private fun resolve(scope:CoroutineScope,api:Api,id:String,needName:Boolean,cached:Bitmap?,label:(Person)->String,faces:Boolean){
   if(id in lookups||lookups.size>=10||!needName&&avatars.get(id)!=null)return
   if((failures.get(id)?:0L)>SystemClock.elapsedRealtime())return
   val job=scope.launch(start=CoroutineStart.LAZY){
    val (avatar,name)=withContext(workers){
-    val picture=runCatching{
+    val picture=if(!faces)null else runCatching{
      val bitmap=cached?:run{
       val data=api.noticeAvatar(id)
       val opts=BitmapFactory.Options().apply{inJustDecodeBounds=true}
@@ -208,7 +238,7 @@ internal class ChatNotifications(private val app:Context) {
     val author=if(needName)runCatching{api.people(listOf(id)).firstOrNull{it.id==id}?.let(label)}.getOrNull() else null
     picture to author
    }
-   if(avatar!=null)avatars.put(id,avatar) else failures.put(id,SystemClock.elapsedRealtime()+120000)
+   if(avatar!=null)avatars.put(id,avatar) else if(faces)failures.put(id,SystemClock.elapsedRealtime()+120000)
    for(card in cards.values.filter{c->c.lines.messages.any{it.uid==id}}){
     if(name!=null)card.lines.author(id,name)
     if(avatar!=null||name!=null)queue(scope,card,false)
@@ -240,25 +270,57 @@ internal class ChatNotifications(private val app:Context) {
    try{
     nm.notify(card.tag,2,notification(card,ring))
     card.published=true
+    // Keep thread routes and quick actions independent under an Android group.
+    card.group?.let{group->
+     val count=cards.values.count{it.group==group&&it.published}
+     if(count>=2){
+      val summary=Notification.Builder(app,if(card.silent)QUIET_CHANNEL else CHAT_CHANNEL)
+       .setGroup(group).setGroupSummary(true).setOnlyAlertOnce(true)
+       .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+       .setVisibility(Notification.VISIBILITY_SECRET).setSmallIcon(R.drawable.notice)
+       .setContentTitle("MatterFlow").setContentText("Новые сообщения")
+       .setContentIntent(PendingIntent.getActivity(app,6,Intent(app,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE))
+      runCatching{nm.notify(group,6,summary.build())}
+     }
+    }
    }catch(_:RuntimeException){drop(card)}
   }
  }
  private fun notification(card:Card,ring:Boolean):Notification{
   val intent=Intent(app,MainActivity::class.java).setAction(card.tag).putExtra("notice",card.nonce)
    .putExtra("room",card.key.channel).putExtra("root",card.key.root).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+  intent.putExtra("post",card.lines.messages.last().id.takeUnless{it.startsWith(":")})
   val flags=PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
   val pi=PendingIntent.getActivity(app,0,intent,flags)
   val dismiss=PendingIntent.getBroadcast(app,0,Intent(app,NoticeDismiss::class.java).setAction(card.tag),flags)
   val safe=Notification.Builder(app,CHAT_CHANNEL).setSmallIcon(R.drawable.notice)
    .setContentTitle("MatterFlow").setContentText("Новое сообщение").build()
   val lines=card.lines.messages
-  val result=Notification.Builder(app,CHAT_CHANNEL).setSmallIcon(R.drawable.notice)
-   .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(Notification.VISIBILITY_PRIVATE)
+  val result=Notification.Builder(app,if(card.silent)QUIET_CHANNEL else CHAT_CHANNEL).setSmallIcon(R.drawable.notice)
+   .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(if(card.look.secret)Notification.VISIBILITY_SECRET else Notification.VISIBILITY_PRIVATE)
    .setPublicVersion(safe).setAutoCancel(true).setContentIntent(pi).setDeleteIntent(dismiss)
    .setOnlyAlertOnce(!ring).setWhen(lines.last().time)
+  card.group?.let{result.setGroup(it).setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)}
+  if(card.mode.identify)card.account?.let{result.setSubText(it)}
+  val latest=lines.last()
+  fun action(reply:Boolean):Notification.Action{
+   val i=Intent(app,NoticeAction::class.java).setAction(card.tag+":"+reply+":"+latest.id)
+    .putExtra("tag",card.tag).putExtra("room",card.key.channel).putExtra("root",card.key.root)
+    .putExtra("nonce",card.nonce).putExtra("reply",reply).putExtra("at",latest.time)
+   val opts=if(!reply)flags else PendingIntent.FLAG_UPDATE_CURRENT or (if(android.os.Build.VERSION.SDK_INT>=31)PendingIntent.FLAG_MUTABLE else 0)
+   val piAction=PendingIntent.getBroadcast(app,0,i,opts)
+   val b=Notification.Action.Builder(null as Icon?,if(reply)"Ответить" else "Прочитано",piAction)
+   if(android.os.Build.VERSION.SDK_INT>=31)b.setAuthenticationRequired(true)
+   if(reply)b.addRemoteInput(android.app.RemoteInput.Builder("answer").setLabel("Ответ").build())
+   return b.build()
+  }
+  if(card.look.actions){
+   if(card.mode==NoticeMode.FULL&&!latest.id.startsWith(":"))result.addAction(action(true))
+   result.addAction(action(false))
+  }else if(android.os.Build.VERSION.SDK_INT>=29)result.setAllowSystemGeneratedContextualActions(false)
   if(card.mode==NoticeMode.HIDDEN)
    return result.setContentTitle("MatterFlow").setContentText("Новое сообщение").build()
-  return messageNotice(result,card.kind,card.title,card.tag,lines){uid->
+  return messageNotice(result,card.kind,card.title,card.tag,lines,card.look.avatars){uid->
    avatars.get(uid)?.let{if(card.kind=="D")it.direct else it.channel}
   }
  }

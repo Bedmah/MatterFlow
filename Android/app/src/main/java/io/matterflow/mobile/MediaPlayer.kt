@@ -159,12 +159,12 @@ private val posterSlots=kotlinx.coroutines.sync.Semaphore(2)
 @Composable internal fun VideoCover(v:Flow,file:FileRef){
  val a=v.api?:return
  val key="video-poster/"+file.id
- val frame=v.allowVideoFrame
+ val frame=v.allowVideoFrame&&v.fetchMedia
  var poster by remember(a,key){mutableStateOf(v.images.get(key))}
  val pipe=remember(a,key,frame){MediaPipe(a,file,v.app.cacheDir,true)}
  DisposableEffect(pipe){onDispose{pipe.cancel()}}
  LaunchedEffect(pipe){
-  if(poster!=null||(v.unavailable[key]?:0)>System.currentTimeMillis())return@LaunchedEffect
+  if(!v.fetchMedia||poster!=null||(v.unavailable[key]?:0)>System.currentTimeMillis())return@LaunchedEffect
   delay(240)
   val result=posterSlots.withPermit{
    withContext(Dispatchers.IO){

@@ -41,6 +41,7 @@ fun orderedRooms(id:String,rows:List<Room>,folders:List<Folder>,local:String,tit
 }
 
 sealed interface SidebarEdit{
+ data class Favorite(val room:Room,val expected:String?,val restore:String?,val position:Int=0):SidebarEdit
  data class Move(val room:Room,val source:String?,val target:String?):SidebarEdit
  data class Sort(val folder:Folder,val mode:String):SidebarEdit
  data class Order(val folder:Folder,val visible:List<String>):SidebarEdit
@@ -62,6 +63,25 @@ fun sidebarPatch(raw:JSONObject,uid:String,team:String,edit:SidebarEdit):JSONArr
   return result
  }
  when(edit){
+  is SidebarEdit.Favorite->{
+   val id=edit.room.id
+   val fav=all.favorites()?:throw FolderConflict()
+   val default=if(edit.room.kind in setOf("D","G"))"direct_messages" else "channels"
+   ensureFolder(!all.managed(id))
+   val member=all.firstOrNull{it.type=="custom"&&id in it.ids}
+   if(edit.expected!=fav.id){
+    ensureFolder(id !in fav.ids&&member?.id==edit.expected)
+    update(fav,fav.ids+id)
+    all.filter{it.type==default||it==member}.forEach{if(id in it.ids)update(it,it.ids-id)}
+   }else{
+    ensureFolder(id in fav.ids)
+    update(fav,fav.ids-id)
+    if(member==null){
+     val target=all.find{it.id==edit.restore&&it.type=="custom"}?:all.find{it.type==default}
+     if(target!=null&&id !in target.ids)update(target,target.ids.toMutableList().apply{add(edit.position.coerceIn(0,size),id)})
+    }
+   }
+  }
   is SidebarEdit.Move->{
    val id=edit.room.id
    ensureFolder(!all.managed(id)&&all.location(id)?.id==edit.source)
@@ -101,4 +121,3 @@ fun Api.applySidebar(uid:String,team:String,edit:SidebarEdit):List<Folder>{
  val merged=snapshot.a("categories").rows().map{updated[it.s("id")]?:it}
  return sidebar(snapshot.put("categories",JSONArray(merged)),uid,team)
 }
-

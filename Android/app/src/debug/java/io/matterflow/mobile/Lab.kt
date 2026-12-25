@@ -10,7 +10,8 @@ import kotlin.concurrent.thread
 // Synthetic, debug APK only. No ADB forwarding or external servers.
 object Lab {
  const val testing=true
- const val base="http://127.0.0.1:18081"
+ private val port=if(BuildConfig.APPLICATION_ID.endsWith(".parityqa"))18124 else 18081
+ val base="http://127.0.0.1:"+port
  @Volatile var fixture:Fixture?=null
  private var running=false
  @Synchronized fun start(context:android.content.Context){
@@ -18,7 +19,9 @@ object Lab {
   running=true
   thread(isDaemon=true){TlsChecks.run(context)}
   thread(isDaemon=true){
-   MockWebServer().apply{dispatcher=Fixture(context).also{fixture=it};start(InetAddress.getByName("127.0.0.1"),18081)}
+   val local=Fixture(context)
+   MockWebServer().apply{dispatcher=local;start(InetAddress.getByName("127.0.0.1"),Lab.port)}
+   fixture=local
   }
  }
 }
@@ -260,4 +263,3 @@ class Fixture(context:android.content.Context):Dispatcher(){
   }
  }
 }
-

@@ -16,6 +16,19 @@ class SidebarTest {
  private val folders=sidebar(snapshot(),"me","team")
  private val rows=listOf("a","b","c","d","e").mapIndexed{i,id->room(obj("id" to id,"type" to if(id=="c")"D" else "O","last_post_at" to 10-i),JSONObject(),"me").copy(unread=2)}
  private fun patch(edit:SidebarEdit)=sidebarPatch(snapshot(),"me","team",edit).rows().associateBy{it.s("id")}
+ @Test fun favoriteRoundTrip(){
+  val a=rows.first()
+  val original=snapshot()
+  val change=sidebarPatch(original,"me","team",SidebarEdit.Favorite(a,"work",null)).rows().associateBy{it.s("id")}
+  assertEquals(setOf("work","fav"),change.keys)
+  assertEquals(listOf("b"),change.getValue("work").a("channel_ids").strings())
+  assertEquals(listOf("d","hidden","c","a"),change.getValue("fav").a("channel_ids").strings())
+  original.put("categories",JSONArray(original.a("categories").rows().map{change[it.s("id")]?:it}))
+  val restored=sidebarPatch(original,"me","team",SidebarEdit.Favorite(a,"fav","work",1)).rows().associateBy{it.s("id")}
+  assertEquals(listOf("b","a"),restored.getValue("work").a("channel_ids").strings())
+  assertEquals(listOf("d","hidden","c"),restored.getValue("fav").a("channel_ids").strings())
+  assertTrue(runCatching{patch(SidebarEdit.Favorite(a,"other",null))}.exceptionOrNull() is FolderConflict)
+ }
  @Test fun tabsKeepPositionsAndOnlyAcceptLegalMoves(){
   val tabs=editorTabs(folders)
   assertEquals(listOf("all","fav","work","new","dm","channels"),tabs.map{it.first})

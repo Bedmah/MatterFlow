@@ -96,6 +96,10 @@ class MainActivity:androidx.activity.ComponentActivity(){
           "dictionary"->Dictionary(v)
           "quick"->ReactionSettings(v)
           "manageFolders"->FolderManager(v)
+          "smart"->SmartManager(v)
+          "rules"->RulesScreen(v)
+          "appearance"->AppearanceScreen(v)
+          "diagnostics"->Diagnostics(v)
           "roomOptions"->v.chat?.let{RoomSettings(v,it.room)}
           "planned"->Planned(v)
           "files"->FileSearch(v)
@@ -112,6 +116,12 @@ class MainActivity:androidx.activity.ComponentActivity(){
         if(v.guide&&!v.loading&&v.page=="home")SetupGuide(v)
         else if(v.offerAlerts&&v.page=="home"&&!v.loading&&v.rooms.isNotEmpty())AlertOffer(v)
         v.folderEditor?.let{Folders(v,it)}
+        v.favoritePrompt?.let{request->
+         Confirm(if(request.remove)"Убрать из избранного?" else "В избранное Mattermost?",
+          if(request.remove)"На всех устройствах чат вернётся в исходную папку, если она доступна, или в стандартный раздел."
+          else "Mattermost может убрать чат из прежней папки на других устройствах. Для закрепления только на телефоне выберите «Закрепить на телефоне».",
+          {v.favoritePrompt=null}){v.applyFavorite(request)}
+        }
         v.tag?.let{MentionGroup(v,it)}
         v.profile?.let{Profile(v,it)}
         v.picture?.let{Viewer(v,it)}
@@ -119,13 +129,26 @@ class MainActivity:androidx.activity.ComponentActivity(){
        }
       }
      }
+     v.sharing?.let{if(v.account!=null&&v.page!="login")SharePicker(v,it)}
      SnackbarHost(snack,Modifier.align(Alignment.BottomCenter).padding(bottom=64.dp))
     }
    }
   }
  }
- override fun onStart(){super.onStart();vm.active(true)}
- override fun onStop(){vm.active(false);super.onStop()}
+ private val network by lazy{getSystemService(android.net.ConnectivityManager::class.java)}
+ private val changes=object:android.net.ConnectivityManager.NetworkCallback(){
+  private var previous:android.net.Network?=null
+  override fun onAvailable(current:android.net.Network){
+   val changed=previous!=null&&previous!=current
+   previous=current
+   if(changed)runOnUiThread{if(!isDestroyed&&!vm.background)vm.networkRestored()}
+  }
+  override fun onCapabilitiesChanged(current:android.net.Network,caps:android.net.NetworkCapabilities){
+   runOnUiThread{if(!isDestroyed)vm.metered=network.isActiveNetworkMetered}
+  }
+ }
+ override fun onStart(){super.onStart();vm.active(true);runCatching{network.registerDefaultNetworkCallback(changes)}}
+ override fun onStop(){runCatching{network.unregisterNetworkCallback(changes)};vm.active(false);super.onStop()}
  internal fun updateBlock()=vm.updateBlock()
  override fun onResume(){super.onResume();vm.checkPermission();vm.appUpdates.apk.resumed(this)}
  override fun onPause(){vm.appUpdates.apk.paused(this);super.onPause()}
@@ -143,7 +166,7 @@ val blue:Color @Composable get()=colors.secondary
 val round=RoundedCornerShape(16.dp)
 val M=Modifier
 private val dates=ThreadLocal.withInitial{mutableMapOf<String,SimpleDateFormat>()}
-fun stamp(ms:Long,format:String="HH:mm"):String=if(ms<=0)"" else dates.get()!!.getOrPut(format){SimpleDateFormat(format,Locale.getDefault())}.format(Date(ms))
+fun stamp(ms:Long,format:String="HH:mm"):String=if(ms<=0)"" else dates.get()!!.getOrPut(format){SimpleDateFormat(format,Locale.forLanguageTag("ru-RU"))}.apply{timeZone=TimeZone.getDefault()}.format(Date(ms))
 fun dateLabel(ms:Long):String {
  val today=stamp(System.currentTimeMillis(),"yyyyMMdd")
  return stamp(ms,if(stamp(ms,"yyyyMMdd")==today)"HH:mm" else "dd.MM")
@@ -256,10 +279,13 @@ private val imageLimit=kotlinx.coroutines.sync.Semaphore(4)
  val a=v.api
  val cacheKey=path+"_"+max
  var b by remember(a,cacheKey){mutableStateOf(v.images.get(cacheKey)?.asImageBitmap())}
- LaunchedEffect(a,cacheKey){
+ val allowed=max>900||!path.startsWith("files/")||v.fetchMedia
+ LaunchedEffect(a,cacheKey,allowed){
+  if(!allowed)return@LaunchedEffect
   if(b!=null||a==null||(v.unavailable[cacheKey]?:0L)>System.currentTimeMillis())return@LaunchedEffect
   imageLimit.acquire()
   try{
+   v.images.get(cacheKey)?.let{b=it.asImageBitmap();return@LaunchedEffect}
    val bitmap=withContext(Dispatchers.IO){
     val bytes=a.picture(path)
     val opts=BitmapFactory.Options().apply{inJustDecodeBounds=true}
@@ -298,12 +324,13 @@ val avatarColors=listOf(Color(0xFF2878BC),Color(0xFF9460C1),Color(0xFF218781),Co
   Avatar(v,if(activeAccount)u.id else "",display,42);Column(M.padding(start=12.dp).weight(1f)){NameLine(v,display,if(activeAccount)u.id else "",16);Line(detail,size=13,color=sub)}
  }
 }
-@Composable fun Count(n:Int,hot:Boolean=false,muted:Boolean=false){
- if(n>0)Box(M.defaultMinSize(minWidth=21.dp,minHeight=21.dp).background(if(muted)Color(0xFF667687)else if(hot)Color(0xFFBE3458)else blue,CircleShape).padding(horizontal=6.dp),contentAlignment=Alignment.Center){
-  Line(if(n>99)"99+" else n.toString(),size=12,color=Color.White,bold=true)
+@Composable fun Count(n:Int,hot:Boolean=false,muted:Boolean=false,compact:Boolean=false){
+ if(n<=0)return
+ val shape=if(compact)M.widthIn(min=with(androidx.compose.ui.platform.LocalDensity.current){25.sp.toDp()}).heightIn(min=17.dp)
+  else M.defaultMinSize(minWidth=21.dp,minHeight=21.dp)
+ val tint=if(muted)Color(0xFF627181)else if(hot)Color(0xFFBE3458)else if(compact)Color(0xff196ab4) else blue
+ Box(shape.background(tint,CircleShape).padding(horizontal=if(compact)2.dp else 6.dp),contentAlignment=Alignment.Center){
+  Line(if(n>99)"99+" else n.toString(),size=if(compact)11 else 12,color=Color.White,bold=true)
  }
 }
 fun status(s:String?)=when(s){"online"->"В сети";"away"->"Отошёл";"dnd"->"Не беспокоить";"offline"->"Не в сети";"ooo"->"Вне офиса";else->"Личный диалог"}
-
-
-

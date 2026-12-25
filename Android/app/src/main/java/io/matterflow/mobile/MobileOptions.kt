@@ -43,14 +43,13 @@ internal fun Post.hiddenEvent(mode:Int):Boolean{
 }
 
 internal fun Flow.rowsFor(id:String,source:List<Room>):List<Room>{
- val base=folderRows(id,source,folders,hidden)
- if(id!="all"||!hideFiled)return base
- val assigned=folders.filter{it.type=="custom"}.flatMapTo(hashSetOf()){it.ids}
- return base.filterNot{it.id in assigned}
+ val bots=if(id=="bots")source.mapNotNullTo(hashSetOf()){it.peer.takeIf{uid->people[uid]?.bot==true}}else emptySet()
+ return smartRows(id,source,smart.project(folders),hidden,hideFiled,smart.muted,keepNew,bots,board.links.keys)
 }
 
 @Composable internal fun ListSettings(v:Flow){
  OptionGroup("Список чатов"){
+  RowItem(Icons.Outlined.Folder,"Папки и счётчики","Видимость, порядок и непрочитанные"){v.page="smart"}
   SwitchLine(Icons.Outlined.ViewList,"Компактные строки","Меньше отступы и аватары",v.compactRows){v.setListOption("compact",it)}
   SwitchLine(Icons.Outlined.AccountCircle,"Аватары","В списке переписок",v.showAvatars){v.setListOption("avatars",it)}
   SwitchLine(Icons.Outlined.FolderOff,"Скрывать чаты из папок в «Все»","В «Новых» и поиске останутся все переписки",v.hideFiled){v.setListOption("filed",it)}
@@ -64,7 +63,8 @@ internal fun Flow.rowsFor(id:String,source:List<Room>):List<Room>{
   Bar("Настройки чата",v::back)
   Column(M.verticalScroll(rememberScrollState()).padding(bottom=18.dp)){
    Line(v.title(r),M.padding(16.dp),19,bold=true,n=2)
-   OptionGroup("Уведомления на телефоне"){
+   OptionGroup("На этом устройстве"){ChatRule(v,r)}
+   OptionGroup("В Mattermost"){
     val options=mapOf("default" to "Как в Mattermost","all" to "Все сообщения","mention" to "Только упоминания","none" to "Выключить")
     for((key,name) in options){
      val active=key==r.push.ifBlank{"default"}

@@ -14,7 +14,7 @@ class BackgroundTest{
  private fun count(id:String)=folderBadge(folderRows(id,rows,pins,setOf("g")))
  @Test fun uniqueUnreadRooms(){
   assertEquals(3,count("all"));assertEquals(2,count("new"))
-  assertEquals(2,count("dm"));assertEquals(1,count("channels"))
+  assertEquals(1,count("dm"));assertEquals(1,count("groups"));assertEquals(1,count("channels"))
   assertEquals(2,count("set"));assertEquals(1,folderBadge(listOf(muted.copy(mentions=1))))
  }
  private val post=post(obj("id" to "msg","channel_id" to "d","user_id" to "peer","message" to "synthetic"))
@@ -39,4 +39,3 @@ class BackgroundTest{
   assertEquals(1080,tileDimensions(1080,false).height)
  }
 }
-

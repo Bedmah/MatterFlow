@@ -43,7 +43,7 @@ private fun Pick.details()=formatName()+" · "+when{
 internal fun Pick.imageFile()=mime.startsWith("image/",true)||formatName() in setOf("JPG","JPEG","WEBP","PNG","GIF","HEIF","HEIC","AVIF","BMP")
 private fun Pick.movie()=FileRef("",name,size,false,mime).video()
 internal fun Pick.decodeImage(ctx:Context,edge:Int,edit:Boolean=false):Bitmap{
- val src=copyBytes?.let{ImageDecoder.createSource(ByteBuffer.wrap(it))}?:ImageDecoder.createSource(ctx.contentResolver,uri)
+ val src=mediaBytes(ctx)?.let{ImageDecoder.createSource(ByteBuffer.wrap(it))}?:ImageDecoder.createSource(ctx.contentResolver,uri)
  return ImageDecoder.decodeBitmap(src){decoder,info,_->
   if(edit)require(!info.isAnimated)
   decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
@@ -60,7 +60,7 @@ internal fun Pick.localPreview(ctx:Context,large:Boolean):Bitmap?{
  if(movie()){
   val reader=MediaMetadataRetriever()
   try{
-   return ctx.contentResolver.openFileDescriptor(uri,"r")?.use{
+   return previewDescriptor(ctx)?.use{
     reader.setDataSource(it.fileDescriptor)
     val w=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()?:return null
     val h=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()?:return null
@@ -70,7 +70,7 @@ internal fun Pick.localPreview(ctx:Context,large:Boolean):Bitmap?{
   }finally{reader.release()}
  }
  if(large&&mime=="application/pdf"){
-  val fd=ctx.contentResolver.openFileDescriptor(uri,"r")?:return null
+  val fd=previewDescriptor(ctx)?:return null
   val doc=try{PdfRenderer(fd)}catch(e:Exception){fd.close();throw e}
   return doc.use{it.openPage(0).use{page->
    val ratio=edge.toFloat()/max(page.width,page.height).coerceAtLeast(1)

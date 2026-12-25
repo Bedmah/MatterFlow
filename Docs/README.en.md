@@ -9,7 +9,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/MatterFlow-0.2.4-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.4/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.4 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.3 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.4 Beta · Android 9+ · APK"></a>
 </p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
 
@@ -17,7 +17,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-024-beta">Windows</a> · <a href="#android-003-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-024-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -43,13 +43,13 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 
 The table describes Mattermost. [eXpress features](Windows/EXPRESS.md) depend on the web client and your organization's settings.
 
-## Android 0.0.3 Beta
+## Android 0.0.4 Beta
 
-Set up how names, replies and notifications appear when you first sign in. Attach a photo from your camera or gallery and mark it up before sending. You can also preview files, play videos, read bot cards and find drafts across chats. The interface is in Russian.
+Pin chats on this phone or add them to Mattermost Favorites across devices. Long-press a folder to see direct message and mention counts. Choose a badge style, set quiet hours and preview notifications in Settings.
 
-<p align="center"><img src="Screenshots/Android/guide.png" width="30%" alt="Quick setup"> <img src="Screenshots/Android/draft.png" width="30%" alt="Attachment previews"> <img src="Screenshots/Android/editor.png" width="30%" alt="Photo editor"></p>
+<p align="center"><img src="Screenshots/Android/compact.png" width="30%" alt="Compact unread badges"> <img src="Screenshots/Android/notifications.png" width="30%" alt="Notification preview"> <img src="Screenshots/Android/folder-settings.png" width="30%" alt="Folder and badge settings"></p>
 
-**Updating from 0.0.2?** Install the APK over your existing app. Starting with 0.0.3, you can download future updates in Settings and confirm installation in Android.
+**Updating from 0.0.3?** Open Settings → Updates or [download the APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk) and install it over the existing app.
 
 ## macOS 0.0.4 Beta
 
@@ -66,7 +66,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.4) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SBOM.json) |
-| Android 9+ | [0.0.3 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/SBOM.json) |
+| Android 9+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SBOM.json) |
 | macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
 ### Windows x64
@@ -83,7 +83,7 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### Android 9+
 
-[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.3/MatterFlow-0.0.3.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.3)
+[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4)
 
 ### macOS 12+
 

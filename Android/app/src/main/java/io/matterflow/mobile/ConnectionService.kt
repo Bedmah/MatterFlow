@@ -11,7 +11,12 @@ import kotlinx.coroutines.flow.collectLatest
 
 // One authenticated socket for the selected account. No activity reference or second login.
 class FlowApp:Application(){
- val flow by lazy{Flow(this)}
+ private val instance=lazy{Flow(this)}
+ val flow by instance
+ override fun onTrimMemory(level:Int){
+  super.onTrimMemory(level)
+  if(instance.isInitialized())flow.trimMemory(level>=40||level in 10..19)
+ }
  override fun onCreate(){
   super.onCreate()
   createNoticeChannels()
@@ -91,4 +96,3 @@ class ConnectionService:Service(){
   super.onDestroy()
  }
 }
-

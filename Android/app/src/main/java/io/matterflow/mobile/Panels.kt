@@ -141,7 +141,6 @@ import org.json.*
  val ctx=LocalContext.current
  var logout by remember{mutableStateOf(false)}
  var wallMenu by remember{mutableStateOf(false)}
- var noticeMenu by remember{mutableStateOf(false)}
  var statusMenu by remember{mutableStateOf(false)}
  var accounts by remember{mutableStateOf(false)}
  val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){v.alerts(it)}
@@ -164,7 +163,7 @@ import org.json.*
    RowItem(Icons.Outlined.BookmarkBorder,"Сохранённые сообщения"){v.collection(true)}
    RowItem(Icons.Outlined.Edit,"Черновики"){v.page="drafts"}
    RowItem(Icons.Outlined.ScheduleSend,"Запланированные сообщения"){v.page="planned"}
-   if(v.jiraHost.isNotBlank())RowItem(Icons.Outlined.Assignment,"Мои заявки Jira"){v.tickets()}
+   if(!v.hideJira&&v.jiraHost.isNotBlank())RowItem(Icons.Outlined.Assignment,"Мои заявки Jira"){v.tickets()}
    if(v.express.isNotBlank())RowItem(Icons.Outlined.OpenInBrowser,"Открыть eXpress","Вкладка браузера"){if(!secureTab(ctx,v.express))v.error="Не удалось открыть eXpress"}
    RowItem(Icons.Outlined.Hub,"Подключения","Jira Data Center и eXpress"){v.page="connections"}
    HorizontalDivider(M.padding(horizontal=18.dp),color=colors.outline)
@@ -197,8 +196,18 @@ import org.json.*
    }
   }
   ListSettings(v)
+  OptionGroup("Папки и данные"){
+   SwitchLine(Icons.Outlined.NetworkCell,"Медиа в платных сетях","Загружать превью фото и видео через мобильную сеть и лимитный Wi-Fi",v.mobileMedia,v::setMobileMediaPolicy)
+   if(v.jiraHost.isNotBlank())SwitchLine(Icons.Outlined.Assignment,"Показывать Jira","Скрытие сохраняет подключение",!v.hideJira){v.jiraVisibility(!it)}
+   SwitchLine(Icons.Outlined.Tune,"Настройка после обновления","Мастер всегда доступен в настройках",v.guideUpdates,v::guideOption)
+   var kb by remember{mutableIntStateOf(v.cacheSize())}
+   RowItem(Icons.Outlined.CleaningServices,"Очистить кэш","Изображения в памяти · "+bytes(kb*1024L)+" · также очистится кэш переписок"){
+    v.trimMemory(true);kb=v.cacheSize();v.error="Кэш очищен. Черновики сохранены."
+   }
+  }
   OptionGroup("Имена сотрудников"){
    NameSettings(v)
+   DirectoryNote()
   }
   OptionGroup("Оформление"){
    BoxWithConstraints(M.padding(10.dp).fillMaxWidth().clip(round).background(colors.surfaceVariant).padding(4.dp)){
@@ -250,11 +259,13 @@ import org.json.*
   OptionGroup("Переписка"){
    RowItem(Icons.Outlined.FolderOpen,"Управление папками"){v.page="manageFolders"}
    RowItem(Icons.Outlined.AddReaction,"Быстрые реакции"){v.page="quick"}
+   if(v.checkWords)SwitchLine(Icons.Outlined.Code,"Игнорировать технические обозначения","Аббревиатуры и технические термины",v.technical,v::technicalOption)
    if(v.checkWords)RowItem(Icons.Outlined.MenuBook,"Личный словарь","Слов · "+v.personal.size){v.page="dictionary"}
    SwitchLine(Icons.Outlined.Spellcheck,"Проверка орфографии","Русский и английский на устройстве. Коснитесь подчёркнутого слова для исправления.",v.checkWords,v::enableSpelling)
    SwitchLine(Icons.Outlined.QuestionAnswer,"Личные чаты без тредов","Показывать все ответы в основной переписке один на один",v.flatDM){v.setInline(it)}
   }
   OptionGroup("Уведомления"){
+   NoticeOptions(v)
    SwitchLine(Icons.Outlined.Notifications,"Уведомления в фоне",when{
     !v.alerts->"Поддерживать связь при закрытом окне"
     !v.allowed->"Уведомления отключены в Android"
@@ -265,7 +276,7 @@ import org.json.*
     if(enable&&android.os.Build.VERSION.SDK_INT>=33&&!v.allowed)permission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
     else v.alerts(enable)
    }
-   RowItem(Icons.Outlined.Visibility,"Содержимое уведомлений",if(v.limitedPreview)"Скрыто по настройкам сервера" else v.noticeMode.label){noticeMenu=true}
+   RowItem(Icons.Outlined.Visibility,"Внешний вид уведомлений",if(v.limitedPreview)"Содержимое скрыто сервером" else v.effectiveMode.label){v.page="appearance"}
    if(v.alerts&&v.allowed){
     RowItem(Icons.Outlined.NotificationsActive,"Сообщения","Звук, вибрация и всплывающие уведомления в Android"){
      ctx.openNotificationChannel(CHAT_CHANNEL)
@@ -290,19 +301,6 @@ import org.json.*
   Line("MatterFlow для Android · "+BuildConfig.VERSION_NAME,M.align(Alignment.CenterHorizontally).padding(16.dp),13,sub)
  }
  if(wallMenu&&v.hasPattern)WallpaperOptions(v){wallMenu=false}
- if(noticeMenu)ScrollingSheet({noticeMenu=false},colors.surface){
-  Line("Содержимое уведомлений",M.padding(horizontal=20.dp,vertical=8.dp),18,bold=true,n=2)
-  NoticeMode.entries.forEach{mode->
-   val selected=v.noticeMode==mode
-   Row(M.fillMaxWidth().clickable{v.configureNotices(mode);noticeMenu=false}.padding(horizontal=20.dp,vertical=13.dp),verticalAlignment=Alignment.CenterVertically){
-    Line(mode.label,M.weight(1f),16,if(selected)accent else fg,selected,2)
-    if(selected)Icon(Icons.Outlined.Check,"Выбрано",tint=accent)
-   }
-  }
-  HorizontalDivider(color=colors.outline)
-  Text(if(v.limitedPreview)"Сервер скрывает содержимое уведомлений." else "На экране блокировки действуют настройки конфиденциальности Android.",
-   M.padding(horizontal=20.dp,vertical=14.dp),color=sub,fontSize=14.sp)
- }
  if(statusMenu)StatusMenu(v){statusMenu=false}
  if(accounts)ScrollingSheet({accounts=false},containerColor=colors.surface){Accounts(v){accounts=false}}
  if(logout)Confirm("Выйти из аккаунта?","Локальные данные этого аккаунта будут очищены.",{logout=false}){logout=false;v.logout()}
@@ -425,14 +423,31 @@ import org.json.*
  }
 }
 
+@Composable private fun DirectoryNote(){
+ Row(M.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+  Icon(Icons.Outlined.Business,null,M.size(22.dp),tint=sub)
+  Column(M.padding(start=12.dp)){Line("Active Directory",color=sub);Line("В разработке",size=13,color=sub)}
+ }
+}
 @Composable internal fun SetupGuide(v:Flow){
  val book=v.names
  val canTranslate=!book.locked&&book.policy.full
+ var compact by rememberSaveable{mutableStateOf(v.compactRows)}
+ var avatars by rememberSaveable{mutableStateOf(v.showAvatars)}
+ var motion by rememberSaveable{mutableStateOf(v.motion)}
+ var mode by rememberSaveable{mutableIntStateOf(book.choice.mode)}
+ var events by rememberSaveable{mutableIntStateOf(v.eventMode)}
+ var badges by rememberSaveable{mutableStateOf(v.showBadges)}
+ var counts by rememberSaveable{mutableStateOf(v.messageBadges)}
+ var empty by rememberSaveable{mutableStateOf(v.hideEmpty)}
+ var updates by rememberSaveable{mutableStateOf(v.guideUpdates)}
+ var jira by rememberSaveable{mutableStateOf(!v.hideJira)}
  var step by rememberSaveable{mutableIntStateOf(0)}
  var translate by rememberSaveable{mutableStateOf(book.choice.cyrillic)}
  var force by rememberSaveable{mutableStateOf(book.choice.cyrillic&&book.choice.force)}
  var flat by rememberSaveable{mutableStateOf(v.flatDM)}
  var theme by rememberSaveable{mutableIntStateOf(v.dark)}
+ var tone by rememberSaveable{mutableIntStateOf(v.selectedTone)}
  var spelling by rememberSaveable{mutableStateOf(v.checkWords)}
  var notify by rememberSaveable{mutableStateOf(v.alerts&&v.allowed)}
  var policy by rememberSaveable{mutableStateOf(v.noticeMode)}
@@ -471,10 +486,12 @@ import org.json.*
  fun finish(){
   if(waiting)return
   if(canTranslate){
-   val choice=book.choice.fromGuide(translate,force)
+   val choice=book.choice.copy(mode=mode,translate=translate&&mode!=3,force=force&&translate&&mode!=3)
    if(choice!=book.choice)book.update(choice)
   }
-  if(v.dark!=theme){v.dark=theme;v.prefs()}
+  v.dark=theme;v.motion=motion;v.chooseTone(tone)
+  v.setListOption("compact",compact);v.setListOption("avatars",avatars);v.setListOption("empty",empty)
+  v.events(events);v.badgeStyle(badges,counts);v.guideOption(updates);v.jiraVisibility(!jira)
   if(spelling!=v.checkWords)v.enableSpelling(spelling)
   if(flat!=v.flatDM)v.setInline(flat)
   if(!v.limitedPreview&&policy!=v.noticeMode)v.configureNotices(policy)
@@ -486,70 +503,64 @@ import org.json.*
   }
  }
  val light=if(theme==0)isSystemInDarkTheme().not() else theme==2
- val scheme=remember(light,theme,v.toneFor(theme)){flowColors(light,v.toneFor(theme),theme==GRAPHITE)}
- val titles=listOf("Имена и ответы","Вид чатов","Уведомления")
- val pages=listOf("Общение","Оформление","Приватность")
+ val scheme=remember(light,theme,tone){flowColors(light,tone,theme==GRAPHITE)}
+ val short=LocalConfiguration.current.screenHeightDp<420
+ val titles=listOf("Внешний вид","Переписка","Удобства","Папки и уведомления")
  androidx.compose.ui.window.Dialog({if(!waiting)v.dismissGuide()},properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,dismissOnClickOutside=false)){
   MaterialTheme(colorScheme=scheme){
-   Box(M.fillMaxSize().safeDrawingPadding().padding(horizontal=14.dp,vertical=10.dp),contentAlignment=Alignment.Center){
-    Column(M.widthIn(max=480.dp).fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(colors.surface)){
+   Box(M.fillMaxSize().safeDrawingPadding().padding(horizontal=14.dp,vertical=if(short)0.dp else 10.dp),contentAlignment=Alignment.Center){
+    Column(M.widthIn(max=480.dp).fillMaxWidth().fillMaxHeight(if(short)1f else .95f).clip(RoundedCornerShape(if(short)14.dp else 26.dp)).background(colors.surface)){
      Row(M.fillMaxWidth().padding(start=18.dp,top=6.dp,end=6.dp),verticalAlignment=Alignment.CenterVertically){
       Icon(painterResource(R.drawable.mark),null,M.size(27.dp),tint=Color.Unspecified)
-      Line("MatterFlow · "+BuildConfig.VERSION_NAME,M.weight(1f).padding(start=9.dp),15,fg,true)
+      Line(if(short)"${step+1}/4 · "+titles[step] else "MatterFlow · "+BuildConfig.VERSION_NAME,M.weight(1f).padding(start=9.dp),15,fg,true)
       Ico(Icons.Outlined.Close,"Пропустить"){if(!waiting)v.dismissGuide()}
      }
      Row(M.padding(horizontal=18.dp,vertical=4.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)){
-      repeat(3){i->
+      repeat(4){i->
        val fill by animateColorAsState(if(i<=step)accent else colors.outline.copy(.45f),if(v.motion)tween(150)else snap(),label="step")
        Box(M.weight(1f).height(4.dp).background(fill,CircleShape))
       }
      }
-     Column(M.weight(1f,fill=false).fillMaxWidth().verticalScroll(key(step){rememberScrollState()})){
-      Line("Шаг "+(step+1)+" из 3 · "+pages[step],M.padding(start=18.dp,top=12.dp),13,accent,true)
-      Text(titles[step],M.padding(start=18.dp,top=3.dp,bottom=12.dp),fontSize=23.sp,fontWeight=FontWeight.Bold,color=fg)
-      val cyrillic=translate&&canTranslate
-      val display=if(cyrillic)"Анна Соколова" else "Anna Sokolova"
-      Row(M.padding(horizontal=16.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.background).padding(14.dp),
-       horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically){
-       Box(M.size(40.dp).background(blue,CircleShape),contentAlignment=Alignment.Center){
-        if(step==2)Icon(Icons.Outlined.NotificationsNone,null,tint=Color.White)
-        else Line(if(cyrillic)"АС" else "AS",color=Color.White,bold=true)
-       }
-       Column(M.weight(1f)){
-        val hidden=step==2&&(v.limitedPreview||policy==NoticeMode.HIDDEN||!notify)
-        Line(if(hidden)"MatterFlow" else display,size=15,bold=true)
-        Line(when{
-         step==2&&!notify->"Уведомления в фоне выключены"
-         step==2&&(v.limitedPreview||policy!=NoticeMode.FULL)->"Новое сообщение"
-         step==0&&!flat->"Встречаемся в 12?  ·  2 ответа"
-         else->"Встречаемся в 12?"
-        },size=14,color=sub,n=2)
-       }
-      }
-      Spacer(M.height(8.dp))
+     Column(M.weight(1f).fillMaxWidth().verticalScroll(key(step){rememberScrollState()})){
+      if(!short)Line("Шаг "+(step+1)+" из 4",M.padding(start=18.dp,top=12.dp),13,accent,true)
+      if(!short)Text(titles[step],M.padding(start=18.dp,end=14.dp,top=3.dp,bottom=12.dp),fontSize=23.sp,fontWeight=FontWeight.Bold,color=fg)
       when(step){
        0->{
-        if(canTranslate){
-         SwitchLine(Icons.Outlined.Translate,"Имена кириллицей","Переводить знакомые имена на устройстве.",translate){
-          translate=it
-          if(!it)force=false
-         }
-         HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
-         SwitchLine(Icons.Outlined.Language,"Принудительный перевод","Транслитерировать и незнакомые имена. Возможны ошибки.",force){
-          force=it
-          if(it)translate=true
-         }
-        }else RowItem(Icons.Outlined.Lock,"Имена кириллицей",if(!v.policyReady)"Ждём настройки сервера" else "Формат имён ограничен сервером",sub){}
-        HorizontalDivider(M.padding(horizontal=16.dp),color=colors.outline)
-        SwitchLine(Icons.Outlined.Forum,"Личные чаты без тредов","Показывать все ответы в переписке один на один. В группах и каналах обсуждения останутся.",flat){flat=it}
+        FlowRow(M.padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+         listOf("Система","Тёмная","Светлая","Графит").forEachIndexed{i,t->Choice(theme==i,t){if(theme!=i){theme=i;tone=v.toneFor(i)}}}
+        }
+        TonePicker(v,tone){tone=it}
+        SwitchLine(Icons.Outlined.ViewList,"Компактные строки","Меньше отступы в списке чатов",compact){compact=it}
+        SwitchLine(Icons.Outlined.AccountCircle,"Аватары","Показывать рядом с чатами",avatars){avatars=it}
+        SwitchLine(Icons.Outlined.MotionPhotosOn,"Анимации","Плавные переходы",motion){motion=it}
        }
        1->{
-        FlowRow(M.padding(horizontal=16.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
-         listOf("Система","Тёмная","Светлая","Графит").forEachIndexed{i,t->Choice(theme==i,t){theme=i}}
+        SwitchLine(Icons.Outlined.Forum,"Личные чаты без тредов","Показывать ответы в основной переписке один на один",flat){flat=it}
+        Section("Служебные сообщения")
+        listOf("Показывать все","Скрыть вход и выход","Скрыть простые события").forEachIndexed{i,t->
+         RowItem(if(events==i)Icons.Outlined.RadioButtonChecked else Icons.Outlined.RadioButtonUnchecked,t){events=i}
         }
-        SwitchLine(Icons.Outlined.Spellcheck,"Проверка орфографии","Русский и английский на устройстве, без автозамены.",spelling){spelling=it}
+       }
+       2->{
+        if(!book.locked){
+         Section("Отображение имён")
+         FlowRow(M.padding(horizontal=12.dp)){
+          listOf("Как в Mattermost","Имя и фамилия","Никнейм или ФИО","Логин").forEachIndexed{i,t->Choice(mode==i,t){mode=i}}
+         }
+        }
+        if(canTranslate&&mode!=3){
+         SwitchLine(Icons.Outlined.Translate,"Имена кириллицей",if(translate)"Анна Соколова" else "Anna Sokolova",translate){translate=it;if(!it)force=false}
+         SwitchLine(Icons.Outlined.Language,"Принудительный перевод","Включая незнакомые имена. Возможны ошибки.",force){force=it;if(it)translate=true}
+        }else Line("Формат имени зависит от настроек сервера и выбранного режима",M.padding(16.dp),14,sub,n=4)
+        SwitchLine(Icons.Outlined.Spellcheck,"Проверка орфографии","Русский и английский без автозамены",spelling){spelling=it}
+        SwitchLine(Icons.Outlined.Assignment,"Показывать Jira","Подключить можно в настройках",jira){jira=it}
+        DirectoryNote()
        }
        else->{
+        SwitchLine(Icons.Outlined.Folder,"Скрывать пустые папки","Только на этом устройстве",empty){empty=it}
+        SwitchLine(Icons.Outlined.MarkEmailUnread,"Счётчики папок","Показывать непрочитанные",badges){badges=it}
+        if(badges)SwitchLine(Icons.Outlined.Numbers,"Считать сообщения","Если отключить, считаются чаты",counts){counts=it}
+        SwitchLine(Icons.Outlined.Tune,"Показывать мастер после обновлений","Можно открыть вручную в настройках",updates){updates=it}
         SwitchLine(Icons.Outlined.NotificationsActive,"Уведомления в фоне","Получать сообщения, когда приложение свёрнуто.",notify){
          notify=it;noticeError=""
         }
@@ -576,20 +587,19 @@ import org.json.*
          }
          HorizontalDivider(M.padding(horizontal=16.dp,vertical=8.dp),color=colors.outline)
          if(v.limitedPreview)Text("Сервер скрывает текст уведомлений.",M.padding(horizontal=16.dp),color=sub)
-         else for(mode in NoticeMode.entries)RowItem(if(policy==mode)Icons.Outlined.RadioButtonChecked else Icons.Outlined.RadioButtonUnchecked,mode.label,color=if(policy==mode)accent else fg){policy=mode}
+         else for(mode in NoticeMode.entries.filterNot{it==NoticeMode.INHERIT})RowItem(if(policy==mode)Icons.Outlined.RadioButtonChecked else Icons.Outlined.RadioButtonUnchecked,mode.label,color=if(policy==mode)accent else fg){policy=mode}
         }
        }
       }
       Text("Изменить выбор можно в настройках.",M.padding(horizontal=18.dp,vertical=8.dp),color=sub,fontSize=13.sp)
      }
-     Row(M.fillMaxWidth().padding(horizontal=16.dp,vertical=12.dp),verticalAlignment=Alignment.CenterVertically){
+     Row(M.fillMaxWidth().padding(horizontal=16.dp,vertical=if(short)0.dp else 12.dp),verticalAlignment=Alignment.CenterVertically){
       TextButton({if(step>0)step-- else v.dismissGuide()},enabled=!waiting){Text(if(step==0)"Пропустить" else "Назад")}
       Spacer(M.weight(1f))
-      Button(onClick={if(step<2)step++ else finish()},enabled=!waiting,colors=ButtonDefaults.buttonColors(containerColor=blue,contentColor=Color.White)){Text(if(step==2)"Готово" else "Далее")}
+      Button(onClick={if(step<3)step++ else finish()},enabled=!waiting,colors=ButtonDefaults.buttonColors(containerColor=blue,contentColor=Color.White)){Text(if(step==3)"Готово" else "Далее")}
      }
     }
    }
   }
  }
 }
-

@@ -79,11 +79,11 @@ fun flowColors(light:Boolean,index:Int,graphite:Boolean=false):ColorScheme{
   primaryContainer=lerp(base.surface,if(light)tone.button else tone.darkLink,if(light).16f else .24f),
   tertiaryContainer=lerp(base.surface,if(light)tone.button else tone.darkLink,if(light).19f else .25f))
 }
-@Composable fun TonePicker(v:Flow) {
+@Composable fun TonePicker(v:Flow,selection:Int=v.selectedTone,pick:(Int)->Unit=v::chooseTone) {
  Row(M.fillMaxWidth().padding(horizontal=8.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically){
   tones.forEachIndexed{i,t->
-   val chosen=v.selectedTone==i
-   Box(M.weight(1f).height(48.dp).clip(CircleShape).clickable{v.chooseTone(i)},contentAlignment=Alignment.Center){
+   val chosen=selection==i
+   Box(M.weight(1f).height(48.dp).clip(CircleShape).clickable{pick(i)},contentAlignment=Alignment.Center){
     Box(M.widthIn(max=44.dp).fillMaxWidth().aspectRatio(1f).then(if(chosen)M.border(2.dp,accent,CircleShape)else M)
      .padding(5.dp).background(t.button,CircleShape).semantics{contentDescription=t.name;selected=chosen},contentAlignment=Alignment.Center){
       if(chosen)Icon(Icons.Outlined.Check,null,tint=Color.White,modifier=M.size(20.dp))
@@ -92,4 +92,3 @@ fun flowColors(light:Boolean,index:Int,graphite:Boolean=false):ColorScheme{
   }
  }
 }
-

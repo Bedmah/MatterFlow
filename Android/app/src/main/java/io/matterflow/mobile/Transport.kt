@@ -55,6 +55,10 @@ class SafeStore(context:Context) {
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
    }.generateKey()
  }
+ internal fun mediaCipher(file:File,iv:ByteArray?=null):Cipher=Cipher.getInstance("AES/GCM/NoPadding").apply{
+  if(iv==null)init(Cipher.ENCRYPT_MODE,key) else init(Cipher.DECRYPT_MODE,key,GCMParameterSpec(128,iv))
+  updateAAD(("draft-media/"+file.name).toByteArray())
+ }
  @Synchronized fun write(id:String,data:String) {
    if(data.isEmpty()){file.edit().remove(id).apply();return}
    val c=Cipher.getInstance("AES/GCM/NoPadding")
@@ -70,10 +74,12 @@ class SafeStore(context:Context) {
    c.updateAAD(id.toByteArray())
    return c.doFinal(bytes,12,bytes.size-12).decodeToString()
  }
- fun removeScope(prefix:String){val e=file.edit();file.all.keys.filter{it.startsWith(prefix)}.forEach{e.remove(it)};e.apply()}
+ @Synchronized fun ids(prefix:String)=file.all.keys.filter{it.startsWith(prefix)}
+ @Synchronized fun removeScope(prefix:String){val e=file.edit();file.all.keys.filter{it.startsWith(prefix)}.forEach{e.remove(it)};e.apply()}
 }
 
-data class Pick(val uri:Uri,val name:String,val size:Long,val mime:String,val source:Original?=null,val copyBytes:ByteArray?=null)
+data class Pick(val uri:Uri,val name:String,val size:Long,val mime:String,val source:Original?=null,val copyBytes:ByteArray?=null,
+ val stored:File?=null,val vaultId:String=java.util.UUID.randomUUID().toString())
 data class Original(val file:String,val post:String,val channel:String)
 class Api(val base:String,private var token:String="",private val jira:Boolean=false,trustContext:Context?=null):java.io.Closeable {
  private val client=OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS).readTimeout(35,TimeUnit.SECONDS)
@@ -131,10 +137,10 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
   if(source.request(limit+1L))throw Limit()
   return source.readByteArray()
  }
- fun raw(path:String,method:String="GET",body:Any=JSONObject()):String {
+ fun raw(path:String,method:String="GET",body:Any=JSONObject(),deadline:Long=0):String {
   val b=request(path)
   when(method){"POST"->b.post(json(body));"PUT"->b.put(json(body));"DELETE"->b.delete();"GET"->Unit;else->error("method")}
-  return call(b.build()).use{it.bytes(12*1024*1024).decodeToString()}
+  return call(b.build(),deadline).use{it.bytes(12*1024*1024).decodeToString()}
  }
  fun get(path:String)=JSONObject(raw(path))
  fun progressSnapshot(path:String)=call(request(path).build(),6).use{
@@ -154,6 +160,11 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
  }
  fun noticeAvatar(id:String)=call(request("users/"+id.seg()+"/image").build(),4).use{it.bytes(1024*1024)}
  fun picture(path:String,limit:Int=24*1024*1024)=call(request(path).build()).use{it.bytes(limit)}
+ internal fun jiraImage(file:JSONObject,limit:Int):ByteArray {
+  require(jira)
+  val url=requireNotNull(safeJiraFile(base,file))
+  return call(Request.Builder().url(url).header("Authorization","Bearer "+token).build()).use{it.bytes(limit)}
+ }
  internal fun jiraDownload(file:JSONObject,out:OutputStream){
   require(jira)
   val url=requireNotNull(safeJiraFile(base,file))
@@ -175,7 +186,7 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
    override fun contentLength()=if(f.size>=0) f.size else -1
    override fun writeTo(sink:BufferedSink){
     val buf=ByteArray(65536)
-    val stream=if(f.copyBytes!=null)f.copyBytes.inputStream() else if(f.source==null)context.contentResolver.openInputStream(f.uri) else {
+    val stream=if(f.stored!=null||f.copyBytes!=null)f.mediaBytes(context)!!.inputStream() else if(f.source==null)context.contentResolver.openInputStream(f.uri) else {
      check(!jira)
      val res=call(request("files/"+f.source.file.seg()).header("Accept-Encoding","identity").build())
      val payload=res.body
@@ -197,12 +208,12 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
  }
 }
 data class Person(val id:String,val login:String,val name:String,val position:String="",val mail:String="",val nick:String="",val mood:Mood?=null,val zone:String="",val showActivity:Boolean=false,
- val first:String=name.takeUnless{it==login}.orEmpty(),val last:String="",val bot:Boolean=false){
+ val first:String=name.takeUnless{it==login}.orEmpty(),val last:String="",val bot:Boolean=false,val inactive:Boolean=false){
  val original get()=(first+" "+last).trim().ifBlank{login}
 }
 fun person(o:JSONObject):Person {
  val username=o.s("username")
- return Person(o.getString("id"),username,(o.s("first_name")+" "+o.s("last_name")).trim().ifBlank{username},o.s("position"),o.s("email"),o.s("nickname"),mood(o.o("props")),userZone(o.o("timezone")),!o.optBoolean("is_bot")&&o.o("props").optBoolean("show_last_active",true),o.s("first_name"),o.s("last_name"),o.optBoolean("is_bot"))
+ return Person(o.getString("id"),username,(o.s("first_name")+" "+o.s("last_name")).trim().ifBlank{username},o.s("position"),o.s("email"),o.s("nickname"),mood(o.o("props")),userZone(o.o("timezone")),!o.optBoolean("is_bot")&&o.o("props").optBoolean("show_last_active",true),o.s("first_name"),o.s("last_name"),o.optBoolean("is_bot"),o.optLong("delete_at")>0)
 }
 data class Room(val id:String,val kind:String,val name:String,val title:String,val time:Long,val peer:String,val unread:Int,val mentions:Int,val seen:Long,val muted:Boolean,val admin:Boolean,val header:String,val purpose:String,val push:String)
 fun room(c:JSONObject,m:JSONObject,me:String):Room {
@@ -257,4 +268,3 @@ fun Api.loadRooms(team:String,me:String):Pair<List<Room>,List<Folder>?> {
  val folders=runCatching{sidebar(get(url+"/categories"),me,team)}.getOrNull()
  return rooms to folders
 }
-

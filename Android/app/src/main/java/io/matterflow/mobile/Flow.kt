@@ -12,12 +12,13 @@ import org.json.*
 import java.io.*
 import java.util.UUID
 
-data class Draft(val text:String="",val files:List<Pick> = emptyList(),val reply:Post?=null,val edit:String="")
+data class Draft(val text:String="",val files:List<Pick> = emptyList(),val reply:Post?=null,val edit:String="",val pending:String="",val missing:Boolean=false)
 data class Topic(val root:Post,val unread:Int,val replies:Int)
 data class ChatState(val room:Room,val root:String="",val focus:String=""){
  // A short-lived anchor belongs to this exact screen, never to a different account.
  var anchor:String?=null
  var offset=0
+ var unreadLine=""
  var hasNewer=false
  var hasOlder=false
 }
@@ -45,6 +46,63 @@ internal fun CoroutineScope.releaseTransport(socket:WebSocket?,vararg clients:Cl
 class Flow(val app:Application) {
  private val processScope=CoroutineScope(SupervisorJob()+Dispatchers.Main.immediate)
  private val config=app.getSharedPreferences("options",0)
+ internal val compactDefault=config.getBoolean("compactBadgeDefault",!config.contains("qa2.previous")&&!app.getSharedPreferences("private",0).contains("accounts")&&!config.contains("folder.badge")).also{
+  if(!config.contains("compactBadgeDefault"))config.edit().putBoolean("compactBadgeDefault",it).apply()
+ }
+ private val legacy=config.getBoolean("qa2.previous",app.getSharedPreferences("private",0).contains("accounts")||config.contains("theme")).also{
+  if(!config.contains("qa2.previous"))config.edit().putBoolean("qa2.previous",it).apply()
+ }
+ internal var smart by mutableStateOf(Smart())
+  private set
+ internal var keepNew by mutableStateOf<String?>(null)
+ internal fun rules(next:Smart){
+  smart=next
+  config.edit().putString(option("smart2"),next.encode()).apply()
+  if(folder in next.hidden)folder="all"
+ }
+ internal var favoritePrompt by mutableStateOf<FavoriteRequest?>(null)
+ internal fun togglePin(r:Room,key:String=folder){
+  if(!savingFolder&&rooms.any{it.id==r.id})rules(smart.pin(key,r.id))
+ }
+ internal fun askFavorite(r:Room){
+  if(savingFolder||sidebarUnavailable||folders.managed(r.id))return
+  val fav=folders.favorites()?:return
+  favoritePrompt=FavoriteRequest(r,folders.location(r.id)?.id,r.id in fav.ids)
+ }
+ internal fun applyFavorite(request:FavoriteRequest){
+  if(favoritePrompt!=request)return
+  favoritePrompt=null
+  val r=request.room
+  val fav=folders.favorites()?:return
+  if(savingFolder||sidebarUnavailable||rooms.none{it.id==r.id}||folders.managed(r.id)||
+     request.source!=folders.location(r.id)?.id||request.remove!=(r.id in fav.ids)){
+   error="Список папок изменился. Откройте меню заново";return
+  }
+  val home=folders.find{it.type=="custom"&&r.id in it.ids}
+  val pinned=r.id in fav.ids
+  val slot=smart.home[r.id]
+  if(!pinned){
+   val before=if(home==null)smart.home-r.id else smart.home+(r.id to HomeSlot(home.id,smart.project(folders).first{it.id==home.id}.ids.indexOf(r.id)))
+   rules(smart.copy(home=before))
+  }
+  changeSidebar(SidebarEdit.Favorite(r,if(pinned)fav.id else home?.id,slot?.id,slot?.index?:0))
+ }
+ internal fun readFolder(rows:List<Room>){
+  val a=api?:return
+  val ids=rows.filter{it.unread>0}.distinctBy{it.id}
+  runTask{
+   for(r in ids){
+    if(a!==api)return@runTask
+    if(rooms.none{it.id==r.id&&it.time==r.time&&it.unread>0})continue
+    io{a.raw("channels/members/me/view","POST",obj("channel_id" to r.id.seg()))}
+    if(rooms.any{it.id==r.id&&it.time==r.time}){
+     clearNotice(r.id,"")
+     rooms=rooms.map{if(it.id!=r.id)it else it.copy(unread=0,mentions=0,seen=System.currentTimeMillis())}
+    }
+    delay(180)
+   }
+  }
+ }
  val appUpdates=AppUpdates(app,config,processScope)
  val store=SafeStore(app)
  private var tone by mutableIntStateOf(config.getInt("tone",0).coerceIn(0,tones.lastIndex))
@@ -73,15 +131,25 @@ class Flow(val app:Application) {
  fun enableSpelling(on:Boolean){checkWords=on;config.edit().putBoolean("spell",on).apply()}
  var motion by mutableStateOf(config.getBoolean("motion",true))
  var alerts by mutableStateOf(config.getBoolean("alerts",false))
+ internal var look by mutableStateOf(NoticeLook())
+  private set
  var noticeMode by mutableStateOf(NoticeMode.restore(config.getString("noticeMode",null)))
   private set
  var limitedPreview by mutableStateOf(false)
   private set
- private val effectiveMode get()=if(limitedPreview)NoticeMode.HIDDEN else noticeMode
+ internal val effectiveMode get()=look.effective(noticeMode,limitedPreview)
+ internal fun appearance(value:NoticeLook){
+  if(look==value)return
+  look=value
+  config.edit().putString(option("notice.look"),value.encode()).apply()
+  clearNotices()
+ }
+ private fun accountLabel()=if(sessions.size>1&&look.account&&effectiveMode.identify)
+  account?.user?.login?.take(64) else null
  fun configureNotices(mode:NoticeMode){
-  if(noticeMode==mode)return
+  if(mode==NoticeMode.INHERIT||noticeMode==mode)return
   noticeMode=mode
-  config.edit().putString("noticeMode",mode.name).apply()
+  config.edit().putString(option("notice.mode"),mode.name).apply()
   clearNotices()
  }
  var textSize by mutableIntStateOf(config.getInt("size",16))
@@ -249,7 +317,14 @@ class Flow(val app:Application) {
   private set
  private fun updateFolders(result:List<Folder>?){
   sidebarUnavailable=result==null
-  if(result!=null)folders=result
+  if(result!=null){
+   folders=result
+   val fav=result.favorites()
+   if(fav!=null&&smart.home.isNotEmpty()){
+    val valid=smart.home.filter{(id,pos)->id in fav.ids&&result.any{it.id==pos.id&&it.type=="custom"}}
+    if(valid!=smart.home)rules(smart.copy(home=valid))
+   }
+  }
  }
  var savingFolder by mutableStateOf(false)
   private set
@@ -261,7 +336,7 @@ class Flow(val app:Application) {
   if(savingFolder||account==null)return
   val f=folders.find{it.id==id}
   if(f!=null){if(f.editable&&mode!=f.mode)changeSidebar(SidebarEdit.Sort(f,mode));return}
-  if(id in listOf("all","new","dm","channels")&&mode in listOf("alpha","recent")){
+  if(id in builtIns&&mode in listOf("alpha","recent")){
    config.edit().putString(sortKey(id),mode).apply()
    localSort[id]=mode
   }
@@ -324,7 +399,27 @@ class Flow(val app:Application) {
  val key get()=chat?.let{it.room.id+"."+it.root}.orEmpty()
  val draft get()=draftMap[key]?:Draft()
  private var writeJob:Job?=null
- private val tombstones=mutableSetOf<String>()
+ private val tombstones=RecentIds(2048)
+ private val previewStamps=LruCache<String,String>(512)
+ private val pendingUsers=mutableSetOf<String>()
+ var morePeople by mutableStateOf(false)
+ private var expandPeople:(()->Unit)?=null
+ fun moreEmployees(){expandPeople?.invoke()}
+ fun trimMemory(deep:Boolean){
+  if(deep){history.evictAll();images.evictAll();glyphCache.evictAll();fileInfo.evictAll();unavailable.clear();previewStamps.evictAll()}
+  else{history.trimToSize(4);images.trimToSize(4096);glyphCache.trimToSize(1024)}
+ }
+ fun cacheSize()=images.size()+glyphCache.size()
+ var showBadges by mutableStateOf(config.getBoolean("folder.badge",true))
+ var messageBadges by mutableStateOf(config.getBoolean("folder.messages",false))
+ fun badgeStyle(show:Boolean,messages:Boolean){
+  showBadges=show;messageBadges=messages
+  config.edit().putBoolean(option("folder.badge"),show).putBoolean(option("folder.messages"),messages).apply()
+ }
+ var mobileMedia by mutableStateOf(config.getBoolean("media.metered",true))
+ fun setMobileMediaPolicy(on:Boolean){mobileMedia=on;config.edit().putBoolean("media.metered",on).apply()}
+ var metered by mutableStateOf(app.getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered)
+ val fetchMedia get()=mobileMedia||!metered
  private val history=object:LruCache<String,List<Post>>(10){}
  private var generation=0L
  private var navId=0L
@@ -342,7 +437,7 @@ class Flow(val app:Application) {
  private val probeLock=kotlinx.coroutines.sync.Mutex()
  private var nextProbe=0L
  private val denied=mutableSetOf<Direct>()
- val canProbe get()=started&&page=="chat"&&profile==null&&picture==null&&forward==null
+ val canProbe get()=started&&sharing==null&&page=="chat"&&profile==null&&picture==null&&forward==null
  fun receipt(p:Post,r:Room?=chat?.room):Receipt{
   val dm=r?.let{Direct.of(it,me)}?:return Receipt.Sent
   return receipts.status(dm,p)
@@ -416,7 +511,7 @@ class Flow(val app:Application) {
   dismissAlerts();alerts=enable;prefs()
   if(!enable){
    config.edit().remove("noticeCheckpoint").apply()
-   gap=null;syncing?.cancel();recoveryJob?.cancel();clearNotices()
+   gap=null;recovered.clear();syncing?.cancel();recoveryJob?.cancel();clearNotices()
   }
   checkPermission()
  }
@@ -445,8 +540,9 @@ class Flow(val app:Application) {
   if(previous!=null)processScope.releaseTransport(previous)
  }
  fun networkRestored(){
-  if(!background)return
-  rememberGap();disconnect();retry=2;connect()
+  metered=app.getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered
+  if(!background&&!started)return
+  recoveryRetries=0;rememberGap();disconnect();retry=2;connect()
  }
  // Only for Android restarting a sticky service. An ordinary login must not replay old chats.
  private var stickyRestart=false
@@ -471,16 +567,25 @@ class Flow(val app:Application) {
   if(live)syncNotices()
  }
  private var retry=1
+ private val deliveredMentions=android.util.LruCache<String,Boolean>(512)
  private val delivered=android.util.LruCache<String,Boolean>(512)
  private val waiting=linkedMapOf<String,Pair<Post,Boolean>>()
  private var syncing:Job?=null
  private var waitingIntent:Intent?=null
  private var pendingNotice=""
  private var pendingThread=""
+ private var pendingTarget=""
  private var nonce=""
  private val disk=Dispatchers.IO.limitedParallelism(1)
  internal var externalLink by mutableStateOf<Destination?>(null)
+ internal var sharing by mutableStateOf<SharedMaterial?>(null)
+ internal var importing by mutableStateOf(false)
  fun notice(intent:Intent){
+  if(intent.action==Intent.ACTION_SEND||intent.action==Intent.ACTION_SEND_MULTIPLE){
+   sharing=runCatching{intent.shared(app.packageName)}.getOrNull()
+   if(sharing==null)error="Не удалось получить материалы"
+   return
+  }
   if(intent.action==Intent.ACTION_VIEW&&intent.data?.scheme=="io.matterflow.mobile"){
    val attempt=interactive?:return
    if(loading||account!=null&&page!="login")return
@@ -501,9 +606,10 @@ class Flow(val app:Application) {
   if(nonce.isEmpty()||intent.getStringExtra("notice")!=nonce)return
   val id=intent.getStringExtra("room")?:return
   val thread=intent.getStringExtra("root").orEmpty()
+  val target=intent.getStringExtra("post").orEmpty()
   clearNotice(id,thread)
-  if(rooms.isEmpty()){pendingNotice=id;pendingThread=thread}
-  else rooms.find{it.id==id}?.let{open(it,thread)}
+  if(rooms.isEmpty()){pendingNotice=id;pendingThread=thread;pendingTarget=target}
+  else rooms.find{it.id==id}?.let{open(it,thread,target)}
  }
  private var fetchId=0
  var jiraHost by mutableStateOf("")
@@ -587,7 +693,16 @@ class Flow(val app:Application) {
   }
  }
  var guide by mutableStateOf(false)
- internal fun needsGuide(s:Session)=config.getInt(guideKey(s),0)<BuildConfig.VERSION_CODE
+ internal fun needsGuide(s:Session)=config.getInt(guideKey(s),0)==0||guideUpdates&&config.getInt(guideKey(s),0)<BuildConfig.VERSION_CODE
+ var guideUpdates by mutableStateOf(config.getBoolean("guide.updates",true))
+  private set
+ var technical by mutableStateOf(config.getBoolean("spell.technical",legacy))
+  private set
+ fun technicalOption(on:Boolean){technical=on;config.edit().putBoolean("spell.technical",on).apply()}
+ fun guideOption(on:Boolean){guideUpdates=on;config.edit().putBoolean("guide.updates",on).apply()}
+ var hideJira by mutableStateOf(config.getBoolean("jira.hidden",false))
+  private set
+ fun jiraVisibility(hidden:Boolean){hideJira=hidden;config.edit().putBoolean("jira.hidden",hidden).apply();if(hidden&&folder=="jira")folder="all" else if(!hidden&&board.options.linkPeople)board.sync()}
  private fun guideKey(s:Session)=s.scope+"setup.build"
  fun dismissGuide(){
   guide=false;dismissAlerts()
@@ -621,17 +736,19 @@ class Flow(val app:Application) {
  fun select(s:Session?,loaded:Pair<List<Room>,List<Folder>?>?=null){
   val same=account?.let{prior->s!=null&&prior.scope==s.scope&&prior.key==s.key&&prior.team!=s.team}==true
   val knownTeams=if(same)teams else emptyList()
+  favoritePrompt=null
   cancelAttachment()
+  flushDraft()
   if(!same)releaseCaptures((draftMap.values+savedDraft.values).flatMap{it.files})
   teamSequence++;teamChange?.cancel();teamChange=null;switchingTeam="";fetchId++
-  interactive=null;guide=false
-  flushDraft()
+  interactive=null;guide=false;importing=false
   if(account!=null)clearNotices()
-  pendingNotice="";pendingThread="";waiting.clear();delivered.evictAll();retry=1
+  recovered.clear();pendingNotice="";pendingThread="";waiting.clear();delivered.evictAll();deliveredMentions.evictAll();retry=1
   val oldScope=account?.scope
   if(oldScope!=null)config.edit().remove(oldScope+"notice").apply()
   nonce=s?.let{val name=it.scope+"notice";config.getString(name,null)?:UUID.randomUUID().toString().also{key->config.edit().putString(name,key).apply()}}.orEmpty()
   appUpdates.foreground(false)
+  pendingUsers.clear();previewStamps.evictAll();expandPeople=null;morePeople=false
   previewChecks.clear();following.clear();receipts.clear();denied.clear();pluginMissing=false;nextProbe=0
   generation++;navId++;sessionJob.cancel();sessionJob=SupervisorJob()
   disconnect()
@@ -640,6 +757,13 @@ class Flow(val app:Application) {
   board.reset();names.reset(s,scope)
   externalLink=null;tag=null;allowVideoFrame=false;allowTransfer=false;api=null;jira=null;account=s;profile=null;picture=null;playback=null;forward=null;chat=null;busyAction=false;folderEditor=null;stack.clear()
   allowTyping=true;allowActivity=false;allowMood=false;limitedPreview=false;policyReady=false;userReady=false;userPush="";gap=null;needsRooms=false;recoveryRetries=0;syncing=null
+  smart=if(s==null)Smart()else runCatching{Smart.decode(config.getString(option("smart2"),"").orEmpty())}.getOrDefault(Smart())
+  keepNew=null
+  showBadges=config.getBoolean(option("folder.badge"),config.getBoolean("folder.badge",true))
+  messageBadges=config.getBoolean(option("folder.messages"),config.getBoolean("folder.messages",false))
+  noticeMode=NoticeMode.restore(config.getString(option("notice.mode"),config.getString("noticeMode",null)))
+  look=NoticeLook.decode(config.getString(option("notice.look"),null))
+  quiet=QuietSettings(config,option("schedule."))
   restoreListOptions()
   flatDM=s?.let{config.getBoolean(it.scope+"inline",false)}?:false
   visibleIds.clear();lastActive.clear();checked.clear();wanted.clear();versions.clear()
@@ -658,6 +782,17 @@ class Flow(val app:Application) {
    account=null;alerts(false);loginSuccess=false;loginNote=loginProblem(t);return
   }
   api=a;names.accept(s.user);loadIcons()
+  if(!same)cleanGrants()
+  if(!same)runTask(true){
+   val prefix=s.scope+"draft."
+   val saved=withContext(disk){
+    val grants=app.readGrants()
+    store.ids(prefix).mapNotNull{id->
+     runCatching{id.removePrefix(prefix) to store.read(id).decodeDraft(grants,app.vault,id)}.getOrNull()
+    }
+   }
+   if(a===api)saved.forEach{(k,d)->if(k !in draftMap)draftMap[k]=d}
+  }
   guide=!Lab.testing&&needsGuide(s)
   runTask(true){
    val obj=withContext(disk){JSONObject(store.read(s.scope+"localLabels").ifBlank{"{}"})}
@@ -675,7 +810,9 @@ class Flow(val app:Application) {
     if(jiraHost.isNotEmpty())jira=Api(origin(jiraHost),prefs.s("pat"),true)
     board.restore(prefs)
 
-    hidden=io{store.read(s.scope+"hidden")}.split(',').filter{it.isNotBlank()}.toSet()
+    val hiddenKey=option("hidden")
+    val exclusions=io{store.read(hiddenKey).ifEmpty{store.read(s.scope+"hidden")}}
+    if(api===a)hidden=exclusions.split(',').filter{it.isNotBlank()}.toSet()
   }
   if(loaded==null)reloadTeams()
   runTask(true) {
@@ -723,20 +860,22 @@ class Flow(val app:Application) {
  }
  fun logout(expired:Boolean=false){
    val s=account?:return
+   sharing=null
    val next=sessions.filterNot{it.base==s.base&&it.user.id==s.user.id}
    sessions=next;select(next.firstOrNull())
    if(next.isEmpty())rememberAccounts()
    if(expired)return
-   processScope.launch(disk){store.removeScope(s.scope)}
+   processScope.launch(disk){store.removeScope(s.scope)};cleanGrants()
    processScope.launch(Dispatchers.IO){
     runCatching{Api(s.base,s.key,trustContext=if(s.embedded)app else null).use{it.raw("users/logout","POST")}}
    }
  }
  fun active(v:Boolean){
   started=v
+  if(v)metered=app.getSystemService(android.net.ConnectivityManager::class.java).isActiveNetworkMetered
   if(v&&(board.options.linkPeople||page=="jira"))board.sync()
   appUpdates.foreground(v&&api!=null)
-  if(v){checkPermission();connect();visibleIds.keys.forEach{watch(it)};chat?.let{watch(it.room.peer);posts.take(20).forEach{p->watch(p.uid)}};if(rooms.isNotEmpty()){refresh();reload()}}
+  if(v){app.getSystemService(NotificationManager::class.java).cancel(4);checkPermission();connect();if(gap!=null&&live){recoveryRetries=0;syncNotices()};visibleIds.keys.forEach{watch(it)};chat?.let{watch(it.room.peer);posts.take(20).forEach{p->watch(p.uid)}};if(rooms.isNotEmpty()){refresh();reload()}}
   else {resetTyping();flushDraft();if(!background&&!starting)disconnect()else checkpoint()}
  }
  fun runTask(quiet:Boolean=false,block:suspend ()->Unit)=scope.launch{
@@ -791,8 +930,10 @@ class Flow(val app:Application) {
     }
     if(p.id in tombstones)return
     if(ev=="post_edited"){
-     waiting.remove(p.id)
-     cards.remove(scope,p.ch,p.id)
+     val queued=waiting.remove(p.id)
+     val room=rooms.find{it.id==p.ch}
+     if(room!=null)cards.revise(scope,p,noticeText(effectiveMode,room,p,author(p),standard.table,people,look.attachments).body)
+     if(queued!=null)incoming(p,queued.second)
     }
     if(ev=="posted"&&p.uid!=me){
      val mentioned=runCatching{JSONArray(d.s("mentions")).strings().contains(me)}.getOrDefault(false)
@@ -841,7 +982,47 @@ class Flow(val app:Application) {
    "channel_updated","thread_updated","post_unread"->soon()
   }
  }
+ internal var quiet by mutableStateOf(QuietSettings(config))
+  private set
+ fun pauseAlerts(minutes:Int){quiet.pause(minutes);if(minutes>0)clearNotices()}
  private val cards=ChatNotifications(app)
+ private val actions=mutableSetOf<String>()
+ internal suspend fun notificationAction(i:Intent){
+  val tag=i.getStringExtra("tag")?:return
+  val nm=app.getSystemService(android.app.NotificationManager::class.java)
+  val id=i.getStringExtra("room")?:return
+  val root=i.getStringExtra("root").orEmpty()
+  val reply=i.getBooleanExtra("reply",false)
+  val text=if(reply)android.app.RemoteInput.getResultsFromIntent(i)?.getCharSequence("answer")?.toString()?.trim().orEmpty() else ""
+  if(!look.actions||reply&&effectiveMode!=NoticeMode.FULL)return
+  if(reply&&(text.isBlank()||text.length>16383))return
+  if(!actions.add(tag))return
+  try{
+   withTimeout(2500){while(loading||rooms.isEmpty())delay(60)}
+   val a=api?:return
+   if(!look.actions||reply&&effectiveMode!=NoticeMode.FULL)return
+   if(nonce.isEmpty()||nonce!=i.getStringExtra("nonce")||rooms.none{it.id==id}||!alerts)return
+   val at=i.getLongExtra("at",0)
+   if(nm.activeNotifications.none{it.tag==tag&&it.id==2&&it.notification.`when`==at})return
+   val t=team;val uid=me
+   val sent=io{
+    if(reply)post(JSONObject(a.raw("posts","POST",obj("channel_id" to id.seg(),"root_id" to root,"message" to text,"pending_post_id" to uid+":"+UUID.randomUUID()),5)))
+    else{
+     if(root.isBlank())a.raw("channels/members/me/view","POST",obj("channel_id" to id.seg()),5)
+     else a.raw("users/me/teams/"+t.seg()+"/threads/"+root.seg()+"/read/"+at,"PUT",deadline=5)
+     null
+    }
+   }
+   if(a!==api)return
+   if(sent!=null&&started)upsert(sent)
+   if(nm.activeNotifications.any{it.tag==tag&&it.id==2&&it.notification.`when`==at}){
+    nm.cancel(tag,2);cards.dismiss(tag)
+   }
+   if(started)soon()else syncNotices(true)
+  }catch(_:Exception){
+   if(nonce==i.getStringExtra("nonce"))app.simpleNotice("Действие не подтверждено. Проверьте переписку.",3)
+  }finally{actions.remove(tag)}
+ }
  internal fun dismissNotice(tag:String){cards.dismiss(tag)}
  private var userPush=""
  internal var policyReady by mutableStateOf(false)
@@ -859,28 +1040,45 @@ class Flow(val app:Application) {
   cards.clear(ch,root)
  }
  private fun clearNotices(){
-  cards.clearAll();waiting.clear()
+  cards.clearAll();waiting.clear();app.getSystemService(android.app.NotificationManager::class.java).cancel(4)
+ }
+ private fun deliveryFor(r:Room,root:String,at:Boolean):Delivery{
+  val relevant=mutableSetOf<String>()
+  if(smart.notify.keys.any{it.startsWith("folder.")}){
+   smart.project(folders).filterTo(mutableListOf()){it.editable&&r.id in it.ids}.forEach{relevant.add(it.id)}
+   if(!hideJira&&r.kind=="D"&&r.peer in board.links)relevant.add("jira")
+   if(r.kind=="D"&&people[r.peer]?.bot==true)relevant.add("bots")
+  }
+  val policy=noticeRule(r,userPush)
+  val governed=if(policy==r.push)r else r.copy(push=policy)
+  return smart.delivery(governed,root.isNotBlank()&&!flat(r),at,relevant,started,page=="chat"&&inCurrent(r.id,root),quiet.muted(),System.currentTimeMillis())
  }
  private fun incoming(p:Post,mentioned:Boolean,queue:Boolean=true,hint:String=""){
   val a=api?:return
+  if(quiet.muted()&&p.ch !in smart.bypass){delivered.put(p.id,true);return}
   if(!alerts||!allowed||p.id.isEmpty()||p.uid==me||p.deleted||p.id in tombstones||delivered.get(p.id)==true)return
   val r=rooms.firstOrNull{it.id==p.ch}
+  if(r!=null&&p.time>0&&p.time<=r.seen){delivered.put(p.id,true);return}
   if(r==null||!userReady||!policyReady||presence[me]==null&&queue){
    if(queue){
     if(waiting.size>=80)waiting.remove(waiting.keys.first())
-    val full=effectiveMode==NoticeMode.FULL
+    val full=effectiveMode.textVisible
     waiting[p.id]=p.copy(text=if(full)p.summary(500) else "",cards=emptyList(),files=if(full)p.files.take(2) else emptyList(),reacts=emptyMap()) to mentioned
     syncNotices()
    }
    return
   }
   delivered.put(p.id,true)
+  if(mentioned)deliveredMentions.put(p.id,true)
   val rule=noticeRule(r,userPush)
-  if(!shouldNotify(r.copy(push=rule),p,me,mentioned,presence[me]?:"unknown",started&&page=="chat"&&inCurrent(p.ch,p.root)))return
+  val decision=deliveryFor(r,p.root,mentioned)
+  if(decision==Delivery.OFF||rule=="none")return
+  val deliverAll=decision==Delivery.ALL||decision==Delivery.SILENT
+  if(!shouldNotify(r.copy(push=if(deliverAll)"all" else rule),p,me,mentioned,presence[me]?:"unknown",false))return
   if(!app.canNotify())return
   val sender=people[p.uid]?.name.orEmpty()
-  val content=noticeText(effectiveMode,r,p,sender,standard.table,people)
-  cards.add(scope,a,nonce,r,p,if(flat(r))"" else p.root,effectiveMode,sender,content,images.get("users/"+p.uid+"/image_256"),names.resolver())
+  val content=noticeText(effectiveMode,r,p,sender,standard.table,people,look.attachments)
+  cards.add(scope,a,nonce,r,p,if(flat(r))"" else p.root,effectiveMode,sender,content,images.get("users/"+p.uid+"/image_256"),names.resolver(),decision==Delivery.SILENT,look,accountLabel())
  }
  private fun setPushPrefs(user:JSONObject){
   if(user.s("id")!=me)return
@@ -939,31 +1137,48 @@ class Flow(val app:Application) {
      if(previous!=null&&gap===previous){
       val missed=fresh.first.filter{room->
        val old=previous[room.id]
-       old!=null&&canRecover(room,old.time,userPush)
-      }.sortedByDescending{it.time}.take(12)
-      for(room in missed){
+       old!=null&&noticeRule(room,userPush)!="none"&&
+        (canRecover(room,old.time,userPush)||deliveryFor(room,"",false) in setOf(Delivery.ALL,Delivery.SILENT)&&canRecover(room.copy(push="all"),old.time,userPush))
+      }.sortedWith(compareByDescending<Room>{it.mentions>0}.thenByDescending{it.kind=="D"}.thenByDescending{it.time})
+      var extraMissed=missed.size>32
+      for((index,room) in missed.take(36).withIndex()){
+       if(recovered[room.id]==room.time)continue
+       if(index>0)delay(if(index%12==0)1300 else 120)
        if(!alerts||!allowed||gap!==previous)break
        val old=previous.getValue(room.id)
-       val items=try{io{page(a.get("channels/"+room.id.seg()+"/posts?per_page=24&collapsedThreads=false&skipFetchThreads=true"))}}
+       val items=try{io{page(a.get("channels/"+room.id.seg()+"/posts?per_page="+room.unread.coerceIn(24,60)+"&collapsedThreads=false&skipFetchThreads=true"))}}
        catch(e:CancellationException){throw e}
        catch(e:Remote){if(e.status==403||e.status==404)clearNotice(room.id) else failed=true;continue}
        catch(_:Exception){failed=true;continue}
        if(gap!==previous)break
+       recovered[room.id]=room.time
        val current=rooms.find{it.id==room.id}?:continue
        if(noticeRule(current,userPush)=="none")continue
-       if(current.seen>room.seen||current.muted)continue
-       if(needsMentionSummary(room,old,userPush)&&presence[me]!="dnd"&&
-          !(started&&page=="chat"&&inCurrent(room.id,""))&&waiting.values.none{it.first.ch==room.id&&it.second}){
-        cards.mentionSummary(scope,nonce,room,effectiveMode)
+       if(current.seen>room.seen||current.muted||current.unread<=0)continue
+       val restored=recoveredPosts(room,old.time,uid,items).filter{it.id !in tombstones}
+       val ordinary=deliveryFor(current,"",false)
+       val mentionRule=deliveryFor(current,"",true)
+       // A count cannot identify the author, text or thread. Prefer the actual event when available.
+       val known=waiting.values.any{it.first.ch==room.id&&it.second}||
+        restored.any{delivered.get(it.id)==true&&deliveredMentions.get(it.id)==true}
+       val unseen=restored.filter{delivered.get(it.id)!=true}
+       val possible=unseen.filter{deliveryFor(current,it.root,true)!=Delivery.OFF}
+       if(!known&&possible.isNotEmpty()&&presence[me]!="dnd"&&app.canNotify()&&
+          needsMentionSummary(room,old,userPush,ordinary,mentionRule)&&
+          possible.any{deliveryFor(current,it.root,false)==Delivery.OFF||noticeRule(current,userPush)!="all"}){
+        val quietSummary=mentionRule==Delivery.SILENT||possible.any{deliveryFor(current,it.root,true)==Delivery.SILENT}
+        cards.mentionSummary(scope,nonce,current,effectiveMode,quietSummary,look,accountLabel())
        }
-       val restored=recoveredPosts(room,old.time,uid,items)
-       // A channel mention counter alone cannot identify which post mentioned us.
+       if(room.unread>restored.size&&restored.isNotEmpty()&&room.kind in listOf("D","G"))extraMissed=true
        for(p in restored){
         val queued=waiting.remove(p.id)
         incoming(p,queued?.second==true,false)
        }
       }
-      if(!failed&&live&&gap===previous){gap=null;checkpoint()}
+      if(!failed&&live&&gap===previous){
+       if(extraMissed&&smart.notify.values.none{it!=Delivery.DEFAULT}&&(!started||smart.foreground)&&smart.pauses.none{it.value>System.currentTimeMillis()}&&!quiet.muted()&&presence[me]!="dnd"&&app.canNotify())app.simpleNotice("Есть и другие непрочитанные сообщения. Откройте MatterFlow.",4)
+       gap=null;recovered.clear();checkpoint()
+      }
      }
     }
     drainWaiting()
@@ -974,9 +1189,10 @@ class Flow(val app:Application) {
     if(api===a&&alerts&&allowed){
      syncing=null
      if(failed){
-      if(recoveryRetries<3){
+      if(recoveryRetries<6&&(background||started)){
+       val waitMillis=1500L shl recoveryRetries++
        recoveryJob?.cancel()
-       recoveryJob=scope.launch{delay(1500L shl recoveryRetries++);syncNotices()}
+       recoveryJob=scope.launch{delay(waitMillis);if(api===a&&live)syncNotices()}
       }
      }else{
       recoveryRetries=0
@@ -987,6 +1203,7 @@ class Flow(val app:Application) {
   }
  }
  private var recoveryRetries=0
+ private val recovered=mutableMapOf<String,Long>()
  private fun revoke(id:String){
   receipts.forget(id)
   clearNotice(id)
@@ -1000,7 +1217,7 @@ class Flow(val app:Application) {
   }
   topics=topics.filterNot{it.root.ch==id};results=Found();pins=emptyList()
   val prefix=account!!.scope+"draft."+id+"."
-  runTask{io{store.removeScope(prefix)}}
+  processScope.launch(disk){store.removeScope(prefix)};cleanGrants()
  }
  fun refresh(){
   val a=api?:return;val tid=team;val uid=me
@@ -1017,7 +1234,7 @@ class Flow(val app:Application) {
     rooms.filterNot{it.id in known}.forEach{revoke(it.id)}
     rooms=pair.first;rooms.filter{it.muted||it.push=="none"}.forEach{clearNotice(it.id)};if(revision==folderVersion&&!savingFolder)updateFolders(pair.second)
     recoverSticky()
-    if(pendingNotice.isNotEmpty()){val id=pendingNotice;pendingNotice="";rooms.find{it.id==id}?.let{open(it,pendingThread)};pendingThread=""}
+    if(pendingNotice.isNotEmpty()){val id=pendingNotice;pendingNotice="";rooms.find{it.id==id}?.let{open(it,pendingThread,pendingTarget)};pendingThread="";pendingTarget=""}
     val peers=(listOf(me)+rooms.map{it.peer}).filter{it.isNotBlank()}.distinct()
     users(peers)
     watch(me)
@@ -1028,45 +1245,82 @@ class Flow(val app:Application) {
  }
  fun users(ids:List<String>){
   val a=api?:return
-  val missing=ids.distinct().filter{it.isNotBlank()&&it !in people}
-  if(missing.isNotEmpty())runTask(true){names.accept(io{a.people(missing)})}
+  val missing=ids.filter{it.isNotBlank()&&it !in people&&pendingUsers.add(it)}
+  if(missing.isNotEmpty())runTask(true){try{names.accept(io{a.people(missing)})}finally{if(a===api)pendingUsers.removeAll(missing.toSet())}}
  }
  private val permits=kotlinx.coroutines.sync.Semaphore(3)
  var followTail=true;var tailRequest by mutableIntStateOf(0)
  suspend fun loadPreview(r:Room){
   val a=api?:return
   val inline=flat(r)
-  if((latest[r.id]?.time?:0)>=r.time)return
+  val mode=eventMode
+  val stamp="${r.time}/$inline/$mode"
+  fun fresh()=previewStamps.get(r.id)==stamp||latest[r.id]?.let{it.time>=r.time&&!it.hiddenEvent(mode)&&(inline||it.root.isEmpty())}==true
+  if(fresh())return
+  // Avoid starting a request for rows that only flash by during a fling.
+  delay(110)
   permits.acquire()
   try{
-   val p=io{page(a.get("channels/"+r.id.seg()+"/posts?per_page=1&collapsedThreads="+!inline+"&skipFetchThreads=true")).firstOrNull{inline||it.root.isEmpty()}}
-   if(a===api&&inline==flat(r)&&p!=null&&p.id !in tombstones&&p.ch==r.id){
-    if((latest[r.id]?.time?:0)<=p.time)latest[r.id]=p
-    users(p.participants())
+   if(fresh()||api!==a)return
+   val p=io{
+    val route="channels/"+r.id.seg()+"/posts?collapsedThreads="+!inline+"&skipFetchThreads=true"
+    var cursor=""
+    repeat(3){n->
+     val size=if(n==0)1 else 16
+     val batch=page(a.get(route+"&per_page="+size+cursor))
+     batch.firstOrNull{it.ch==r.id&&(inline||it.root.isEmpty())&&!it.hiddenEvent(mode)}?.let{return@io it}
+     if(batch.size<size)return@io null
+     cursor="&before="+batch.last().id.seg()
+    }
+    null
+   }
+   if(a===api&&inline==flat(r)&&mode==eventMode&&rooms.any{it.id==r.id&&it.time==r.time}){
+    previewStamps.put(r.id,stamp)
+    if(p!=null){
+     if((latest[r.id]?.time?:0)<=p.time||latest[r.id]?.hiddenEvent(mode)==true)latest[r.id]=if(p.id in tombstones)p.tombstone()else p
+     users(p.participants())
+    }
    }
   }catch(e:CancellationException){throw e}catch(_:Exception){}finally{permits.release()}
  }
  fun open(r:Room,root:String="",target:String="",push:Boolean=false,restore:ChatState?=null){
   if(flat(r)&&root.isNotBlank()){open(r,target=target.ifBlank{root});return}
   val old=chat
+  if(folder=="new"&&r.unread>0)keepNew=r.id
   if(old!=null)history.put(key,posts)
   flushDraft()
-  if(push&&old!=null){old.hasNewer=newer;old.hasOlder=more;stack.add(old)} else if(!push)stack.clear()
+  if(push&&old!=null){old.unreadLine=divider;old.hasNewer=newer;old.hasOlder=more;stack.add(old)} else if(!push)stack.clear()
   navId++;lookup?.cancel();feed?.cancel()
   followTail=true;chat=restore?:ChatState(r,root,target)
   page="chat";profile=null;picture=null;resetTyping();jump=target;divider="";more=false;newer=false;searching=false
   if(tab!=2)results=Found();pins=emptyList();members=emptyList();admins=emptySet();memberCount=-1
   posts=history.get(key).orEmpty().filter{it.id !in tombstones||it.deleted}
   val k=key;val scopeId=account!!.scope+"draft."+k
-  if(k !in draftMap)runTask{val text=io{store.read(scopeId)};if(k !in draftMap&&text.isNotBlank())draftMap[k]=Draft(text)}
-  if(restore!=null&&restore.anchor!=null&&posts.any{it.id==restore.anchor}){
-   more=restore.hasOlder;newer=restore.hasNewer;feedBusy=false;followTail=false
+  runTask{
+   val current=draftMap[k]?:loadDraft(scopeId)
+   if(key!=k)return@runTask
+   if(k !in draftMap&&current!=Draft())draftMap[k]=current
+   if(draft.missing)error="Некоторые файлы нужно прикрепить повторно"
+   val id=draft.pending.takeIf{it.isNotBlank()}?:return@runTask
+   val a=api?:return@runTask
+   val original=posts.find{it.id==id}?:io{post(a.get("posts/"+id.seg()))}
+   val latest=draftMap[k]?:return@runTask
+   if(latest.pending==id&&original.ch==r.id&&original.id==id){
+    draftMap[k]=latest.copy(pending="",reply=original.takeUnless{it.deleted||id in tombstones})
+    persist(k)
+   }
+  }
+  // A null anchor denotes the live end. Replaying the original unread jump would lose that position.
+  if(restore!=null&&posts.isNotEmpty()&&(restore.anchor==null||posts.any{it.id==restore.anchor})){
+   divider=restore.unreadLine.takeIf{line->posts.any{it.id==line}}.orEmpty()
+   more=restore.hasOlder;newer=restore.hasNewer;feedBusy=false;followTail=restore.anchor==null
    if(!newer)reload()
-  }else reload(true)
+  }else if(restore!=null&&restore.anchor==null)reload(tail=true) else reload(true)
  }
  fun previousRows(s:ChatState)=history.get(s.room.id+"."+s.root).orEmpty()
  fun previousText(s:ChatState)=draftMap[s.room.id+"."+s.root]?.text.orEmpty()
  fun backHome(){
+  keepNew=null
   flushDraft();navId++;feed?.cancel();lookup?.cancel();resetTyping();searching=false;feedBusy=false
   if(chat!=null)history.put(key,posts)
   stack.clear();chat=null;page="home";posts=emptyList();jump="";divider=""
@@ -1137,18 +1391,18 @@ class Flow(val app:Application) {
     posts=if(initial||tail||tid.isNotEmpty())visible else merge(posts,visible)
     if(tail){jump="";tailRequest++}
     for(p in fetched)if(p.follows!=null)following[p.root.ifEmpty{p.id}]=p.follows
-    users(posts.flatMap{it.participants()})
+    users(visible.flatMap{it.participants()})
     if(initial&&tid.isEmpty()&&state.room.unread>0&&state.focus.isEmpty()){
-     divider=posts.lastOrNull{it.time>state.room.seen&&it.uid!=me&&!it.deleted}?.id.orEmpty()
-     if(posts.indexOfFirst{it.id==divider}>4)jump=divider
+     divider=posts.lastOrNull{it.time>state.room.seen&&it.uid!=me&&!it.deleted&&!it.hiddenEvent(eventMode)}?.id.orEmpty()
+     if(divider.isNotBlank())jump=divider
     }
-    if(tid.isEmpty()&&posts.isNotEmpty()&&(latest[id]?.time?:0)<=posts.first().time)latest[id]=posts.first()
+    if(tid.isEmpty()&&!older&&!newer)posts.firstOrNull{!it.hiddenEvent(eventMode)}?.let{if((latest[id]?.time?:0)<=it.time)latest[id]=it}
    }catch(e:Remote){if(e.status==403)revoke(id);throw e}
    finally{if(epoch==navId)feedBusy=false}
   }
  }
  fun read(r:Room,thread:String="",automatic:Boolean=false){
-  if(automatic&&(!started||newer||jump.isNotBlank()))return
+  if(automatic&&(!started||newer||feedBusy||sharing!=null||jump.isNotBlank()))return
   val a=api?:return;val t=team;val stamp=rooms.find{it.id==r.id}?.time
   runTask{
    io{if(thread.isNotBlank())a.raw("users/me/teams/"+t.seg()+"/threads/"+thread.seg()+"/read/"+System.currentTimeMillis(),"PUT")
@@ -1242,9 +1496,10 @@ class Flow(val app:Application) {
   }
  }
  fun command(){
+  if(draft.missing){error="Проверьте недоступные вложения";return}
   val state=chat?:return;val a=api?:return;val old=draft;val k=key;val t=team
   val scopeId=account!!.scope+"draft."+k
-  if(sending||old.files.isNotEmpty()||old.reply!=null||old.edit.isNotEmpty()||!old.text.startsWith('/'))return
+  if(sending||old.pending.isNotEmpty()||old.files.isNotEmpty()||old.reply!=null||old.edit.isNotEmpty()||!old.text.startsWith('/'))return
   sending=true
   runTask{
    try{
@@ -1257,24 +1512,83 @@ class Flow(val app:Application) {
  fun editDraft(d:Draft,typed:Boolean=false){
   val state=chat?:return
   if(d.files!==draft.files)releaseCaptures(draft.files.filter{old->d.files.none{it.uri==old.uri&&it.copyBytes==null}})
+  val updateFiles=d.files!==draft.files||d.missing!=draft.missing
   draftMap[key]=d
+  if(updateFiles){writeJob?.cancel();flushDraft()}
   if(typed&&d.text.isNotBlank()&&started&&live&&allowTyping&&page=="chat"&&
      outboundTyping.send(state.room.id,state.root,android.os.SystemClock.elapsedRealtime())){
    ws?.send(obj("action" to "user_typing","seq" to 10,"data" to obj("channel_id" to state.room.id,"parent_id" to state.root)).toString())
   }
-  writeJob?.cancel();writeJob=scope.launch{delay(500);flushDraft()}
+  if(!updateFiles){writeJob?.cancel();writeJob=scope.launch{delay(500);flushDraft()}}
  }
- private fun flushDraft(){
+ private suspend fun loadDraft(id:String)=withContext(disk){store.read(id).let{if(it.isEmpty())Draft()else it.decodeDraft(app.readGrants(),app.vault,id)}}
+ private fun flushDraft()=persist(key)
+ private fun persist(k:String){
   val s=account?:return
-  val d=draftMap[key]?:return
+  val d=savedDraft[k]?:draftMap[k]?:return
   if(d.edit.isNotEmpty())return
-  val id=s.scope+"draft."+key
-  processScope.launch(disk){store.write(id,d.text)}
+  val id=s.scope+"draft."+k
+  processScope.launch(disk){
+   try{
+    val grants=if(d.files.isEmpty())emptySet() else app.readGrants()
+    val staged=d.stage(app,store,id,grants)
+    store.write(id,staged.encodeDraft(grants))
+    if(staged.files.size<d.files.size)withContext(Dispatchers.Main){
+     if(account?.scope==s.scope&&key==k&&draft.files===d.files&&warnedFiles!=d.files.map{it.vaultId}){
+      warnedFiles=d.files.map{it.vaultId}
+      error="Временный файл может не сохраниться после перезапуска. Выберите его через «Файлы»."
+     }
+    }
+   }catch(_:Exception){withContext(Dispatchers.Main){if(account?.scope==s.scope)error="Не удалось сохранить черновик на устройстве"}}
+  }
+ }
+ private var warnedFiles=emptyList<String>()
+ private var cleanup:Job?=null
+ private fun cleanGrants(){
+  cleanup?.cancel()
+  cleanup=processScope.launch(disk){
+   delay(2500)
+   val unused=app.readGrants().toMutableSet()
+   val orphan=app.vault.listFiles().orEmpty().toMutableSet()
+   if(unused.isEmpty()&&orphan.isEmpty())return@launch
+   // A document can be attached in several accounts. Keep grants on any read error.
+   val all=unused.toSet()
+   for(id in store.ids("").filter{it.contains("_draft.")}){
+    ensureActive()
+    val d=runCatching{store.read(id).decodeDraft(all,app.vault,id)}.getOrNull()?:return@launch
+    d.files.forEach{unused.remove(it.uri);it.stored?.let(orphan::remove)}
+   }
+   orphan.forEach{it.delete()}
+   for(uri in unused)runCatching{app.contentResolver.releasePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}
+ }
+ }
+ internal fun importShared(r:Room,data:SharedMaterial){
+  if(importing||sending||sharing!==data)return
+  val s=account?:return
+  if(data.items.size>maxFiles){error="Лимит вложений · "+maxFiles;return}
+  importing=true
+  runTask{
+   try{
+    val k=r.id+"."
+    val initial=draftMap[k]?:loadDraft(s.scope+"draft."+k)
+    val picks=io{data.items.map{app.pickDocument(it)}}
+    if(sharing!==data||account!==s||rooms.none{it.id==r.id}||sending)return@runTask
+    val current=draftMap[k]?:initial
+    if(current.edit.isNotEmpty()){error="Сначала завершите редактирование";return@runTask}
+    if(picks.size+current.files.size>maxFiles||picks.any{it.size>maxFile}||picks.isNotEmpty()&&maxFile<=0)throw Limit()
+    val text=listOf(current.text,data.text).filter{it.isNotEmpty()}.joinToString("\n")
+    sharing=null;forward=null;playback=null
+    open(r)
+    editDraft(current.copy(text=text,files=current.files+picks))
+    flushDraft()
+   }finally{importing=false}
+  }
  }
  fun copyFits(pick:Pick,size:Int)=(draftMap.values+savedDraft.values).sumOf{d->d.files.sumOf{if(it===pick)0L else it.copyBytes?.size?.toLong()?:0L}}+size<=24L*1024*1024
  private var pendingAttachment:PendingAttachment?=null
  private val captures=mutableMapOf<Uri,File>()
  private fun releaseCaptures(files:List<Pick>){
+  if(files.any{it.source==null})cleanGrants()
   if(captures.isEmpty())return
   files.mapNotNull{captures.remove(it.uri)}.forEach{file->processScope.launch(disk){file.delete()}}
  }
@@ -1302,33 +1616,29 @@ class Flow(val app:Application) {
     if(chosen.size+draft.files.size>maxFiles)throw Limit()
     val items=io{
      if(kind==AttachmentKind.CAMERA)listOf(req.photo(limit))
-     else chosen.map{uri->
-      require(uri.scheme=="content"&&uri.authority!=app.packageName+".capture")
-      val resolver=app.contentResolver
-      resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE),null,null,null)?.use{c->
-       check(c.moveToFirst())
-       val size=if(c.isNull(1))-1L else c.getLong(1)
-       Pick(uri,c.getString(0)?:"Файл",size,resolver.getType(uri)?:"application/octet-stream")
-      }?:throw IOException()
-     }
+     else chosen.map{uri->app.pickDocument(uri)}
     }
     if(req!==pendingAttachment||key!=req.key||sending||draft.edit.isNotEmpty())return@runTask
     if(items.size+draft.files.size>maxFiles||items.any{it.size>maxFile})throw Limit()
     if(req.capture!=null)captures[items.single().uri]=req.capture
-    draftMap[key]=draft.copy(files=draft.files+items)
+    if(!captured)withContext(disk){chosen.forEach{uri->runCatching{app.contentResolver.takePersistableUriPermission(uri,Intent.FLAG_GRANT_READ_URI_PERMISSION)}}}
+    if(req!==pendingAttachment||key!=req.key||sending||draft.edit.isNotEmpty()){cleanGrants();return@runTask}
+    editDraft(draft.copy(files=draft.files+items))
     pendingAttachment=null
    }finally{if(req===pendingAttachment)cancelAttachment()}
   }
  }
  fun send(scheduled:Long=0){
+  if(draft.missing){error="Проверьте недоступные вложения";return}
   val state=chat?:return;val a=api?:return;val d=draft;val k=key;val ch=state.room.id;val uid=me
+  if(d.pending.isNotBlank()){error="Откройте чат повторно или отмените ответ";return}
   if(sending||d.text.isBlank()&&d.files.isEmpty())return
   if(d.files.any{it.source!=null&&(!allowTransfer||it.source.post in tombstones||rooms.none{r->r.id==it.source.channel})}){error="Исходный файл недоступен";return}
   val reply=d.reply
   val link=if(reply!=null)permalink(reply) else ""
   val line=if(reply==null)"" else "> [Ответ "+(people[reply.uid]?.login?:"").replace("]","")+"]("+link+") "+preview(reply,people).take(100)+"\n\n"
   val txt=line+d.text
-  val storage=account!!.scope+"draft."+k
+  if(d.files.size>maxFiles||d.files.any{it.size>maxFile}){error="Проверьте ограничения вложений";return}
   sending=true
   runTask {
    try{
@@ -1352,7 +1662,7 @@ class Flow(val app:Application) {
      }
     }
     if(p!=null){upsert(p);if(key==k&&newer)reload(tail=true)} else error="Отправка запланирована"
-    if(draftMap[k]==d){releaseCaptures(d.files);draftMap[k]=savedDraft.remove(k)?:Draft();val remain=draftMap[k]!!.text;withContext(disk){store.write(storage,remain)}}
+    if(draftMap[k]==d){releaseCaptures(d.files);draftMap[k]=savedDraft.remove(k)?:Draft();persist(k)}
     soon()
    }catch(e:IOException){error=if(e is Remote||e is Limit)problem(e)else "Отправка не подтверждена. Проверьте чат перед повтором."}
    finally{if(api===a){sending=false;progress=-1}}
@@ -1360,16 +1670,16 @@ class Flow(val app:Application) {
  }
  fun permalink(p:Post)=account!!.base+"/"+(teams.find{it.id==team}?.slug?:team)+"/pl/"+p.id
  internal fun localDrafts()=draftMap.mapNotNull{(key,d)->
-  if(d.edit.isNotEmpty()||d.text.isBlank()&&d.files.isEmpty())null else Working(key.substringBefore('.'),key.substringAfter('.'),d.text,d.files.size,0,true)
+  if(rooms.none{it.id==key.substringBefore('.')}||d.edit.isNotEmpty()||d.text.isBlank()&&d.files.isEmpty()&&d.reply==null&&d.pending.isEmpty())null else Working(key.substringBefore('.'),key.substringAfter('.'),d.text,d.files.size,0,true)
  }
  internal fun importText(item:Working){
   val r=rooms.firstOrNull{it.id==item.room}?:return
   open(r,item.root)
   val k=key;val id=account!!.scope+"draft."+k
   runTask{
-   val text=io{store.read(id)}
+   val text=loadDraft(id)
    if(key!=k||rooms.none{it.id==item.room})return@runTask
-   val d=draftMap[k]?:Draft(text)
+   val d=draftMap[k]?:text
    if(d.edit.isNotBlank()){error="Сначала завершите редактирование";return@runTask}
    if(item.text.isNotBlank()&&d.text!=item.text)editDraft(d.copy(text=if(d.text.isBlank())item.text else d.text+"\n"+item.text))
   }
@@ -1381,8 +1691,8 @@ class Flow(val app:Application) {
   forward=null;open(r)
   val k=key;val id=account!!.scope+"draft."+k
   runTask{
-   val previous=io{store.read(id)}
-   val d=draftMap[k]?:Draft(previous)
+   val previous=loadDraft(id)
+   val d=draftMap[k]?:previous
    if(p.id in tombstones||rooms.none{it.id==p.ch}||rooms.none{it.id==r.id})return@runTask
    if(d.edit.isNotEmpty()){error="Сначала завершите редактирование";return@runTask}
    if(files){
@@ -1390,7 +1700,7 @@ class Flow(val app:Application) {
     if(add.size+d.files.size>maxFiles)throw Limit()
     draftMap[k]=d.copy(files=d.files+add)
    }else draftMap[k]=d.copy(text=d.text+(if(d.text.isBlank())"" else "\n")+permalink(p)+"\n")
-   if(k==key)flushDraft()
+   persist(k)
   }
  }
  fun locate(p:Post){
@@ -1412,21 +1722,36 @@ class Flow(val app:Application) {
   for(map in listOf(draftMap,savedDraft)){
    map.toMap().forEach{(k,d)->
     val retained=d.files.filterNot{it.source?.let(match)==true}
-    if(retained.size!=d.files.size)map[k]=d.copy(files=retained)
+    if(retained.size!=d.files.size){map[k]=d.copy(files=retained);persist(k)}
    }
   }
  }
  private fun erase(p:Post){
   discardSources{it.post==p.id}
   if(posts.any{it.id==p.id&&it.files.any{file->file.id==playback?.id}})playback=null
-  receipts.forget(p.ch,p.id);tombstones.add(p.id);history.evictAll();images.evictAll();fileInfo.evictAll()
+  receipts.forget(p.ch,p.id);tombstones.add(p.id)
+  val files=p.files.mapTo(hashSetOf()){it.id}
+  fun collect(list:List<Post>)=list.firstOrNull{it.id==p.id}?.files?.forEach{files.add(it.id)}
+  collect(posts);collect(pins);collect(results.posts);latest[p.ch]?.takeIf{it.id==p.id}?.files?.forEach{files.add(it.id)}
+  for((k,list) in history.snapshot())if(k.startsWith(p.ch+".")&&list.any{it.id==p.id}){
+   collect(list);history.put(k,list.map{if(it.id==p.id)it.tombstone()else it})
+  }
+  files.forEach{fileInfo.remove(it)}
+  fun affected(k:String)=files.any{k=="video-poster/$it"||k.startsWith("files/$it/")||k.startsWith("files/${it}_")}
+  images.snapshot().keys.filter(::affected).forEach{images.remove(it)}
+  unavailable.keys.removeAll(::affected)
+  if(playback?.id in files)playback=null
+  if(picture?.first?.removePrefix("files/") in files)picture=null
   posts=posts.map{if(it.id==p.id)it.tombstone()else it}
   if(latest[p.ch]?.id==p.id)latest[p.ch]=p.tombstone()
   if(picture!=null&&p.files.any{"files/"+it.id==picture?.first})picture=null
   pins=pins.filterNot{it.id==p.id};results=results.copy(posts=results.posts.filterNot{it.id==p.id})
   topics=topics.filterNot{it.root.id==p.id}
   if(forward?.id==p.id)forward=null
-  draftMap.toMap().forEach{(k,v)->if(v.edit==p.id)draftMap[k]=Draft() else if(v.reply?.id==p.id)draftMap[k]=v.copy(reply=null)}
+  for(map in listOf(savedDraft,draftMap))map.toMap().forEach{(k,v)->
+   if(v.edit==p.id){draftMap[k]=savedDraft.remove(k)?:Draft();persist(k)}
+   else if(v.reply?.id==p.id||v.pending==p.id){map[k]=v.copy(reply=null,pending="");persist(k)}
+  }
  }
  fun delete(p:Post)=runTask{val a=api!!;io{a.raw("posts/"+p.id.seg(),"DELETE")};erase(p);soon()}
  fun pin(p:Post)=runTask{val a=api!!;io{a.raw("posts/"+p.id.seg()+if(p.pinned)"/unpin" else "/pin","POST")};reload()}
@@ -1469,11 +1794,12 @@ class Flow(val app:Application) {
    }finally{if(seq==collectionSeq)collectionBusy=false}
   }
  }
- fun search(q:String,invite:Boolean=false,inside:Room?=null,peopleOnly:Boolean=false){
+ fun search(q:String,invite:Boolean=false,inside:Room?=null,peopleOnly:Boolean=false,limit:Int=30){
+  expandPeople=null;morePeople=false
   lookup?.cancel();results=Found();searching=false
   val term=q.trim().trimStart('@');if(term.isBlank())return
   val a=api?:return;val t=team;val ch=chat?.room?.id
-  if(inside==null&&!invite)results=Found(users=people.values.filter{it.id!=me&&names.policy.matches(it,term)}.take(30))
+  if(inside==null&&!invite)results=Found(users=people.values.filter{it.id!=me&&!it.inactive&&names.policy.matches(it,term)}.take(limit))
   searching=true
   lookup=runTask{
    try{
@@ -1484,16 +1810,22 @@ class Flow(val app:Application) {
      results=Found(posts=hits.filter{it.ch==inside.id&&it.id !in tombstones})
      users(results.posts.flatMap{it.participants()});return@runTask
     }
-    val queries=if(names.policy.translate&&term.any{it in 'А'..'я'||it in "Ёё"})nameQueries(term) else listOf(term)
+    val queries=nameQueries(term)
+    var partial=false
     for((i,query) in queries.withIndex()){
      val ids=try{io{
-      val body=obj("term" to query,"team_id" to t,"limit" to 30,"allow_inactive" to false)
+      val body=obj("term" to query,"team_id" to t,"limit" to limit,"allow_inactive" to false)
       if(invite)body.put("not_in_channel_id",ch)
       JSONArray(a.raw("users/search","POST",body)).rows().filter{it.optLong("delete_at")==0L}.map(::person)
-     }}catch(e:CancellationException){throw e}catch(e:Exception){if(i==0)throw e else break}
+     }}catch(e:CancellationException){throw e}catch(e:Exception){if(i==0&&queries.size==1)throw e else continue}
      names.accept(ids)
-     results=Found(users=(results.users+ids).filter{it.id!=me}.distinctBy{it.id}.take(30))
-     if(ids.isNotEmpty()||results.users.size>=30)break
+     val merged=(results.users+ids).filter{it.id!=me&&!it.inactive}.distinctBy{it.id}
+     results=Found(users=merged.take(limit))
+     partial=partial||ids.size>=limit||merged.size>limit
+     if(merged.size>=limit&&i<queries.lastIndex){partial=true;break}
+    }
+    if(partial&&limit<100){
+     morePeople=true;expandPeople={search(q,invite,inside,peopleOnly,(limit*2).coerceAtMost(100))}
     }
     if(!invite&&!peopleOnly){
      val hits=io{page(a.post("teams/"+t.seg()+"/posts/search",obj("terms" to term,"is_or_search" to false)))}
@@ -1505,7 +1837,7 @@ class Flow(val app:Application) {
   }
  }
  private val savedDraft=mutableMapOf<String,Draft>()
- fun beginEdit(p:Post){if(draft.edit.isEmpty())savedDraft[key]=draft;draftMap[key]=Draft(text=p.text,edit=p.id)}
+ fun beginEdit(p:Post){if(draft.edit.isEmpty()){flushDraft();savedDraft[key]=draft};draftMap[key]=Draft(text=p.text,edit=p.id)}
  fun cancelEdit(){draftMap[key]=savedDraft.remove(key)?:Draft()}
  fun navigateLink(ctx:Context,url:String){
   val dest=account?.let{destination(it.base,url)}
@@ -1585,6 +1917,8 @@ class Flow(val app:Application) {
  fun moveRoom(r:Room,target:Folder?){
   if(folders.managed(r.id)||rooms.none{it.id==r.id})return
   val from=folders.location(r.id)?.id
+  if(target?.type=="favorites"&&r.id !in target.ids){askFavorite(r);return}
+  if(target==null&&from==folders.favorites()?.id&&from!=null){askFavorite(r);return}
   if(from!=target?.id)changeSidebar(SidebarEdit.Move(r,from,target?.id))
  }
  fun createFolder(r:Room,name:String){
@@ -1667,7 +2001,7 @@ class Flow(val app:Application) {
  var hideEmpty by mutableStateOf(false)
  var eventMode by mutableIntStateOf(0)
  private fun restoreListOptions(){
-  compactRows=config.getBoolean(option("compact"),false)
+  compactRows=config.getBoolean(option("compact"),!legacy)
   showAvatars=config.getBoolean(option("avatars"),true)
   hideFiled=config.getBoolean(option("filed"),false)
   hideEmpty=config.getBoolean(option("empty"),false)
@@ -1777,7 +2111,7 @@ class Flow(val app:Application) {
  }
  fun hide(r:Room){
   hidden=if(r.id in hidden)hidden-r.id else hidden+r.id
-  val k=account!!.scope+"hidden";val value=hidden.joinToString(",");runTask{io{store.write(k,value)}}
+  val k=option("hidden");val value=hidden.joinToString(",").ifEmpty{","};runTask{io{store.write(k,value)}}
  }
  private var savingFiles by mutableIntStateOf(0)
  internal suspend fun saveAttachment(action:()->Unit){
@@ -1837,4 +2171,3 @@ class Flow(val app:Application) {
  fun tickets(){if(jira!=null){page="jira";board.sync()}}
  fun ticket(id:String)=board.open(id)
 }
-

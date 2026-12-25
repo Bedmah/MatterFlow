@@ -98,7 +98,7 @@ internal fun remoteDrafts(rows:List<JSONObject>)=rows.mapNotNull{it->
  var message by remember(a){mutableStateOf("")}
  var selected by remember(a){mutableStateOf<Working?>(null)}
  val rooms=v.rooms
- val local=remember(a,rooms){v.localDrafts()}
+ val local=v.localDrafts()
  LaunchedEffect(a,team){
   try{
    remote=withContext(Dispatchers.IO){remoteDrafts(a.array("users/me/teams/"+team.seg()+"/drafts"))}
@@ -107,7 +107,7 @@ internal fun remoteDrafts(rows:List<JSONObject>)=rows.mapNotNull{it->
  Column{
   Bar("Черновики",v::back)
   LazyColumn{
-   for((title,entries) in listOf("Открытые на телефоне" to local,"Mattermost" to remote)){
+   for((title,entries) in listOf("На этом устройстве" to local,"Mattermost" to remote)){
     item{Section(title)}
     if(entries==null)item{if(message.isEmpty())LinearProgressIndicator(M.fillMaxWidth())else Text(message,M.padding(16.dp),color=sub)}
     else{
