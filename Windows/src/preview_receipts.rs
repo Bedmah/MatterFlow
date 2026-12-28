@@ -43,7 +43,7 @@ impl Controller {
             )
             && !self.running("receipt-dm");
         let mut next = None;
-        let wall = jiff::Timestamp::now().as_millisecond();
+        // All visible outstanding DM previews have the same freshness target.
         let choice = rows
             .iter()
             .filter_map(|&i| {
@@ -62,11 +62,7 @@ impl Controller {
                     .get(&ch.id)
                     .filter(|(id, _)| id == &p.id)
                     .map(|(_, t)| *t);
-                let delay = match wall.saturating_sub(p.create_at) {
-                    ..=600_000 => 25,
-                    600_001..=86_400_000 => 90,
-                    _ => 900,
-                };
+                let delay = 10;
                 let standard = b.progress.cache.get(&ch.id).is_none_or(|d| {
                     !matches!(d.gate.support, Support::Denied)
                         && d.gate.ready()
@@ -96,7 +92,7 @@ impl Controller {
             .min_by_key(|(previous, _, _, p, _)| (*previous, std::cmp::Reverse(p.create_at)));
         let Some((_, ch, who, p, standard)) = choice else {
             // Short scan cooldown also covers many identical frames while typing.
-            self.receipts.sidebar.next = Some(now + Duration::from_secs(2));
+            self.receipts.sidebar.next = Some(next.map_or(now + Duration::from_millis(500), |t| t.min(now + Duration::from_millis(500))));
             if let Some(t) = next {
                 self.ctx
                     .request_repaint_after(t.saturating_duration_since(now))
@@ -122,7 +118,9 @@ impl Controller {
             .checked
             .retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(1800));
         b.sidebar.checked.insert(id.clone(), (post.clone(), now));
-        let delay = Duration::from_secs(5);
+        // Spread requests across the interval. One active job per account,
+        // never start a burst when a folder full of old chats is shown.
+        let delay = Duration::from_millis((10_000 / rows.len().max(1) as u64).clamp(750, 2000));
         b.sidebar.next = Some(now + delay);
         self.ctx.request_repaint_after(delay);
         if probe.is_none() && !plugin {

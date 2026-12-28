@@ -135,7 +135,7 @@ impl Controller {
                 let mut threads = Ok(());
                 if result.is_ok() {
                     for (root, at) in &item.threads {
-                        threads = a.read_thread(&item.team, root, *at).await;
+                        threads = a.read_thread(&item.team, root, actions::thread_cursor(*at, false)).await;
                         if threads.is_err() {
                             break;
                         }

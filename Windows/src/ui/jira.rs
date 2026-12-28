@@ -946,6 +946,11 @@ impl Manager {
                 t("Связывать заявки с сотрудниками", "Link issues to people"),
             );
             fields_ui(ui, d, l);
+        if d.cfg.links != c.links || d.cfg.field != c.field || d.cfg.projects != c.projects
+            || d.cfg.custom_users != c.custom_users || d.cfg.custom_reporter != c.custom_reporter || d.cfg.map != c.map {
+            ui.label(small(t("Нажмите «Сохранить» выше. После синхронизации кнопка Jira появится в чатах совпавших пользователей.",
+                "Select Save above. After sync the Jira button appears in chats with matching users.")));
+        }
             ui.collapsing(
                 format!(
                     "{}  ·  {}",

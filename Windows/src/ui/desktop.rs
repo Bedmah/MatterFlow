@@ -647,6 +647,7 @@ impl Desktop {
                 || dock.controller(s, *p).is_none_or(|v| {
                     v.paused
                         || v.serial_session != *rev
+                    || dock.cfg.signals.thread_quiet(&v.chat.dm_scope, &a.root)
                         || v.api.is_none()
                         || v.chat.retired_alerts.iter().any(|(channel, post)| {
                             channel == &a.channel && post.as_ref().is_none_or(|q| q == id)
@@ -975,6 +976,7 @@ impl Desktop {
             if let Some(v) = dock.controller_mut(s, p) {
                 let rules=&v.chat.signals;
                 for (_, id, mut payload) in v.chat.extra.alerts.drain(..) {
+                    if rules.thread_quiet(&v.chat.dm_scope, &payload.root) {continue}
                     let local=rules.get(&v.chat.dm_scope,&payload.channel);
                     let delivery=rules.delivery(payload.event,payload.explicit,&local,scheduled,alerts::now());
                     if delivery==0||!allow||v.paused{continue}
@@ -1016,7 +1018,7 @@ impl Desktop {
                     Target::Web(p,..)=>!scheduled&&dock.webs.get(p).is_some_and(|w|w.allow_notifications),
  Target::Jira(id,..) => !scheduled&&!dock.cfg.mute_jira&&dock.cfg.signals.rules[alerts::JIRA]>0&&dock.jira.valid(*id),
                     Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
-                        v.serial_session == *rev && dock.notify(*p) && v.chat.signals.delivery(a.event,a.explicit,&v.chat.policy(&a.channel),scheduled,alerts::now())>0 && (v.chat.signals.active||!v.foreground||v.chat.current!=a.channel||v.chat.parked_chat||a.reply) && v.chat.extra.presence.get(&v.chat.me.id).is_none_or(|v|v!="dnd")
+                        v.serial_session == *rev && !v.chat.signals.thread_quiet(&v.chat.dm_scope, &a.root) && dock.notify(*p) && v.chat.signals.delivery(a.event,a.explicit,&v.chat.policy(&a.channel),scheduled,alerts::now())>0 && (v.chat.signals.active||!v.foreground||v.chat.current!=a.channel||v.chat.parked_chat||a.reply) && v.chat.extra.presence.get(&v.chat.me.id).is_none_or(|v|v!="dnd")
                         && v.chat.members.get(&a.channel).is_none_or(|m| {
                                 m.last_viewed_at < a.at
                                     && m.notify_props["mark_unread"] != "mention"
@@ -1713,7 +1715,7 @@ mod tests {
  #[test]
  fn privacy_is_independent_of_active_feed() {
         let mut c = crate::controller::Chat::default();
-        let payload = crate::controller::Alert { event:0,explicit:false,audible:true,
+        let payload = crate::controller::Alert { root:String::new(),event:0,explicit:false,audible:true,
             channel: "test".into(),
             at: 1,
             body: "**Сборка** готова".into(),
@@ -1781,7 +1783,7 @@ mod tests {
                 Page::Native(1),
                 23,
                 "post".into(),
-                crate::controller::Alert { event:0,explicit:false,audible:true,
+                crate::controller::Alert { root:String::new(),event:0,explicit:false,audible:true,
                     channel: "g".into(),
                     at: 1,
                     body: "Пример".into(),

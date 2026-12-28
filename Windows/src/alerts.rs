@@ -255,6 +255,7 @@ pub struct Config {
     pub end: u16,
     pub exceptions: u8,
     pub chats: HashMap<String, HashMap<String, Override>>,
+    pub quiet_threads: HashMap<String, HashSet<String>>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -289,10 +290,20 @@ impl Default for Config {
             end: 480,
             exceptions: 0,
             chats: Default::default(),
+            quiet_threads: Default::default(),
         }
     }
 }
 impl Config {
+    pub fn thread_quiet(&self, scope: &str, root: &str) -> bool {
+        !root.is_empty() && self.quiet_threads.get(scope).is_some_and(|s| s.contains(root))
+    }
+    pub fn toggle_thread(&mut self, scope: &str, root: &str) {
+        if scope.is_empty() || root.is_empty() { return; }
+        let set = self.quiet_threads.entry(scope.into()).or_default();
+        if !set.remove(root) { set.insert(root.into()); }
+        if set.is_empty() { self.quiet_threads.remove(scope); }
+    }
     pub fn get(&self, scope: &str, ch: &str) -> Override {
         self.chats
             .get(scope)

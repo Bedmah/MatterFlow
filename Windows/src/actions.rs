@@ -60,6 +60,8 @@ pub struct Extra {
     pub files: Vec<FileInfo>,
     pub tracked: Vec<Thread>,
     pub older_unread: Vec<Thread>,
+    pending_thread_reads: VecDeque<(String, i64, bool)>,
+    pub(super) read_backoff: HashMap<String, Instant>,
     pub unread_threads: i64,
     pub more_tracked: bool,
     pub result_page: usize,
@@ -103,6 +105,21 @@ pub struct Extra {
     pub viewer: Option<(Vec<FileInfo>, usize, f32)>,
 }
 impl Extra {
+    pub fn topic(&self, id: &str) -> Option<&Thread> {
+        self.tracked.iter().chain(&self.older_unread).find(|t| t.id == id)
+    }
+    fn apply_thread_read(&mut self, root: &str, at: i64) {
+        let mut cleared = false;
+        for t in self.tracked.iter_mut().chain(&mut self.older_unread).filter(|t|t.id==root) {
+            if at <= t.last_reply_at || at < t.last_viewed_at { continue; }
+            cleared |= t.unread_replies > 0 || t.unread_mentions > 0;
+            t.unread_mentions = 0;
+            t.unread_replies = 0;
+            t.last_viewed_at = at;
+        }
+        if cleared { self.unread_threads = (self.unread_threads - 1).max(0); }
+        self.alerts.retain(|(_,_,a)| a.root != root || a.at >= at);
+    }
     pub fn unread_topics(&self) -> impl Iterator<Item = &Thread> {
         self.tracked
             .iter()
@@ -134,6 +151,8 @@ impl Extra {
         self.category_stale = false;
         self.tracked.clear();
         self.older_unread.clear();
+        self.pending_thread_reads.clear();
+        self.read_backoff.clear();
         self.unread_threads = 0;
         self.more_tracked = false;
         self.cache.clear();
@@ -203,6 +222,7 @@ impl Extra {
 }
 pub(super) enum Update {
     UnreadTopics(String, Vec<Thread>),
+    ThreadRead(String, String, i64, bool, Result<()>),
     Folder(String, Box<Category>, Option<Error>),
     Trigger(Value, Box<Command>),
     Form(Value),
@@ -229,6 +249,11 @@ pub(super) enum Update {
     Jump(String, String, WindowPage, Option<String>, bool),
     MissingOriginal(String),
     Clipboard(Vec<u8>, String),
+}
+// Mattermost counts replies with CreateAt > cursor, but mentions with
+// CreateAt >= cursor. Use the first millisecond after the visible reply.
+pub(super) fn thread_cursor(tail: i64, unread: bool) -> i64 {
+    if unread { tail.saturating_sub(1) } else { tail.saturating_add(1) }
 }
 impl Controller {
     pub(super) fn group_profiles(&mut self) {
@@ -1026,6 +1051,7 @@ impl Controller {
     }
     pub fn tracked(&mut self) {
         self.cancel("older-unread");
+        self.cancel("more_discussions");
         let team = self.chat.team.clone();
         if team.is_empty() || !self.chat.extra.crt {
             return;
@@ -1037,13 +1063,54 @@ impl Controller {
             })
         }
     }
-    pub fn read_discussion(&mut self, root: String, at: i64) {
+    // run() replaces an existing job with the same key. Serialize writes so
+    // opening another conversation never cancels a previous read.
+    pub fn read_discussion(&mut self, root: String, tail: i64, unread: bool) {
+        if self.api.is_none() || self.chat.team.is_empty() || tail <= 0 { return; }
+        if unread && matches!(&self.chat.panel, Panel::Thread(id) if id==&root) {
+            // Do not immediately undo an explicit "unread" in a visible thread.
+            self.receipts.thread = Some((root.clone(), tail));
+        }
+        let queue = &mut self.chat.extra.pending_thread_reads;
+        if let Some((_, time, intent)) = queue.iter_mut().find(|(id,_,_)| id == &root) {
+            *time = if !unread && !*intent { tail.max(*time) } else { tail };
+            *intent = unread;
+        } else {
+            queue.push_back((root, tail, unread));
+        }
+        self.next_thread_read();
+    }
+    fn next_thread_read(&mut self) {
+        if self.running("readthread") { return; }
         let Some(a) = self.api.clone() else { return };
         let team = self.chat.team.clone();
-        self.run("readthread", async move {
-            a.read_thread(&team, &root, at).await?;
-            Ok(Reply::Work(WorkReply::ReadAll(team)))
-        })
+        while let Some((root, tail, unread)) = self.chat.extra.pending_thread_reads.pop_front() {
+            if !unread && self.chat.extra.topic(&root).is_some_and(|t| t.last_viewed_at > tail) {
+                continue;
+            }
+            self.run("readthread", async move {
+                let at = thread_cursor(tail, unread);
+                let result = a.read_thread(&team, &root, at).await;
+                Ok(Reply::Extra(Update::ThreadRead(team, root, at, unread, result)))
+            });
+            break;
+        }
+    }
+    pub(super) fn set_following(&mut self, id: &str, yes: bool) {
+        for p in self.chat.results.iter_mut().chain(&mut self.chat.feed.posts).filter(|p| p.id==id) {
+            p.is_following = Some(yes);
+        }
+        if !yes {
+            let ex = &mut self.chat.extra;
+            if ex.unread_topics().any(|t|t.id==id) {
+                ex.unread_threads = (ex.unread_threads-1).max(0);
+            }
+            ex.tracked.retain(|t| t.id!=id);
+            ex.older_unread.retain(|t| t.id!=id);
+            ex.pending_thread_reads.retain(|(root,_,_)|root!=id);
+            ex.alerts.retain(|(_,_,a)| a.root!=id || a.explicit);
+        }
+        self.tracked();
     }
     pub fn more_discussions(&mut self) {
         if self.running("more_discussions") || !self.chat.extra.more_tracked {
@@ -1351,6 +1418,28 @@ impl Controller {
             }
             Update::Directory(ch) => self.chat.extra.directory = ch,
             Update::Files(f) => self.chat.extra.files = f,
+            Update::ThreadRead(team, root, at, unread, result) => {
+                if team == self.chat.team {
+                    let ex = &mut self.chat.extra;
+                    if let Err(e) = result {
+                        self.receipts.thread = None;
+                        let wait = Duration::from_secs(if e.uncertain() { 5 } else { 60 });
+                        ex.read_backoff.retain(|_,t| *t > Instant::now());
+                        ex.read_backoff.insert(root, Instant::now()+wait);
+                        self.ctx.request_repaint_after(wait);
+                        if matches!(e, Error::Unauthorized | Error::Expired | Error::Terms) {
+                            self.error("readthread", e);
+                            return;
+                        }
+                        self.error = Some(e);
+                    } else {
+                        ex.read_backoff.remove(&root);
+                        if !unread { ex.apply_thread_read(&root, at); }
+                        self.tracked();
+                    }
+                }
+                self.next_thread_read();
+            }
             Update::UnreadTopics(team, more) => {
                 if team == self.chat.team {
                     let ex = &mut self.chat.extra;
@@ -1579,12 +1668,7 @@ impl Controller {
                         }
                         self.settings()
                     }
-                    Command::Follow(id, yes) => {
-                        if let Some(p) = self.chat.results.iter_mut().find(|p| p.id == id) {
-                            p.is_following = Some(yes)
-                        }
-                        self.tracked()
-                    }
+                    Command::Follow(id, yes) => self.set_following(&id, yes),
                     Command::Slash(ch, root, text) => {
                         let ch = slot(&ch, &root);
                         if self.chat.drafts.text(&ch) == &text {
@@ -1683,7 +1767,7 @@ impl Controller {
  && self.chat.extra.presence.get(&self.chat.me.id).is_none_or(|v|v!="dnd")
  && self.chat.members.get(&p.channel_id).is_some_and(|m|m.notify_props["desktop"]!="none"&&m.notify_props["mark_unread"]!="mention")
  && self.chat.me.notify_props["desktop"]!="none" && self.chat.extra.alerts.len()<32{
- self.chat.extra.alerts.push_back((p.channel_id.clone(),p.id.clone(),Alert{event:alerts::REACTION,explicit:false,audible:false,enqueued:Instant::now(),user:r.user_id.clone(),channel:p.channel_id.clone(),at:alerts::now(),body:String::new(),attachment:None,reply:false}));
+ self.chat.extra.alerts.push_back((p.channel_id.clone(),p.id.clone(),Alert{root:if p.root_id.is_empty(){p.id.clone()}else{p.root_id.clone()},event:alerts::REACTION,explicit:false,audible:false,enqueued:Instant::now(),user:r.user_id.clone(),channel:p.channel_id.clone(),at:alerts::now(),body:String::new(),attachment:None,reply:false}));
  }
  let log = &mut self.chat.extra.reaction_log;
         log.retain(|(v, _)| v != r);
@@ -1805,8 +1889,9 @@ impl Controller {
                 .channels
                 .iter()
                 .any(|c| c.id == *ch && matches!(c.kind.as_str(), "G" | "D"));
+        if !inline && self.chat.signals.thread_quiet(&self.chat.dm_scope, &p.root_id) { return; }
         let mention = ex.mention.as_ref() == Some(&p.id);
-        let thread = ex.tracked.iter().any(|t| t.id == p.root_id);
+        let thread = !p.root_id.is_empty() && ex.topic(&p.root_id).is_some();
         let m = self.chat.members.get(ch);
         let notify = m
             .and_then(|m| m.notify_props["desktop"].as_str())
@@ -1839,6 +1924,7 @@ impl Controller {
                 ch.clone(),
                 p.id.clone(),
                 Alert {
+                    root: if inline { String::new() } else { p.root_id.clone() },
  event:if p.system_notice(){alerts::SYSTEM}
  else if !inline&&!p.root_id.is_empty()&&tagged{alerts::THREAD_AT}
  else if classification!=alerts::CHANNEL{classification}
@@ -1955,6 +2041,7 @@ impl Controller {
     }
 }
 pub struct Alert {
+    pub root: String,
  pub event:usize,pub explicit:bool,pub audible:bool,
     pub enqueued: Instant,
     pub user: String,

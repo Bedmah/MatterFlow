@@ -106,6 +106,7 @@ fn signal(s: &str) -> Option<Event> {
         "mf:visible" => Some(Event::Visibility(true)),
         "mf:login" => Some(Event::Signed(true)),
         "mf:logout" => Some(Event::Signed(false)),
+        "mf:login-required" => Some(Event::LoginRequired),
         _ => s
             .strip_prefix("mf:unread:")
             .filter(|n| n.len() <= 8 && n.bytes().all(|c| c.is_ascii_digit()))
@@ -127,12 +128,99 @@ window.addEventListener('message', e=>{
             if(e.source!==window || e.origin!==location.origin || !e.data) return;
             const {type,payload}=e.data;
             if(type==='login'||(type==='appLoaded'&&payload===true)) chrome.webview.postMessage('mf:login');
-            if(type==='logout'||(type==='appLoaded'&&payload===false)) chrome.webview.postMessage('mf:logout');
+            if(type==='logout') chrome.webview.postMessage('mf:logout');
+            if(type==='appLoaded'&&payload===false) chrome.webview.postMessage('mf:login-required');
             if(type==='unreadChatsCounter'&&Number.isSafeInteger(payload?.counter)&&payload.counter>=0)
                 chrome.webview.postMessage('mf:unread:'+payload.counter);
         });
     })();"#;
     js.replace("ORIGIN", &serde_json::to_string(origin).unwrap_or_default())
+}
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccessProblem {
+    #[default]
+    Chain,
+    Host,
+    Expired,
+    Revoked,
+    Client,
+    Proxy,
+    SignIn,
+    Denied,
+    Sso,
+    Popup,
+    Profile,
+}
+impl AccessProblem {
+    fn from_navigation(status: COREWEBVIEW2_WEB_ERROR_STATUS, http: i32) -> Option<Self> {
+        Some(match status {
+            COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED => return None,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT => Self::Host,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED => Self::Expired,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED => Self::Revoked,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS => Self::Client,
+            COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID => Self::Chain,
+            COREWEBVIEW2_WEB_ERROR_STATUS_VALID_PROXY_AUTHENTICATION_REQUIRED => Self::Proxy,
+            _ if http == 407 => Self::Proxy,
+            _ if http == 403 => Self::Denied,
+            _ if http == 401
+                || status
+                    == COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED =>
+            {
+                Self::SignIn
+            }
+            _ => return None,
+        })
+    }
+    pub fn hint(self, en: bool) -> &'static str {
+        let (ru, eng) = match self {
+            Self::Chain => (
+                "WebView2 не смог проверить сертификат. Проверьте цепочку доверия Windows с администратором и повторите подключение.",
+                "WebView2 could not verify the certificate. Check Windows trust with your administrator and reconnect.",
+            ),
+            Self::Host => (
+                "Сертификат выдан для другого адреса. Проверьте адрес eXpress или SSO и VPN.",
+                "Certificate name mismatch. Check the eXpress or SSO URL and VPN.",
+            ),
+            Self::Expired => (
+                "Проверьте дату и время Windows и срок действия сертификата.",
+                "Check the Windows clock and certificate validity period.",
+            ),
+            Self::Revoked => (
+                "Сертификат отозван. Обратитесь к администратору.",
+                "Certificate revoked. Contact your administrator.",
+            ),
+            Self::Client => (
+                "Сервер отклонил клиентский сертификат. Уточните требования к входу.",
+                "Client certificate rejected. Check sign-in requirements.",
+            ),
+            Self::Proxy => (
+                "Прокси требует входа. Проверьте настройки прокси Windows.",
+                "Proxy sign-in required. Check Windows proxy settings.",
+            ),
+            Self::SignIn => (
+                "Сервер запросил авторизацию. Проверьте способ входа в eXpress или SSO.",
+                "Authentication required. Check your eXpress or SSO sign-in method.",
+            ),
+            Self::Denied => (
+                "Сервер запретил доступ. Проверьте VPN и права учётной записи.",
+                "Access denied. Check VPN and account permissions.",
+            ),
+            Self::Profile => (
+                "WebView2 выбрал другой каталог профиля. Проверьте политику папок браузера с администратором. Данные аккаунтов не объединены.",
+                "WebView2 redirected the profile folder. Check browser policy with your administrator. Accounts have not been merged.",
+            ),
+            Self::Popup => (
+                "Окно входа не открылось или завершило работу. Закройте лишние окна входа и повторите попытку.",
+                "The sign-in window could not open or stopped responding. Close unused sign-in windows and try again.",
+            ),
+            Self::Sso => (
+                "Переход заблокирован. Сверьте адрес сайта входа с администратором и проверьте список доверенных сайтов SSO.",
+                "Navigation blocked. Confirm the login site with your administrator and check trusted SSO sites.",
+            ),
+        };
+        if en { eng } else { ru }
+    }
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -144,12 +232,20 @@ pub enum Phase {
     Login,
     Ready,
     Offline,
+    Access(AccessProblem),
     Expired,
     Unavailable,
     Failed,
     Blocked,
     Clearing,
     Cleared,
+}
+fn login_required(signed: bool, current: Phase) -> Phase {
+    if signed || current == Phase::Expired {
+        Phase::Expired
+    } else {
+        Phase::Login
+    }
 }
 impl Phase {
     pub fn label(self, en: bool) -> &'static str {
@@ -163,6 +259,17 @@ impl Phase {
             ),
             Self::Login => ("Ожидается вход", "Sign in required"),
             Self::Ready => ("Авторизован", "Signed in"),
+            Self::Access(AccessProblem::Proxy) => {
+                ("Требуется вход на прокси", "Proxy sign-in required")
+            }
+            Self::Access(AccessProblem::SignIn | AccessProblem::Denied | AccessProblem::Sso) => {
+                ("Проверьте доступ", "Check access")
+            }
+            Self::Access(AccessProblem::Profile) => {
+                ("Конфликт профилей WebView2", "WebView2 profile conflict")
+            }
+            Self::Access(AccessProblem::Popup) => ("Не удалось открыть окно", "Window unavailable"),
+            Self::Access(_) => ("Ошибка сертификата", "Certificate error"),
             Self::Offline => ("Нет соединения", "Connection lost"),
             Self::Expired => (
                 "Сессия истекла · войдите снова",
@@ -218,7 +325,10 @@ enum Event {
     Controller(u32, Option<ICoreWebView2Controller>),
     Navigate,
     Loaded(bool, bool),
+    Access(AccessProblem),
+    Warning(AccessProblem),
     Signed(bool),
+    LoginRequired,
     Route,
     Unread(u32),
     Blocked,
@@ -428,7 +538,7 @@ impl Running {
                 {
                     view.parent = p.host.0;
                     args.SetNewWindow(&view.web)?;
-                    p.host.show(false);
+                    // Only show a ready popup when its owning account is visible.
                     p.view = Some(view);
                 }
                 return Ok(false);
@@ -519,6 +629,7 @@ pub struct Express {
     run: Option<Running>,
 
     pub phase: Phase,
+    pub warning: Option<AccessProblem>,
     pub signed: bool,
     pub home: bool,
     pub unread: Option<u32>,
@@ -544,6 +655,8 @@ pub struct Express {
     pub lab: bool,
     pub root: PathBuf,
     pub next_retry: Option<Instant>,
+    pub resume_visible: bool,
+    hidden_login: Option<Instant>,
     failures: VecDeque<Instant>,
     pub zoom: i32,
     applied: i32,
@@ -582,6 +695,11 @@ impl Express {
         (self.lab && r.url == LAB)
             .then(|| r.main.as_ref().map(|v| v.web.clone()))
             .flatten()
+    }
+    pub(super) fn has_profile(&self, url:&str)->bool {
+        // Only used to determine whether the original empty placeholder may
+        // be assigned on first use. Unreadable profile directories count as used.
+        self.instance!=0 || !self.root.is_absolute() || profile(&self.root,url).try_exists().unwrap_or(true)
     }
     pub fn windows(&self) -> usize {
         self.run
@@ -694,6 +812,11 @@ impl Express {
             self.revision += 1;
         }
         self.phase = phase;
+        self.warning = if let Phase::Access(cause) = phase {
+            Some(cause)
+        } else {
+            None
+        };
         self.home = false;
         self.notices.clear();
         self.signed = false;
@@ -703,6 +826,34 @@ impl Express {
         self.hosted_notifications = false;
         self.shown = false;
         self.next_retry = None;
+        self.hidden_login = None;
+        self.resume_visible = false;
+        self.detach_closed = false;
+    }
+    // Preserve an in-progress login on a short switch, only with background
+    // consent. A single deadline avoids polling when minimized.
+    pub fn keep_login(&mut self, ctx: &Context, visible: bool, permitted: bool) -> bool {
+        if visible
+            || !permitted
+            || !self.active()
+            || self.phase == Phase::Clearing
+            || !(matches!(
+                self.phase,
+                Phase::Login | Phase::Starting | Phase::Restoring
+            ) || self.windows() > 1)
+        {
+            self.hidden_login = None;
+            return false;
+        }
+        let deadline = *self
+            .hidden_login
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(300));
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            ctx.request_repaint_after(wait);
+            true
+        } else {
+            false
+        }
     }
     pub fn start(&mut self, ctx: &Context, url: &str, trusted: &str, clear: bool, restore: bool) {
         self.stop(Phase::Unavailable);
@@ -800,8 +951,12 @@ impl Express {
             let owner = r.float.as_ref().map_or(parent, |f| f.0);
             match ev {
                 Event::Environment(Some(env)) => {
-                    if r.init(env, parent).is_err() {
-                        self.stop(Phase::Unavailable)
+                    if let Err(e) = r.init(env, parent) {
+                        self.stop(if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+                            Phase::Access(AccessProblem::Profile)
+                        } else {
+                            Phase::Unavailable
+                        })
                     }
                 }
                 Event::Environment(None) => self.stop(Phase::Unavailable),
@@ -819,6 +974,7 @@ impl Express {
                             self.stop(Phase::Failed)
                         }
                     } else if result.is_none() {
+                        self.warning = Some(AccessProblem::Popup);
                         r.popup.remove(&id);
                     }
                 }
@@ -828,6 +984,13 @@ impl Express {
                     {
                         self.stop(Phase::Failed)
                     }
+                }
+                Event::Warning(cause) => self.warning = Some(cause),
+                Event::Access(cause) => {
+                    // Drop the failed view only. Retry reuses the same cookie/profile directory.
+                    let floating=r.float.is_some();
+                    self.stop(Phase::Access(cause));
+                    self.detach_closed=floating;
                 }
                 Event::Loaded(ok, home) => {
                     self.home = home;
@@ -877,8 +1040,21 @@ impl Express {
                         };
                     }
                 }
+                Event::LoginRequired => {
+                    // An unauthenticated initial page is not evidence that a session expired.
+                    self.phase = login_required(self.signed, self.phase);
+                    self.signed = false;
+                    self.login_route = true;
+                    self.unread = None;
+                    self.activity = false;
+                    self.notices.clear();
+                    self.revision += 1;
+                }
                 Event::Signed(signed) => {
                     self.signed = signed;
+                    if signed {
+                        self.warning = None;
+                    }
                     self.login_route = false;
 
                     if signed {
@@ -998,6 +1174,7 @@ impl Express {
                 }
                 Event::Popup(a, wait) => {
                     if r.popup.len() >= 4 {
+                        self.warning = Some(AccessProblem::Popup);
                         continue;
                     }
                     r.counter = r.counter.wrapping_add(1).max(1);
@@ -1014,9 +1191,14 @@ impl Express {
                                 pending: Some((a, wait)),
                             },
                         );
+                    } else {
+                        self.warning = Some(AccessProblem::Popup);
                     }
                 }
-                Event::Blocked => self.phase = Phase::Blocked,
+                Event::Blocked => {
+                    self.warning = Some(AccessProblem::Sso);
+                    self.phase = Phase::Blocked
+                }
                 Event::Switch(web) => self.requested = Some(web),
                 Event::Close(0) => self.detach_closed = true,
                 Event::Close(id) => {
@@ -1127,7 +1309,19 @@ impl Express {
         }
         for p in r.popup.values_mut() {
             if let Some(view) = &mut p.view {
-                let _ = view.place(p.host.0, platform::client(p.host.0), true);
+                let changed = view.visible != self.shown;
+                if view
+                    .place(p.host.0, platform::client(p.host.0), self.shown)
+                    .is_err()
+                {
+                    self.warning = Some(AccessProblem::Popup);
+                } else if changed {
+                    if self.shown {
+                        p.host.show(false)
+                    } else {
+                        p.host.hide()
+                    }
+                }
             }
         }
     }
@@ -1136,6 +1330,56 @@ impl Express {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_auth_challenge_is_not_logout() {
+        assert!(matches!(
+            signal("mf:login-required"),
+            Some(Event::LoginRequired)
+        ));
+        assert!(matches!(signal("mf:logout"), Some(Event::Signed(false))));
+        assert_eq!(login_required(false, Phase::Starting), Phase::Login);
+        assert_eq!(login_required(false, Phase::Login), Phase::Login);
+        assert_eq!(login_required(true, Phase::Ready), Phase::Expired);
+        assert_eq!(login_required(false, Phase::Expired), Phase::Expired);
+    }
+    #[test]
+    fn distinguish_transport_from_access() {
+        use AccessProblem::*;
+        for (status, http, expected) in [
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_IS_INVALID,
+                401,
+                Some(Chain),
+            ),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_COMMON_NAME_IS_INCORRECT,
+                0,
+                Some(Host),
+            ),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_EXPIRED,
+                0,
+                Some(Expired),
+            ),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CERTIFICATE_REVOKED,
+                0,
+                Some(Revoked),
+            ),
+            (
+                COREWEBVIEW2_WEB_ERROR_STATUS_CLIENT_CERTIFICATE_CONTAINS_ERRORS,
+                0,
+                Some(Client),
+            ),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 401, Some(SignIn)),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 403, Some(Denied)),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 407, Some(Proxy)),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN, 200, None),
+            (COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED, 401, None),
+        ] {
+            assert_eq!(AccessProblem::from_navigation(status, http), expected);
+        }
+    }
     #[test]
     fn https_only_and_profiles_scoped() {
         for u in [

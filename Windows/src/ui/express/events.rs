@@ -174,10 +174,25 @@ pub(super) fn configure(
         let mut t = 0;
         let tx = dispatch.clone();
         let policy = rules.clone();
+        // WebView2 can report a generic network failure after we reject a bad
+        // certificate. Correlate that notification with just this navigation.
+        // Keep only an ephemeral origin fingerprint, never URL paths or queries.
+        let origin_key = |uri: &str| {
+            parse_url(uri, false, false).map(|url| {
+                <[u8; 32]>::from(Sha256::digest(
+                    url.origin().ascii_serialization().as_bytes(),
+                ))
+            })
+        };
+        let pending = Rc::new(Cell::new(None));
+        let nav_start = pending.clone();
         w.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, a| {
                 if let Some(a) = a {
                     let dest = read(|p| a.Uri(p));
+                    let mut nav = 0;
+                    a.NavigationId(&mut nav)?;
+                    nav_start.set(Some((nav, origin_key(&dest), None)));
                     if !policy.safe(&dest) {
                         a.SetCancel(true)?;
                         let mut user = BOOL::default();
@@ -254,7 +269,10 @@ pub(super) fn configure(
         let tx = dispatch.clone();
         w.add_WindowCloseRequested(
             &WindowCloseRequestedEventHandler::create(Box::new(move |_, _| {
-                tx.send(Event::Close(id));
+                // Web content may close its own popup, never the hosting account.
+                if id != 0 {
+                    tx.send(Event::Close(id));
+                }
                 Ok(())
             })),
             &mut t,
@@ -321,6 +339,7 @@ pub(super) fn configure(
                         tx.send(if id == 0 {
                             Event::Crash
                         } else {
+                            tx.send(Event::Warning(AccessProblem::Popup));
                             Event::Close(id)
                         });
                     }
@@ -329,6 +348,35 @@ pub(super) fn configure(
             })),
             &mut t,
         )?;
+        // Keep WebView2 validation. Observe failures on permitted login origins
+        // (including SSO popups), never store request URIs or grant exceptions.
+        if let Ok(v) = w.cast::<ICoreWebView2_14>() {
+            let tx = dispatch.clone();
+            let policy = rules.clone();
+            let nav_error = pending.clone();
+            v.add_ServerCertificateErrorDetected(
+                &ServerCertificateErrorDetectedEventHandler::create(Box::new(move |_, a| {
+                    if let Some(a) = a {
+                        a.SetAction(COREWEBVIEW2_SERVER_CERTIFICATE_ERROR_ACTION_CANCEL)?;
+                        let uri = read(|p| a.RequestUri(p));
+                        if policy.safe(&uri) {
+                            let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
+                            a.ErrorStatus(&mut status)?;
+                            let reason = AccessProblem::from_navigation(status, 0)
+                                .unwrap_or(AccessProblem::Chain);
+                            if let Some((nav, Some(origin), _)) = nav_error.get()
+                                && origin_key(&uri) == Some(origin)
+                            {
+                                nav_error.set(Some((nav, Some(origin), Some(reason))));
+                            }
+                            tx.send(Event::Warning(reason));
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut t,
+            )?;
+        }
         if id != 0 {
             return Ok((w, false));
         }
@@ -401,11 +449,33 @@ pub(super) fn configure(
                     if let Ok(a2) = a.cast::<ICoreWebView2NavigationCompletedEventArgs2>() {
                         let _ = a2.HttpStatusCode(&mut http);
                     }
+                    let mut nav = 0;
+                    a.NavigationId(&mut nav)?;
+                    if let Some((current, _, reason)) = pending.get() {
+                        if current != nav {
+                            return Ok(());
+                        }
+                        pending.set(None);
+                        if !ok.as_bool()
+                            && http == 0
+                            && let Some(reason) = reason
+                        {
+                            tx.send(Event::Access(reason));
+                            return Ok(());
+                        }
+                    }
                     if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED {
                         let uri = read(|p| s.Source(p));
-                        if policy.main(&uri) && http == 401 {
-                            tx.send(Event::Signed(false))
+                        if let Some(reason) = AccessProblem::from_navigation(status, http)
+                            && !matches!(reason, AccessProblem::SignIn | AccessProblem::Denied)
+                        {
+                            tx.send(Event::Access(reason))
+                        } else if policy.main(&uri) && http == 401 {
+                            tx.send(Event::LoginRequired)
                         } else {
+                            if let Some(reason) = AccessProblem::from_navigation(status, http) {
+                                tx.send(Event::Warning(reason));
+                            }
                             tx.send(Event::Loaded(ok.as_bool() && http < 400, policy.main(&uri)))
                         }
                     }

@@ -482,6 +482,30 @@ impl Services {
             n+=1;
         }
     }
+    // Never replace another account's endpoint or inherit its SSO allow-list
+    // when the welcome screen is shown after all services were disabled.
+    pub(super) fn welcome_web(&mut self, url: String) -> Option<Page> {
+        if let Some(a) = self.cfg.accounts.iter().find(|a| a.url == url) {
+            return Some(a.id);
+        }
+        if let Some(a) = self.cfg.accounts.iter_mut().find(|a| a.id == Page::Express)
+            && !a.enabled
+            && a.url == express::HOME
+            && a.trusted.is_empty()
+            && self
+                .webs
+                .get(&a.id)
+                .is_some_and(|w| !w.active() && !w.has_profile(&a.url))
+        {
+            a.url = url;
+            return Some(a.id);
+        }
+        let mut a = Account::fresh(self.lab);
+        a.url = url;
+        a.consent = false;
+        a.enabled = false;
+        self.add(a)
+    }
     pub fn add(&mut self, mut a: Account) -> Option<Page> {
         let url = express::canonical(a.url.trim(), self.lab)?;
         if self.lab && url != express::LAB {
@@ -490,7 +514,7 @@ impl Services {
         express::trusted_origins(&a.trusted)?;
         a.url = url;
         a.name = if a.name.trim().is_empty(){self.next_express_name()}else{a.name.trim().into()};
-        a.consent = a.background;
+        a.consent &= a.background;
         while !matches!(a.id, Page::Instance(1..)) || self.webs.contains_key(&a.id) {
             a.id = Account::fresh(self.lab).id
         }
@@ -680,6 +704,7 @@ impl Services {
             let p = a.id;
             let Some(w) = self.webs.get_mut(&p) else { continue };
             if !self.initialized
+                && !w.active()
                 && a.enabled
                 && a.auto
                 && (a.background || self.page == p || self.detached.contains(&p))
@@ -717,10 +742,12 @@ impl Services {
         }
         self.initialized = true;
         for p in closed {
-            if self.detached.contains(&p) {
-                self.detach(ctx, s, p)
-            } else {
-                self.page = Page::Settings
+            if self.detached.remove(&p) {
+                // A failed detached browser is already stopped. Re-selecting it
+                // would immediately restart it, losing the error and retry UI.
+                self.page=p;
+                if let Some(web)=self.webs.get_mut(&p) {web.focus();}
+                ctx.request_repaint();
             }
         }
         let key = key.or_else(|| shortcut(ctx, keys));
@@ -768,12 +795,18 @@ impl Services {
             let Some(w) = self.webs.get_mut(&p) else { continue };
             let detached = self.detached.contains(&p);
             let show = detached || self.page == p && front;
+            if show && w.resume_visible && !w.active() {
+                w.start(ctx,&a.url,&a.trusted,false,false);
+            }
+            let login=w.keep_login(ctx,show,a.background && a.consent);
             let keep = a.background
                 && (w.signed || a.enabled && a.consent)
+                && (w.signed || w.windows() <= 1)
                 && !matches!(w.phase, Phase::Expired | Phase::Cleared | Phase::Login);
             if w.active()
                 && !show
                 && !keep
+                && !login
                 && self.ask_background != Some(p)
                 && w.phase != Phase::Clearing
                 && !(self.page == Page::Settings && front && w.phase != Phase::Expired)
@@ -782,6 +815,7 @@ impl Services {
                     Phase::Expired | Phase::Offline => w.phase,
                     _ => Phase::Off,
                 });
+                w.resume_visible = self.page == p && w.phase==Phase::Off;
             }
             w.place(
                 desktop.hwnd,
@@ -1479,6 +1513,23 @@ impl App {
             }
             d.select(ctx, s, p)
         }
+        // Native browser controls cover the center panel. Reserve space above
+        // the WebView for failures that happen inside a popup or an SSO frame.
+        let current=d.page;
+        if let Some(w)=d.webs.get(&current) && w.active() && !d.detached.contains(&current)
+            && let Some(problem)=w.warning {
+            TopBottomPanel::top(Id::new(("web-sign-in-warning",current)))
+                .frame(Frame::NONE.fill(surface_color()).inner_margin(9)).show(ctx,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.link(t("Настройки подключения","Connection settings")).clicked(){
+                            d.select(ctx,s,Page::Settings);
+                            d.settings_section=1;d.settings=current;d.details=true;
+                        }
+                        if ui.button(t("Скрыть","Dismiss")).clicked() && let Some(w)=d.webs.get_mut(&current){ w.warning=None; }
+                    });
+                    ui.label(small(problem.hint(lang.0)));
+                });
+        }
         d.apply_visibility(ctx, s, &mut self.desktop);
         match d.page {
             p @ (Page::Mattermost | Page::Native(_)) => self.render_account(ctx, p, false),
@@ -1700,6 +1751,12 @@ impl App {
                     ui.add_space((ui.available_height() * 0.32).max(15.));
                     ui.label(title(d.name(d.page), 28.));
                     ui.label(d.webs[&d.page].phase.label(self.lang.0));
+                    if let Phase::Access(cause)=d.webs[&d.page].phase {
+                        ui.label(small(cause.hint(self.lang.0)));
+                        if ui.add(primary(self.lang.t("Повторить подключение","Reconnect"))).clicked(){d.open_web(ctx,d.page,false);}
+                        if ui.link(self.lang.t("Настройки подключения","Connection settings")).clicked(){d.select(ctx,&mut self.state,Page::Settings);}
+                        return;
+                    }
  if !d.webs[&d.page].active()&&ui.button(self.lang.t("Изменить адрес","Change address")).clicked(){d.select(ctx,&mut self.state,Page::Settings);return}
                     if matches!(
                         d.webs[&d.page].phase,
@@ -2011,6 +2068,10 @@ ui.horizontal_wrapped(|ui|{
 });
 ui.separator();
 kit::section(ui,t("Подключение","Connection"));
+if !new && let Some(problem)=d.webs.get(&p).and_then(|w|w.warning) {
+    ui.colored_label(bad_color(),problem.hint(language.0));
+    if ui.button(t("Повторить подключение","Reconnect")).clicked(){connect=true;}
+}
 if new{ui.label(small(t("У нового подключения свои данные и сеанс.","Each connection has its own data and session.")));}
 else{ui.label(small(t("Для имени и адресов нажмите «Сохранить». Остальные настройки применяются сразу.","Save name and URL changes. Other settings apply immediately.")));}
 ui.label(small(t("Название вкладки","Tab name")));

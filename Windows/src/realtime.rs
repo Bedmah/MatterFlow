@@ -39,6 +39,7 @@ pub enum Event {
     Typing(String, String, String),
     Settings,
     Threads,
+    ThreadFollow(String, bool),
     Work(bool),
     Mention(String),
     Revoked,
@@ -189,7 +190,11 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         "scheduled_post_created" | "scheduled_post_updated" | "scheduled_post_deleted" => {
             Event::Work(true)
         }
-        "thread_updated" | "thread_follow_changed" | "thread_read_changed" => Event::Threads,
+        "thread_follow_changed" => match (data["thread_id"].as_str(), data["state"].as_bool()) {
+            (Some(id), Some(on)) if !id.is_empty() => Event::ThreadFollow(id.into(), on),
+            _ => Event::Threads,
+        },
+        "thread_updated" | "thread_read_changed" => Event::Threads,
         _ => return Ok(None),
     };
     Ok(Some(result))

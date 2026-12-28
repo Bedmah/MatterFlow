@@ -7,7 +7,7 @@
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/MatterFlow-0.2.4-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.4/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.4 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/MatterFlow-0.2.5-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.5/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.5 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.4 Beta · Android 9+ · APK"></a>
 </p>
@@ -24,7 +24,7 @@ If your server requires it, enable it on the Mattermost sign-in screen. No syste
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for macOS across all releases" title="Package downloads for macOS across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a></p>
 </div>
 
-## Windows 0.2.4 Beta
+## Windows 0.2.5 Beta
 
 ![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
@@ -65,7 +65,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.4) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.4/SBOM.json) |
+| Windows x64 | [0.2.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.5) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SBOM.json) |
 | Android 9+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SBOM.json) |
 | macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
@@ -75,9 +75,9 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Accounts and connections.
 
-On 0.2.2 or 0.2.3, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
+On 0.2.2–0.2.4, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
 
-**Upgrading from 0.2.3** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
+**Upgrading from 0.2.3 or 0.2.4** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
 
 The updater verifies the signed manifest and the SHA-256 digest. The application and installer have no Authenticode signature. For manual installs, check the SHA-256 digest using the table above.
 
@@ -96,12 +96,13 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 Stop if the file is damaged or macOS reports malware. For managed devices, contact your administrator. [Apple’s guidance](https://support.apple.com/en-us/102445)
 
-## What to try in 0.2.4 Beta
+## What’s new in 0.2.5 Beta
 
-- **Quick setup.** Preview how names appear, choose folders and adjust alerts. You can skip any step and keep your current choices.
-- **Employee search.** If Active Directory search is enabled, a local match no longer stops the directory search. Local and Mattermost results appear while you wait.
-- **Tooltips.** Hover over your avatar, presence indicator or status to see one relevant hint. Long text wraps within the window.
-- **Performance.** Folder and taskbar badges reuse counts. The app copies fewer Jira images and avoids unnecessary redraws in the system tray.
+- **Mattermost sign-in.** MatterFlow can complete an incomplete certificate chain using two bundled intermediates. It does not resend your password.
+- **Multiple eXpress accounts.** Switching tabs or minimizing the app could close the sign-in window. New connections now keep separate profiles and trusted site lists.
+- **Threads.** Mentions in the last reply and quick switches between threads now update read status correctly. Use the bell to mute a thread on this device or unfollow it in Mattermost.
+- **Read indicators.** While the chat list is visible, MatterFlow checks outstanding direct message receipts about every 10 seconds, subject to server and load limits.
+- **Jira.** When several User fields share a name and only one is populated, MatterFlow uses that field to link issues to chats. If more than one has a value, select the field ID in Jira settings.
 
 <p align="center"><img src="Screenshots/Windows/setup-en.png" width="510" alt="Quick setup in Windows, employee name preview"></p>
 

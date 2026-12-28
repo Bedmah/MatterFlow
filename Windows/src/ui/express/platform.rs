@@ -224,6 +224,11 @@ impl Float {
             Some(Self(hwnd))
         }
     }
+    pub fn hide(&self) {
+        unsafe {
+            ShowWindow(self.0, SW_HIDE);
+        }
+    }
     pub fn show(&self, max: bool) {
         unsafe {
             ShowWindow(self.0, if max { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });

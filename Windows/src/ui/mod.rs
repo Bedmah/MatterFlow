@@ -167,6 +167,26 @@ impl Lang {
                 "Неожиданный ответ. Проверьте адрес Mattermost.",
                 "Unexpected response. Check your Mattermost URL.",
             ),
+            Error::LoginSso => t(
+                "Сервер отклонил вход по паролю. Проверьте данные или используйте вход через SSO, если он предусмотрен.",
+                "Password sign-in was rejected. Check your credentials or use SSO if available.",
+            ),
+            Error::LoginLocked => t(
+                "Слишком много попыток входа. Подождите или обратитесь к администратору.",
+                "Too many sign-in attempts. Wait or contact your administrator.",
+            ),
+            Error::ClientCertificate => t(
+                "Сервер требует клиентский сертификат. Уточните способ входа у администратора.",
+                "A client certificate is required. Ask your administrator how to sign in.",
+            ),
+            Error::AccountInactive => t(
+                "Учётная запись неактивна или не подтверждена. Обратитесь к администратору.",
+                "Account inactive or unverified. Contact your administrator.",
+            ),
+            Error::ProxyAuth => t(
+                "Прокси требует входа. Проверьте параметры прокси Windows.",
+                "Proxy sign-in required. Check Windows proxy settings.",
+            ),
             Error::Login => t(
                 "Проверьте логин, пароль и разрешённый способ входа.",
                 "Check your credentials and available sign-in methods.",

@@ -51,6 +51,11 @@ pub enum Error {
     Timeout,
     Protocol,
     Login,
+    LoginSso,
+    LoginLocked,
+    ClientCertificate,
+    AccountInactive,
+    ProxyAuth,
     Mfa,
     Expired,
     Unauthorized,
@@ -237,6 +242,8 @@ pub struct Api {
     pub embedded_root: bool,
     pub base: String,
     bound_base: Arc<str>,
+    tls_report: tls_root::Report,
+    connect_failed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) http: Client,
     pub(crate) token: Arc<Zeroizing<String>>,
     cooldown: Arc<Mutex<Option<Instant>>>,
@@ -278,7 +285,8 @@ impl Api {
             && base.starts_with("https://")
             && crate::policy::Policy::read().embedded_root
             && tls_root::usable();
-        let mut builder = Client::builder()
+        let tls_report = tls_root::Report::default();
+        let mut builder = Client::builder().use_native_tls()
             .retry(reqwest::retry::never())
             .user_agent(concat!("MatterFlow/", env!("CARGO_PKG_VERSION")))
             .redirect(redirect::Policy::none())
@@ -286,13 +294,15 @@ impl Api {
             .timeout(Duration::from_secs(22))
             .http1_only();
         if embedded_root {
-            builder = tls_root::attach(builder, &base)?;
+            builder = tls_root::attach(builder, &base, tls_report.clone())?;
         }
         if base.starts_with("http://") {
             builder = builder.no_proxy()
         }
         Ok(Self {
             bound_base: Arc::from(base.as_str()),
+            tls_report,
+            connect_failed: Default::default(),
             base,
             http: builder.build()?,
             embedded_root,
@@ -300,9 +310,6 @@ impl Api {
             token: Arc::new(Zeroizing::new(String::new())),
             cooldown: Default::default(),
         })
-    }
-    pub async fn diagnose_tls(&self) -> Option<CertificateIssue> {
-        tls_root::diagnose_failure(self.base.clone(), self.embedded_root).await
     }
     pub async fn with_system_first<T>(
         mut self,
@@ -313,23 +320,26 @@ impl Api {
             self = self.change_trust(false).map_err(|e| (e, None))?
         }
         self.system_only = system_only;
+        // Keep per-attempt state separate from other clones of this client.
+        self.connect_failed = Default::default();
+        self.tls_report = Default::default();
         match request(&self).await {
             Ok(t) => Ok((self, t)),
-            Err(Error::Network) => {
-                let why = self.diagnose_tls().await;
-                if system_only || why != Some(CertificateIssue::EmbeddedRoot) {
-                    return Err((Error::Network, why));
+            Err(Error::Network) if self.connect_failed.load(std::sync::atomic::Ordering::Relaxed) => {
+                let why = *self.tls_report.lock().unwrap();
+                if system_only || why != Some(CertificateIssue::Untrusted) {
+                    return Err((Error::Network,why));
                 }
-                let candidate = self.change_trust(true).map_err(|e| (e, None))?;
-                if !candidate.embedded_root {
-                    return Err((Error::Network, Some(CertificateIssue::Blocked)));
-                }
+                // Retry a read-only handshake on the real route. No password POST
+                // or writes, and no separate connection around a proxy.
+                let candidate = self.change_trust(true).map_err(|_| (Error::Network, why))?;
+                if !candidate.embedded_root { return Err((Error::Network, why)); }
                 match request(&candidate).await {
-                    Ok(t) => Ok((candidate, t)),
-                    Err(e) => Err((e, None)),
+                    Ok(t) => Ok((candidate,t)),
+                    Err(e) => Err((e, *candidate.tls_report.lock().unwrap())),
                 }
             }
-            Err(e) => Err((e, None)),
+            Err(e)=>Err((e,None)),
         }
     }
     pub fn system_client(&self) -> Result<Self> {
@@ -397,9 +407,16 @@ impl Api {
             *self.cooldown.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
             return Err(Error::Rate(secs));
         }
+        let login = r.url().path().ends_with("/api/v4/users/login");
         let obj = decode::<Value>(r).await.unwrap_or_default();
         let kind = obj["id"].as_str().unwrap_or("");
         Err(match kind {
+            "api.user.login.client_side_cert.certificate.app_error" if login => Error::ClientCertificate,
+            "api.user.login.invalid_credentials_sso" if login => Error::LoginSso,
+            "api.user.check_user_login_attempts.too_many.app_error"
+            | "api.user.check_user_login_attempts.too_many_ldap.app_error" if login => Error::LoginLocked,
+            "api.user.login.inactive.app_error" | "api.user.login.not_verified.app_error"
+                if login => Error::AccountInactive,
             "mfa.validate_token.authenticate.app_error"
             | "api.user.check_user_mfa.bad_code.app_error" => Error::Mfa,
             "api.context.session_expired.app_error" if code == 401 => Error::Expired,
@@ -407,6 +424,7 @@ impl Api {
             _ => match code {
                 401 => Error::Unauthorized,
                 403 => Error::Forbidden,
+                407 => Error::ProxyAuth,
                 404 => Error::Missing,
                 500..=599 => Error::Server(code),
                 _ => Error::Rejected(code),
@@ -424,7 +442,15 @@ impl Api {
         if !tls_root::same_origin(&self.base, request.url()) {
             return Err(Error::Address);
         }
-        self.check(self.http.execute(request).await?).await
+        let read_only = request.method() == reqwest::Method::GET;
+        if !self.embedded_root { self.connect_failed.store(false, std::sync::atomic::Ordering::Relaxed); }
+        let response = self.http.execute(request).await.inspect_err(|err| {
+            if !self.embedded_root && err.is_connect() {
+                *self.tls_report.lock().unwrap() = tls_root::native_issue(err);
+                self.connect_failed.store(read_only, std::sync::atomic::Ordering::Relaxed);
+            }
+        })?;
+        self.check(response).await
     }
     async fn get<T: DeserializeOwned>(&self, p: &str) -> Result<T> {
         decode(self.request(self.http.get(self.url(p))).await?).await
@@ -552,7 +578,7 @@ impl Api {
             .request(self.http.post(self.url("users/login")).json(&Credentials {
                 login_id: name,
                 password,
-                token: mfa,
+                token: mfa.trim(),
             }))
             .await
             .map_err(|e| {

@@ -1676,10 +1676,11 @@ impl Controller {
         self.chat.panel = Panel::Thread(id.clone());
         self.chat.extra.more_thread = false;
         self.chat.thread_ui.editor_focus = true;
+        self.receipts.thread = None;
         self.chat.thread_ui.opening=true;
-        if let Some(t)=self.chat.extra.tracked.iter().find(|t|t.id==id && t.unread_replies>0){
+        if let Some(t)=self.chat.extra.topic(&id).filter(|t| t.unread_replies>0 || t.unread_mentions>0){
             self.chat.thread_ui.edge=t.last_viewed_at;
-            self.chat.thread_ui.unread=t.unread_replies as usize;
+            self.chat.thread_ui.unread=t.unread_replies.max(t.unread_mentions) as usize;
         }
         if let Some((pid,d,_))=self.chat.thread_history.get(&id){
             self.chat.thread_ui.resume=Some((pid.clone(),*d));
@@ -2918,6 +2919,7 @@ impl Controller {
             }
             Event::Settings => self.settings(),
             Event::Threads => self.tracked(),
+            Event::ThreadFollow(root, yes) => self.set_following(&root, yes),
             Event::Mention(p) => {
                 // The server hint also covers ordinary direct messages.
                 self.chat.extra.mention = Some(p)
@@ -4098,6 +4100,38 @@ mod tests {
         );
         assert!(c.chat.feed.posts[0].reactions().is_empty());
         assert!(c.chat.results[0].reactions().is_empty());
+    }
+    #[test]
+    fn beta25_local_thread_mute_does_not_unfollow_or_mute_other_accounts() {
+        let mut s = create();
+        s.foreground = false;
+        s.chat.me.id = "self".into();
+        s.chat.dm_scope = "owner".into();
+        s.chat.extra.crt = true;
+        s.chat.extra.tracked.push(serde_json::from_value(serde_json::json!({
+            "id":"root", "last_reply_at":202, "unread_mentions":1, "unread_replies":2
+        })).unwrap());
+        s.chat.extra.unread_threads = 1;
+        s.chat.signals.toggle_thread("owner","root");
+        let saved = serde_json::to_string(&s.chat.signals).unwrap();
+        s.chat.signals = serde_json::from_str(&saved).unwrap();
+        assert!(!s.chat.signals.thread_quiet("other","root"));
+        assert!(!s.chat.signals.thread_quiet("owner","other"));
+        let reply = |id:&str| Post {id:id.into(), root_id:"root".into(), channel_id:"room".into(),
+            user_id:"peer".into(),create_at:202,..Default::default()};
+        s.received(&reply("first"),true);
+        assert!(s.chat.extra.alerts.is_empty());
+        assert_eq!(s.chat.extra.unread_topics().count(),1);
+        s.chat.signals.toggle_thread("owner","root");
+        s.received(&reply("second"),true);
+        assert_eq!(s.chat.extra.alerts.len(),1);
+        s.apply(Reply::Extra(Update::ThreadRead(s.chat.team.clone(),"root".into(),201,false,Ok(()))));
+        assert_eq!(s.chat.extra.unread_topics().count(),1);
+        s.live_event(Event::ThreadFollow("root".into(),false));
+        assert!(s.chat.extra.alerts.is_empty());
+        assert!(s.chat.extra.topic("root").is_none());
+        s.received(&reply("third"),true);
+        assert!(s.chat.extra.alerts.is_empty());
     }
     #[test]
     fn active_web_tab_does_not_silence_native_alerts() {

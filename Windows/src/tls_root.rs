@@ -1,4 +1,6 @@
-//! A policy gated, per-Api trust anchor. No certificate-store writes.
+//! Mattermost-only trust, isolated from the OS trust store.
+//! Issuer DERs from Ri0n/matterleast at 716b564 (certificates/matterleast-ruca-bundle.pem).
+//! Verify their fingerprints here and require a chain to the original root.
 //! Compare the DER, not the PEM line endings, with the certificate at
 //! https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt.
 use super::*;
@@ -10,7 +12,7 @@ fn verified(data: &[u8]) -> bool {
     format!("{:x}", Sha256::digest(data)) == SHA
 }
 #[cfg(windows)]
-fn contains(store: &str) -> std::io::Result<bool> {
+fn contains(store: &str, cert: &[u8]) -> std::io::Result<bool> {
     let mut builder = schannel::cert_store::CertStoreBuilder::new();
     builder.read_only();
     for result in [
@@ -19,7 +21,7 @@ fn contains(store: &str) -> std::io::Result<bool> {
     ] {
         match result {
             Ok(s) => {
-                if s.certs().any(|c| c.to_der() == DER) {
+                if s.certs().any(|c| c.to_der() == cert) {
                     return Ok(true);
                 }
             }
@@ -28,22 +30,6 @@ fn contains(store: &str) -> std::io::Result<bool> {
         }
     }
     Ok(false)
-}
-fn custom(requested: bool, installed: bool, blocked: bool) -> bool {
-    requested && !installed && !blocked
-}
-#[cfg(windows)]
-pub(super) fn usable() -> bool {
-    verified(DER)
-        && custom(
-            true,
-            contains("ROOT").unwrap_or(true),
-            contains("Disallowed").unwrap_or(true),
-        )
-}
-#[cfg(not(windows))]
-pub(super) fn usable() -> bool {
-    false
 }
 use hyper_util::client::proxy::matcher::Matcher;
 // reqwest's native TLS connector is reused for TLS to an HTTPS proxy.
@@ -65,11 +51,183 @@ fn route(matcher: &Matcher, base: &str) -> Route {
         Some(_) => Route::SystemOnly,
     }
 }
-pub(super) fn attach(b: reqwest::ClientBuilder, base: &str) -> Result<reqwest::ClientBuilder> {
-    if !usable() || route(&Matcher::from_system(), base) != Route::Direct {
-        return Err(Error::Address);
+use rustls::{
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::{
+        WebPkiServerVerifier,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+const ISSUERS: [(&[u8], &str); 2] = [
+    (
+        include_bytes!("../assets/russian-trusted-sub-2022.der"),
+        "bbbde2103e790b999ec62bd03cf625a5a2e7c316e10afe6a490eedead8b3fd9b",
+    ),
+    (
+        include_bytes!("../assets/russian-trusted-sub-2024.der"),
+        "2155785036c900dbb5f1bb2a1569c80c55595bd6bf94867a29bbddbc7d88a3f2",
+    ),
+];
+pub(super) fn usable() -> bool {
+    use sha2::{Digest, Sha256};
+    verified(DER)
+        && ISSUERS
+            .iter()
+            .all(|(bytes, sha)| format!("{:x}", Sha256::digest(bytes)) == *sha)
+}
+fn allowed() -> bool {
+    usable()
+        && !contains("Disallowed", DER).unwrap_or(true)
+        && ISSUERS
+            .iter()
+            .all(|(cert, _)| !contains("Disallowed", cert).unwrap_or(true))
+}
+pub(super) type Report = Arc<Mutex<Option<CertificateIssue>>>;
+#[derive(Debug)]
+struct ScopedVerifier {
+    host: ServerName<'static>,
+    inner: Arc<WebPkiServerVerifier>,
+    windows: rustls_platform_verifier::Verifier,
+    report: Report,
+}
+impl ScopedVerifier {
+    fn new(base: &str, report: Report, root: &'static [u8]) -> Result<Self> {
+        if !allowed() {
+            return Err(Error::Address);
+        }
+        let url = Url::parse(base).map_err(|_| Error::Address)?;
+        if url.scheme() != "https" {
+            return Err(Error::Address);
+        }
+        let host = ServerName::try_from(url.host_str().ok_or(Error::Address)?.to_owned())
+            .map_err(|_| Error::Address)?;
+        let mut roots = RootCertStore::empty();
+        roots.add(root.into()).map_err(|_| Error::Address)?;
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+            .build()
+            .map_err(|_| Error::Address)?;
+        // Installed roots retain their Windows trust restrictions. Otherwise
+        // only the pinned root is added to an in-memory Windows chain engine.
+        let windows = if contains("ROOT", root).map_err(|_| Error::Address)? {
+            rustls_platform_verifier::Verifier::new(provider())
+        } else {
+            rustls_platform_verifier::Verifier::new_with_extra_roots([root.into()], provider())
+        }
+        .map_err(|_| Error::Address)?;
+        Ok(Self {
+            windows,
+            host,
+            inner,
+            report,
+        })
     }
-    Ok(b.add_root_certificate(reqwest::Certificate::from_der(DER)?))
+}
+#[allow(deprecated)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+fn complete_chain<'a>(sent: &[CertificateDer<'a>]) -> Vec<CertificateDer<'a>> {
+    let mut chain = sent.to_vec();
+    for (bytes, _) in ISSUERS {
+        if !chain.iter().any(|c| c.as_ref() == bytes) {
+            chain.push(bytes.into())
+        }
+    }
+    chain
+}
+impl ServerCertVerifier for ScopedVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf: &CertificateDer<'_>,
+        sent: &[CertificateDer<'_>],
+        host: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        use CertificateIssue::*;
+        use rustls::{CertificateError as C, Error as E};
+        let chain = complete_chain(sent);
+        let checked = if &self.host != host {
+            Err(E::InvalidCertificate(C::NotValidForName))
+        } else {
+            self.inner
+                .verify_server_cert(leaf, &chain, host, ocsp, now)
+                .and_then(|_| {
+                    self.windows
+                        .verify_server_cert(leaf, &chain, host, ocsp, now)
+                })
+        };
+        let proof = checked.inspect_err(|err| {
+            let issue = match err {
+                E::InvalidCertificate(
+                    C::Expired
+                    | C::ExpiredContext { .. }
+                    | C::NotValidYet
+                    | C::NotValidYetContext { .. },
+                ) => Validity,
+                E::InvalidCertificate(C::NotValidForName | C::NotValidForNameContext { .. }) => {
+                    Name
+                }
+                E::InvalidCertificate(C::Revoked) => Blocked,
+                _ => Untrusted,
+            };
+            *self.report.lock().unwrap() = Some(issue);
+        })?;
+        *self.report.lock().unwrap() = None;
+        Ok(proof)
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        cert: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(m, cert, d)
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        cert: &CertificateDer<'_>,
+        d: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(m, cert, d)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+fn config(base: &str, report: Report) -> Result<ClientConfig> {
+    let verifier = ScopedVerifier::new(base, report, DER)?;
+    Ok(ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::Address)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth())
+}
+pub(super) fn attach(
+    b: reqwest::ClientBuilder,
+    base: &str,
+    report: Report,
+) -> Result<reqwest::ClientBuilder> {
+    let b = b.no_proxy();
+    let matcher = Matcher::from_system();
+    let b = match route(&matcher, base) {
+        Route::Direct => b,
+        Route::Tunnel => {
+            let proxy = matcher
+                .intercept(&base.parse().map_err(|_| Error::Address)?)
+                .ok_or(Error::Address)?;
+            let mut p = reqwest::Proxy::https(proxy.uri().to_string())?;
+            if let Some(auth) = proxy.basic_auth() {
+                p = p.custom_http_auth(auth.clone());
+            }
+            b.proxy(p)
+        }
+        Route::SystemOnly => return Err(Error::Address),
+    };
+    Ok(b.use_preconfigured_tls(config(base, report)?))
 }
 pub(super) fn same_origin(base: &str, to: &Url) -> bool {
     to.username().is_empty()
@@ -85,7 +243,27 @@ pub enum CertificateIssue {
     Blocked,
 }
 
-#[cfg(windows)]
+// Schannel wraps the original Windows status in an opaque native-tls error.
+// Classification is for feedback and suppressing retries only, never for trust.
+pub(super) fn native_issue(err: &reqwest::Error) -> Option<CertificateIssue> {
+    use std::error::Error as _;
+    let mut cause = err.source();
+    while let Some(e) = cause {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && let Some(code) = io.raw_os_error()
+            && let Some(issue) = classify(code)
+        {
+            return Some(issue);
+        }
+        if e.is::<native_tls::Error>() {
+            let text = e.to_string();
+            let (_, n) = text.rsplit_once("(os error ")?;
+            return classify(n.strip_suffix(')')?.parse().ok()?);
+        }
+        cause = e.source();
+    }
+    None
+}
 fn classify(code: i32) -> Option<CertificateIssue> {
     use windows_sys::Win32::Foundation::*;
     match code {
@@ -103,104 +281,44 @@ fn classify(code: i32) -> Option<CertificateIssue> {
     }
 }
 
-// No HTTP or credentials. Verify the same leaf at the same endpoint twice before
-// trying the scoped client. Every subsequent connection still verifies TLS.
-#[cfg(windows)]
-fn diagnose(base: &str, opted_in: bool) -> Option<CertificateIssue> {
-    use schannel::{
-        cert_store::Memory,
-        schannel_cred::{Direction, SchannelCred},
-        tls_stream::Builder,
-    };
-    use std::{
-        io,
-        net::{TcpStream, ToSocketAddrs},
-    };
-    let policy = crate::policy::Policy::read();
-    let url = Url::parse(base).ok()?;
-    if !policy.allows(base)
-        || url.scheme() != "https"
-        || route(&Matcher::from_system(), base) != Route::Direct
-    {
-        return None;
-    }
-    let host = url.host_str()?;
-    let timeout = Duration::from_secs(2);
-    // The first DNS result may be an unavailable IPv6 address.
-    let stream = (host, url.port_or_known_default()?)
-        .to_socket_addrs()
-        .ok()?
-        .take(4)
-        .find_map(|addr| TcpStream::connect_timeout(&addr, timeout).ok())?;
-    let addr = stream.peer_addr().ok()?;
-    let leaf = Arc::new(Mutex::new(Vec::new()));
-    let handshake = |stream: TcpStream, extra: bool| -> io::Result<()> {
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        let mut builder = Builder::new();
-        builder.domain(host);
-        if extra {
-            let mut store = Memory::new()?;
-            store.add_encoded_certificate(DER)?;
-            builder.cert_store(store.into_store());
-        }
-        let peer = leaf.clone();
-        builder.verify_callback(move |validation| {
-            let checked = validation.result();
-            let chain = validation.chain().ok_or(io::ErrorKind::InvalidData)?;
-            let mut certs = chain.certificates();
-            let first = certs.next().ok_or(io::ErrorKind::InvalidData)?;
-            let mut saved = peer.lock().map_err(|_| io::ErrorKind::Other)?;
-            if extra {
-                if saved.as_slice() != first.to_der()
-                    || (checked.is_ok() && certs.last().is_none_or(|ca| ca.to_der() != DER))
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-            } else {
-                *saved = first.to_der().to_vec();
-            }
-            checked
-        });
-        let cred = SchannelCred::builder().acquire(Direction::Outbound)?;
-        match builder.connect(cred, stream) {
-            Ok(_) => Ok(()),
-            Err(schannel::tls_stream::HandshakeError::Failure(e)) => Err(e),
-            Err(_) => Err(io::ErrorKind::WouldBlock.into()),
-        }
-    };
-    let error = handshake(stream, false).err()?;
-    let reason = classify(error.raw_os_error()?)?;
-    if reason != CertificateIssue::Untrusted
-        || !policy.embedded_root
-        || !usable()
-        || leaf.lock().ok()?.is_empty()
-    {
-        return Some(reason);
-    }
-    let second = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    match handshake(second, true) {
-        Ok(()) if !opted_in => Some(CertificateIssue::EmbeddedRoot),
-        Ok(()) => None,
-        Err(e) => e.raw_os_error().and_then(classify),
-    }
-}
-pub(super) async fn diagnose_failure(base: String, opted_in: bool) -> Option<CertificateIssue> {
-    #[cfg(windows)]
-    if base.starts_with("https://") {
-        return tokio::time::timeout(
-            Duration::from_secs(6),
-            tokio::task::spawn_blocking(move || diagnose(&base, opted_in)),
-        )
-        .await
-        .ok()?
-        .ok()?;
-    }
-    None
-}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Windows with a matching installed root, read-only"]
+    fn profiles25_installed_root() {
+        assert!(contains("ROOT", DER).unwrap());
+        let build = |url| ScopedVerifier::new(url, Default::default(), DER).unwrap();
+        let a = build("https://first.example.invalid");
+        let b = build("https://second.example.invalid");
+        assert_ne!(a.host, b.host);
+        assert!(!Arc::ptr_eq(&a.report, &b.report));
+        *a.report.lock().unwrap() = Some(CertificateIssue::Untrusted);
+        assert!(b.report.lock().unwrap().is_none());
+    }
+    #[test]
+    fn bundled_issuers_are_not_trust_anchors() {
+        use windows_sys::Win32::Foundation::*;
+        let chain = complete_chain(&[ISSUERS[0].0.into()]);
+        assert_eq!(chain.len(), 2);
+        for issuer in &chain {
+            assert_ne!(issuer.as_ref(), DER);
+        }
+        let mut roots = RootCertStore::empty();
+        roots.add(DER.into()).unwrap();
+        assert_eq!(roots.len(), 1);
+        for (code, issue) in [
+            (CERT_E_UNTRUSTEDROOT, CertificateIssue::Untrusted),
+            (CERT_E_CHAINING, CertificateIssue::Untrusted),
+            (CERT_E_EXPIRED, CertificateIssue::Validity),
+            (CERT_E_CN_NO_MATCH, CertificateIssue::Name),
+            (TRUST_E_EXPLICIT_DISTRUST, CertificateIssue::Blocked),
+            (CERT_E_REVOKED, CertificateIssue::Blocked),
+        ] {
+            assert_eq!(classify(code), Some(issue))
+        }
+        assert_eq!(classify(10061), None);
+    }
     #[test]
     fn trust_anchor_proxy() {
         let url = "https://chat.test:9443/mattermost";
@@ -226,14 +344,7 @@ mod tests {
         let mut changed = DER.to_vec();
         changed[42] ^= 1;
         assert!(!verified(&changed));
-        for (on, installed, denied, want) in [
-            (false, false, false, false),
-            (true, false, false, true),
-            (true, true, false, false),
-            (true, false, true, false),
-        ] {
-            assert_eq!(custom(on, installed, denied), want)
-        }
+        assert!(usable());
         let base = "https://chat.test:9443/app";
         assert!(same_origin(
             base,

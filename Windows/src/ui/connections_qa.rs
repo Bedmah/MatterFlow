@@ -1460,3 +1460,283 @@ vec![Event::PointerMoved(pos),Event::PointerButton{pos,button:PointerButton::Pri
             .unwrap();
     }
 }
+
+#[test]
+#[ignore = "Local TLS server with a deliberately untrusted certificate"]
+fn offline_webview25_certificate() {
+    use crate::ui::express::{AccessProblem, Express, Phase};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let port = std::env::var("MF_TLS_TEST_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let ctx = Context::default();
+    let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+    let parent = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            740,
+            520,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!parent.is_null());
+    let mut web = Express::new(false);
+    web.root = std::env::temp_dir().join(format!("mf-web25-{}", std::process::id()));
+    std::fs::create_dir(&web.root).unwrap();
+    for _ in 0..2 {
+        web.start(
+            &ctx,
+            &format!("https://127.0.0.1:{port}/"),
+            "",
+            false,
+            false,
+        );
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(22) {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            web.pump(&ctx, parent, 0);
+            if !web.active() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        println!("TLS webview {:?} warning {:?}", web.phase, web.warning);
+        assert_eq!(web.phase, Phase::Access(AccessProblem::Chain));
+        assert!(!web.active() && !web.signed);
+    }
+    unsafe {
+        DestroyWindow(parent);
+    }
+}
+
+#[test]
+#[ignore = "isolated WebView2 profiles on loopback"]
+fn offline_webview25_profiles() {
+    use crate::ui::express::{LAB, Phase};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let listener = TcpListener::bind("127.0.0.1:18073").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let ctx = Context::default();
+    let mut a = App::new(&ctx, false);
+    let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+    let parent = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            class.as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            740,
+            520,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!parent.is_null());
+    a.desktop.hwnd = parent;
+    let first = Page::Express;
+    let dir = std::env::temp_dir().join(format!("mf25-{:016x}", rand::random::<u64>()));
+    std::fs::create_dir(&dir).unwrap();
+    let d = &mut a.dock;
+    d.webs.get_mut(&first).unwrap().root = dir.clone();
+    let second = d.add(Account::fresh(true)).unwrap();
+    assert_eq!(d.webs[&second].root, dir);
+    assert_eq!(d.cfg.accounts[1].url, LAB);
+    d.initialized = true;
+
+    let mut visits = [0; 3];
+    let mut child_seen = false;
+    for (stage, p) in [first, second, first, second, first, second]
+        .into_iter()
+        .enumerate()
+    {
+        let expected = if p == first { 1 } else { 2 };
+        if stage == 2 || stage == 3 {
+            d.webs.get_mut(&p).unwrap().stop(Phase::Off);
+        }
+        d.select(&ctx, &mut a.state, p);
+        let began = Instant::now();
+        let mut frames = 0;
+        while began.elapsed() < Duration::from_secs(18) {
+            unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(100)))
+                    .unwrap();
+                let mut buf = [0; 4096];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let text = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    let mut headers = String::new();
+                    let page = if text.starts_with("get / ") {
+                        if visits[expected] == 0 {
+                            assert!(!text.contains("cookie: fixture="), "cross-profile cookie");
+                        } else {
+                            assert!(
+                                text.contains(&format!("cookie: fixture={expected}")),
+                                "lost profile cookie"
+                            );
+                        }
+                        visits[expected] += 1;
+                        headers = format!(
+                            "Set-Cookie: fixture={expected}; Path=/; Max-Age=3600; HttpOnly\r\n"
+                        );
+                        if stage == 1 {
+                            "<script>window.postMessage({type:'appLoaded',payload:false},location.origin);window.open('/popup','signin');</script>"
+                        } else {
+                            "<script>window.postMessage({type:'login'},location.origin)</script>"
+                        }
+                    } else if text.starts_with("get /popup ") {
+                        assert!(text.contains("cookie: fixture=2"));
+                        child_seen = true;
+                        "<title>Local sign in</title>"
+                    } else {
+                        "ok"
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\n{headers}Cache-Control: no-store\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n{page}"
+                    );
+                }
+            }
+            d.update(&ctx, &mut a.state, &mut a.desktop);
+            let _ = ctx.run(Default::default(), |ctx| {
+                d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
+            });
+            let w = &d.webs[&p];
+            if w.loaded
+                && w.shown
+                && (if stage == 1 {
+                    child_seen && w.windows() == 2 && w.phase == Phase::Login
+                } else {
+                    w.signed
+                })
+            {
+                frames += 1;
+                if frames > 5 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(18));
+        }
+        let w = &d.webs[&p];
+        println!(
+            "stage={stage} visits={visits:?} active={} shown={} phase={:?} child={child_seen} windows={}",
+            w.active(),
+            w.shown,
+            w.phase,
+            w.windows()
+        );
+        assert!(frames > 5);
+        if stage == 1 {
+            a.desktop.hidden = true;
+            let _ = ctx.run(Default::default(), |ctx| {
+                d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
+            });
+            a.desktop.hidden = false;
+            assert!(d.webs[&second].active(), "minimize lost login");
+            assert_eq!(d.webs[&second].windows(), 2);
+        }
+        if stage == 2 {
+            assert_eq!(d.webs[&second].windows(), 2, "switch lost popup");
+        }
+    }
+    assert_eq!(visits, [0, 2, 2]);
+    d.cfg.accounts[1].background = false;
+    d.cfg.accounts[1].consent = false;
+    a.desktop.hidden = true;
+    let _ = ctx.run(Default::default(), |ctx| {
+        d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
+    });
+    assert!(!d.webs[&second].active() && d.webs[&second].resume_visible);
+    a.desktop.hidden = false;
+    let _ = ctx.run(Default::default(), |ctx| {
+        d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
+    });
+    assert!(d.webs[&second].active() && !d.webs[&second].resume_visible);
+    d.detached.insert(second);
+    let w = d.webs.get_mut(&second).unwrap();
+    let failure = Phase::Access(express::AccessProblem::Chain);
+    w.stop(failure);
+    w.detach_closed = true;
+    d.page = first;
+    d.update(&ctx, &mut a.state, &mut a.desktop);
+    assert_eq!(d.page, second);
+    assert!(!d.detached.contains(&second));
+    assert_eq!(d.webs[&second].phase, failure);
+    assert!(!d.webs[&second].active());
+    for w in d.webs.values_mut() {
+        w.stop(Phase::Off);
+    }
+    a.desktop.hwnd = std::ptr::null_mut();
+    unsafe {
+        DestroyWindow(parent);
+    }
+}
+
+#[test]
+fn welcome_does_not_retarget_saved_account() {
+    let mut d = Services::new(Prefs::default(), false);
+    d.cfg.accounts[0].url = "https://first.example.invalid/".into();
+    d.cfg.accounts[0].trusted = "https://login.example.invalid".into();
+    let url = "https://second.example.invalid/";
+    let second = d.welcome_web(url.into()).unwrap();
+    assert_ne!(second, Page::Express);
+    assert_eq!(d.cfg.accounts[0].url, "https://first.example.invalid/");
+    assert_eq!(d.cfg.accounts[0].trusted, "https://login.example.invalid");
+    assert!(d.cfg.accounts[1].trusted.is_empty());
+    assert!(!d.cfg.accounts[1].consent);
+    assert_eq!(d.welcome_web(url.into()), Some(second));
+    assert_eq!(d.cfg.accounts.len(), 2);
+}
+
+#[test]
+fn profiles25_independent_signin_forms() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, false);
+    app.state.isolated = true;
+    app.state.slot = 0;
+    let host = "https://same.example.invalid";
+    app.state.form.address = host.into();
+    app.state.form.system_only_for = Some(host.into());
+    app.state.form.password.push_str("fixture");
+    let other = app.dock.add_native(&ctx, &app.state, 1).unwrap();
+    let state = app.dock.controller_mut(&mut app.state, other).unwrap();
+    assert_eq!(state.slot, 1);
+    state.form.address = host.into();
+    assert!(state.form.system_only_for.is_none());
+    assert!(state.form.password.is_empty());
+    state.form.code.push_str("123456");
+    assert!(app.state.form.code.is_empty());
+    assert_eq!(app.state.form.system_only_for.as_deref(), Some(host));
+    assert_eq!(app.state.form.password.as_str(), "fixture");
+}

@@ -89,7 +89,10 @@ impl App {
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
-        let following = s.chat.extra.tracked.iter().any(|v| v.id == id)
+        let quiet = self.dock.cfg.signals.thread_quiet(&s.chat.dm_scope, &id);
+        let mut toggle_quiet = false;
+        let can_follow = !s.running("command");
+        let following = s.chat.extra.topic(&id).is_some()
             || s.chat
                 .results
                 .iter()
@@ -149,17 +152,24 @@ impl App {
                         u.focus = u.search;
                     }
                     if s.chat.extra.crt {
-                        follow = tool(
-                            ui,
-                            if following { "bell" } else { "bell-off" },
-                            if following {
-                                t("Отписаться", "Unfollow")
-                            } else {
-                                t("Подписаться", "Follow")
-                            },
-                            29.,
-                        )
-                        .clicked();
+                        let bell = tool(ui, if quiet || !following { "bell-off" } else { "bell" },
+                            if quiet { t("Обсуждение заглушено на этом устройстве", "Muted on this device") }
+                            else { t("Уведомления обсуждения", "Thread notifications") }, 29.);
+                        Popup::menu(&bell).width(258.).show(|ui| {
+                            if ui.button(if quiet { t("Включить уведомления здесь", "Unmute on this device") }
+                                else { t("Заглушить на этом устройстве", "Mute on this device") }).clicked() {
+                                toggle_quiet = true;
+                                ui.close();
+                            }
+                            ui.label(small(t("Баннеры и звук, включая @. Счётчики остаются.", "Banners and sound, including @. Badges stay visible.")));
+                            ui.separator();
+                            if ui.add_enabled(can_follow, Button::new(if following {
+                                t("Отписаться в Mattermost", "Unfollow in Mattermost")
+                            } else { t("Подписаться в Mattermost", "Follow in Mattermost") })).clicked() {
+                                follow = true;
+                                ui.close();
+                            }
+                        });
                     }
                     jump |= tool(
                         ui,
@@ -220,6 +230,10 @@ impl App {
                 s.chat.desk.page = Shelf::Discussion
             }
             return;
+        }
+        if toggle_quiet {
+            self.dock.cfg.signals.toggle_thread(&s.chat.dm_scope, &id);
+            s.chat.signals.clone_from(&self.dock.cfg.signals);
         }
         if follow {
             s.command(Command::Follow(id.clone(), !following))
@@ -631,6 +645,7 @@ impl App {
         let confirm = Id::new(("read-all-topics", &s.chat.dm_scope, &s.chat.team));
         let mut leave = false;
         let mut more = false;
+        let mut mute = None;
         let mut un = None;
         let mut read = None;
         let filter = &mut self.nav.discussion_filter;
@@ -933,7 +948,7 @@ impl App {
                                             .clicked()
                                     {
                                         read =
-                                            Some((v.id.clone(), v.last_reply_at.max(p.create_at)));
+                                            Some((v.id.clone(), v.last_reply_at.max(p.create_at), false));
                                         ui.close()
                                     }
                                     if !unread
@@ -943,7 +958,7 @@ impl App {
                                             .clicked()
                                     {
                                         read =
-                                            Some((v.id.clone(), v.last_reply_at.saturating_sub(1)));
+                                            Some((v.id.clone(), v.last_reply_at, true));
                                         ui.close()
                                     }
                                     let saved = c.extra.pref("flagged_post", &v.id).is_some();
@@ -970,7 +985,13 @@ impl App {
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button(t("Отписаться", "Unfollow")).clicked() {
+                                    let quiet = c.signals.thread_quiet(&c.dm_scope, &v.id);
+                                    if ui.button(if quiet { t("Включить уведомления здесь", "Unmute on this device") }
+                                        else { t("Заглушить на этом устройстве", "Mute on this device") }).clicked() {
+                                        mute = Some(v.id.clone());
+                                        ui.close()
+                                    }
+                                    if ui.add_enabled(!s.running("command"), Button::new(t("Отписаться в Mattermost", "Unfollow in Mattermost"))).clicked() {
                                         un = Some(v.id.clone());
                                         ui.close()
                                     }
@@ -1005,8 +1026,12 @@ impl App {
             s.jump(id);
             return;
         }
-        if let Some((id, at)) = read {
-            s.read_discussion(id, at)
+        if let Some(id) = mute {
+            self.dock.cfg.signals.toggle_thread(&s.chat.dm_scope, &id);
+            s.chat.signals.clone_from(&self.dock.cfg.signals);
+        }
+        if let Some((id, at, unread)) = read {
+            s.read_discussion(id, at, unread)
         }
         if let Some(id) = un {
             s.command(Command::Follow(id, false))

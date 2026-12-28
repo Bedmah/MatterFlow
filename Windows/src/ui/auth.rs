@@ -40,7 +40,7 @@ fn trust_option(
         if switch.changed(){*enabled=value;}
         ui.label(small(if !allowed {t("Функция отключена администратором.","Disabled by your administrator.")}
             else if !https {t("Укажите адрес HTTPS.","Enter an HTTPS address.")}
-            else {t("Сначала Windows. При отсутствии корня — только для этого сервера и аккаунта.","Windows first. Only for this account and server if the root is missing.")}));
+            else {t("Сначала Windows. Если цепочка неполная, проверим её со встроенными сертификатами только для этого аккаунта и сервера.","Windows first. If the chain is incomplete, try bundled certificates for this account and server only.")}));
     });
     verified
 }
@@ -157,14 +157,7 @@ impl App {
                                 if let Some(url) = express::canonical(address, d.lab)
                                     && (d.lab || matterflow::policy::Policy::read().allows(&url))
                                 {
-                                    let page = if let Some(a) = d.cfg.accounts.first_mut() {
-                                        a.url = url;
-                                        Some(a.id)
-                                    } else {
-                                        let mut a = services::Account::fresh(d.lab);
-                                        a.url = url;
-                                        d.add(a)
-                                    };
+                                    let page = d.welcome_web(url);
                                     if let Some(p) = page {
                                         if self.state.api.is_none() && !self.state.form.saved {
                                             d.cfg.mm = false;
