@@ -318,6 +318,7 @@ fn events22_second_express_form() {
         click(&mut a, "qa_create_web");
         assert!(a.dock.adding);
         assert_eq!(a.dock.edit.as_ref().unwrap().name, "eXpress 2");
+        assert_eq!(a.dock.edit.as_ref().unwrap().url, express::LAB);
         click(&mut a, "qa_save_instance");
         assert_eq!(a.dock.cfg.accounts.len(), 2, "{width} {:?}", a.dock.error);
         assert_ne!(a.dock.cfg.accounts[0].id, a.dock.cfg.accounts[1].id);
@@ -1321,14 +1322,14 @@ fn capture(
     let retained=filename=="signals-7.png";
 let pins=filename=="signals-21.png";
     let alerts=match filename.as_str() {"signals-24.png"=>1,"signals-25.png"=>2,"signals-26.png"=>3,"signals-27.png"=>4,_=>0};
-let frames = if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
+let frames = if matches!(filename.as_str(),"ktalk-start.png"|"ktalk-call.png"){16}else if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if matches!(filename.as_str(),"cover22.png"|"media-video.png"){54}else if motion {98} else if menu { 8 } else { 5 };
     for i in 0..frames {
         let profile=filename.starts_with("profile-");
         let hover = filename.starts_with("ticks-") || profile;
         let at = ctx.data(|d| d.get_temp::<Rect>(Id::new(if profile{"qa_me"}else{"qa_read_mark"})));
         let out = ctx.run(
             RawInput {
-                time: (hover || menu || motion || alerts>0).then_some(i as f64 * if motion {1./30.} else if menu || alerts>0 {0.05} else {1.0}),
+                time: if filename.starts_with("open26-") {Some(i as f64 * 0.16)} else {(hover || menu || motion || alerts>0).then_some(i as f64 * if motion {1./30.} else if menu || alerts>0 {0.05} else {1.0})},
                 events: if alerts>0{
     let intent = if alerts>=3 {
         Some((4, Id::new(("qa_notification",if alerts==3{"folders"}else{"events"})),PointerButton::Primary))
@@ -1671,6 +1672,49 @@ fn offline_webview25_profiles() {
         }
     }
     assert_eq!(visits, [0, 2, 2]);
+    // The test never calls the shell balloon path or a real service.
+    d.page = Page::Mattermost;
+    for p in [first, second] {
+        let w = d.webs.get_mut(&p).unwrap();
+        assert!(w.hosted_notifications);
+        w.change_permission(0, Some(true));
+    }
+    let start = Instant::now();
+    let mut fired = false;
+    while start.elapsed() < Duration::from_secs(8) {
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        d.update(&ctx, &mut a.state, &mut a.desktop);
+        let _ = ctx.run(Default::default(), |ctx| {
+            d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
+        });
+        if !fired && [first, second].iter().all(|p| d.webs[p].decisions[0]==Some(true)) {
+            use webview2_com::ExecuteScriptCompletedHandler;
+            let script:Vec<u16> = "if (document.hidden) window.qa = new Notification('Local QA',{tag:'shared',silent:true})\0".encode_utf16().collect();
+            for p in [first,second] {
+                assert!(!d.webs[&p].shown);
+                let view=d.webs[&p].lab_view().unwrap();
+                unsafe {
+                    view.ExecuteScript(windows::core::PCWSTR(script.as_ptr()),
+                        &ExecuteScriptCompletedHandler::create(Box::new(|_,_|Ok(())))).unwrap();
+                }
+            }
+            fired=true;
+        }
+        a.desktop.enqueue_web(d,false);
+        if [first,second].iter().all(|&p|a.desktop.web_pending(p)==1){break}
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    for p in [first,second] {
+        assert_eq!(a.desktop.web_pending(p),1,"hidden profile {p:?}, fired={fired}, stats={}",d.webs[&p].stats());
+    }
+    println!("Two hidden profiles, same tag, separate delivery queues OK");
+    d.page = second;
     d.cfg.accounts[1].background = false;
     d.cfg.accounts[1].consent = false;
     a.desktop.hidden = true;
@@ -1683,6 +1727,15 @@ fn offline_webview25_profiles() {
         d.apply_visibility(ctx, &mut a.state, &mut a.desktop)
     });
     assert!(d.webs[&second].active() && !d.webs[&second].resume_visible);
+    d.page = Page::Settings;
+    d.webs.get_mut(&second).unwrap().stop(Phase::Off);
+    d.resume_background(&ctx,second);
+    assert!(!d.webs[&second].active(), "background disabled");
+    d.cfg.accounts[1].background = true;
+    d.cfg.accounts[1].consent = true;
+    d.resume_background(&ctx,second);
+    assert!(d.webs[&second].active(), "explicit opt-in must restart a parked profile");
+    assert_eq!(d.page, Page::Settings);
     d.detached.insert(second);
     let w = d.webs.get_mut(&second).unwrap();
     let failure = Phase::Access(express::AccessProblem::Chain);
@@ -1701,6 +1754,23 @@ fn offline_webview25_profiles() {
     unsafe {
         DestroyWindow(parent);
     }
+}
+
+#[test]
+fn web26_background_choice_survives_settings_detour() {
+    let ctx=Context::default();
+    let mut a=App::new(&ctx,false);
+    let d=&mut a.dock;
+    d.page=Page::Express;
+    d.webs.get_mut(&Page::Express).unwrap().phase=Phase::Unknown;
+    d.cfg.accounts[0].background=true;
+    d.cfg.accounts[0].consent=false;
+    d.select(&ctx,&mut a.state,Page::Settings);
+    assert_eq!(d.ask_background,None);
+    d.select(&ctx,&mut a.state,Page::Mattermost);
+    assert_eq!(d.ask_background,Some(Page::Express));
+    assert!(!d.cfg.accounts[0].consent);
+    assert_eq!(Account::fresh(false).url,express::HOME);
 }
 
 #[test]
@@ -1740,3 +1810,6 @@ fn profiles25_independent_signin_forms() {
     assert_eq!(app.state.form.system_only_for.as_deref(), Some(host));
     assert_eq!(app.state.form.password.as_str(), "fixture");
 }
+
+#[path = "ktalk_qa.rs"] mod ktalk_tests;
+#[path = "split_qa.rs"] mod split_tests;

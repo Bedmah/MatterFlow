@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 mod oauth;
 #[path = "service.rs"]
 mod service;
+#[path = "ktalk.rs"]
+pub mod ktalk;
 
 #[derive(Default)]
 pub struct ChannelRoster {

@@ -1,13 +1,14 @@
 thread_local! {static IS_LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 use crate::controller::{Controller, Delivery, Panel};
 use eframe::egui::{self, *};
-use matterflow::{api::Error, model::*, timeline::LIMIT};
+use matterflow::{api::Error, model::*};
 use std::time::Duration;
 mod spell;
 mod auth;
 mod icons;
 mod inbox;
 mod kit;
+mod ktalk;
 pub mod protocol;
 mod settings;
 mod status;
@@ -30,6 +31,8 @@ mod discussions;
 mod editor;
 pub mod express;
 mod feed;
+mod split;
+mod peek;
 mod forward;
 mod invite;
 mod lookup;
@@ -406,6 +409,8 @@ pub struct App {
     viewer: Option<viewer::Viewer>,
     logo: TextureHandle,
     brand: Option<TextureHandle>,
+    side_layout: feed::LayoutCache,
+    side_pending: Option<(u64,feed::Action)>,
     layout: feed::LayoutCache,
     thread_layout: feed::LayoutCache,
     nav: nav::State,
@@ -455,6 +460,8 @@ impl App {
             lang: Lang(false),
             logo,
             brand: ctx.data(|d| d.get_temp::<TextureHandle>(Id::new("mm_brand"))),
+            side_layout: Default::default(),
+            side_pending: None,
             layout: Default::default(),
             thread_layout: Default::default(),
             nav: Default::default(),

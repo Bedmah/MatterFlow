@@ -33,6 +33,8 @@ pub(crate) struct Native {
     viewer: Option<viewer::Viewer>,
     layout: feed::LayoutCache,
     thread_layout: feed::LayoutCache,
+    side_layout: feed::LayoutCache,
+    side_pending: Option<(u64, feed::Action)>,
     nav: nav::State,
     settings_page: usize,
     focus: bool,
@@ -62,6 +64,8 @@ impl Native {
             viewer: None,
             layout: Default::default(),
             thread_layout: Default::default(),
+            side_layout: Default::default(),
+            side_pending: None,
             nav: Default::default(),
             settings_page: 0,
             focus: true,
@@ -78,6 +82,8 @@ impl Native {
         swap(&mut self.viewer, &mut app.viewer);
         swap(&mut self.layout, &mut app.layout);
         swap(&mut self.thread_layout, &mut app.thread_layout);
+        swap(&mut self.side_layout, &mut app.side_layout);
+        swap(&mut self.side_pending, &mut app.side_pending);
         swap(&mut self.nav, &mut app.nav);
         swap(&mut self.settings_page, &mut app.settings_page);
         swap(&mut self.focus, &mut app.focus);
@@ -156,12 +162,7 @@ impl Services {
     pub fn label(&self, p: Page) -> String {
         let base = if p.web() { "eXpress" } else { "Mattermost" };
         let label = self.name(p).trim();
-        if label.is_empty()
-            || label.chars().count() > 64
-            || !label
-                .chars()
-                .all(|c| c.is_alphanumeric() || " -_()·".contains(c))
-        {
+        if label.is_empty() || !valid_tab_name(label) {
             return base.into();
         }
         label.to_owned()

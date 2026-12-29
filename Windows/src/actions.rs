@@ -39,6 +39,7 @@ pub struct Extra {
     pub submission: Value,
     pub form_errors: Value,
     pub plugins: Vec<String>,
+    pub meeting: Option<meeting::Meeting>,
     pub call_state: Option<(String, matterflow::api::CallSnapshot)>,
     pub books: Option<(bool, usize, bool, Value)>,
     pub reaction_log: VecDeque<(Reaction, bool)>,
@@ -101,7 +102,9 @@ pub struct Extra {
     pub picker_group: usize,
     pub more_custom: Option<usize>,
     pub tone: usize,
+    pub meta_attempts: VecDeque<(String,Instant)>,
     pub viewer_thread: bool,
+    pub viewer_lane: Option<ViewerLane>,
     pub viewer: Option<(Vec<FileInfo>, usize, f32)>,
 }
 impl Extra {
@@ -227,6 +230,7 @@ pub(super) enum Update {
     Trigger(Value, Box<Command>),
     Form(Value),
     Plugins(Vec<String>),
+    Meeting(u64,Result<Option<url::Url>>),
     CallState(String, matterflow::api::CallSnapshot),
     Books(String, bool, usize, bool, Value),
     Avatar,
@@ -362,22 +366,23 @@ impl Controller {
             Ok(Reply::Profiles(a.people(&q).await?))
         })
     }
-    pub fn typing(&mut self, root: String) {
+    pub fn typing(&mut self, root: String) {self.typing_in(self.chat.current.clone(),root)}
+    pub fn typing_in(&mut self,channel:String,root:String){
         if self
             .chat
             .extra
             .last_type
             .as_ref()
             .is_some_and(|(ch, id, t)| {
-                ch == &self.chat.current && id == &root && t.elapsed() < Duration::from_secs(3)
+                ch == &channel && id == &root && t.elapsed() < Duration::from_secs(3)
             })
             || self.chat.extra.cfg["EnableUserTypingMessages"] == "false"
         {
             return;
         }
-        self.chat.extra.last_type = Some((self.chat.current.clone(), root.clone(), Instant::now()));
+        self.chat.extra.last_type = Some((channel.clone(), root.clone(), Instant::now()));
         if let Some(tx) = &self.typing {
-            let _ = tx.try_send((self.chat.current.clone(), root));
+            let _ = tx.try_send((channel.clone(), root));
         }
     }
     pub fn profile_user(&mut self, u: User) {
@@ -1130,9 +1135,15 @@ impl Controller {
     pub fn next_replies(&mut self){
         if self.running("panel") || !self.chat.thread_ui.after{return}
         let Panel::Thread(id)=self.chat.panel.clone()else{return};
-        let Some(p)=self.chat.results.iter().rev().find(|p|p.root_id==id)else{return};
+        let Some(p) = self.chat.thread_cursor_before_gap(&id) else {
+            // Deleting every row in the old window also removes its cursor.
+            self.latest_replies();
+            return;
+        };
         let (pid,ts)=(p.id.clone(),p.create_at);
         if let Some(a)=self.api.clone(){
+            self.chat.thread_ui.during_fetch = Default::default();
+            self.chat.thread_ui.fetching_newer = true;
             self.run("panel",async move{
                 let page=a.thread_since(&id,ts,Some(&pid)).await?;
                 Ok(Reply::Extra(Update::ThreadRange(id,false,page)))
@@ -1140,9 +1151,16 @@ impl Controller {
         }
     }
     pub fn thread_page(&mut self, older: bool) {
+        if older && self.chat.thread_ui.failed && self.chat.thread_ui.fetching_newer {
+            self.next_replies();
+            return;
+        }
+        self.chat.thread_ui.fetching_newer = false;
+        self.chat.thread_ui.during_fetch = Default::default();
         let Panel::Thread(id) = self.chat.panel.clone() else {
             return;
         };
+        if !older { self.chat.check_thread_tail(0); }
         let cursor = if older {
             self.chat
                 .results
@@ -1216,6 +1234,12 @@ impl Controller {
                     self.chat.extra.call_state = Some((channel, info))
                 }
             }
+            Update::Meeting(epoch,result) => {
+                if let Some(m)=self.chat.extra.meeting.as_mut()
+                    && epoch==self.serial_session && m.session==epoch && matches!(m.stage,meeting::Stage::Pending) {
+                    m.stage=match result {Ok(url)=>meeting::Stage::Created(url),Err(e)=>meeting::Stage::Failed(e)};
+                }
+            }
             Update::Plugins(names) => {
                 if matches!(self.chat.panel, Panel::Books)
                     && !names.iter().any(|id| id == "playbooks")
@@ -1284,6 +1308,9 @@ impl Controller {
                     })
                 }
                 if changed {
+                    self.cancel("split-page");
+                    self.chat.split.loaded=false;
+                    self.chat.split.error=None;
                     self.chat.extra.cache.clear();
                     self.chat.extra.snippets.clear();
                     self.chat.preview = Default::default();
@@ -1452,6 +1479,7 @@ impl Controller {
                         .into_iter()
                         .filter(|v| !known.contains(v.id.as_str()))
                         .collect();
+                    self.chat.check_thread_tail(0);
                 }
             }
             Update::Tracked(team, cursor, t) => {
@@ -1520,19 +1548,62 @@ impl Controller {
                         Ok(Reply::Extra(Update::UnreadTopics(team, v)))
                     });
                 }
+                self.chat.check_thread_tail(0);
                 self.replay_reactions();
                 self.profiles()
             }
-            Update::ThreadRange(root,initial,posts)=>{
-                if !matches!(&self.chat.panel,Panel::Thread(id) if *id==root){return}
-                let before=self.chat.results.len();
-                let full=posts.iter().filter(|p|p.root_id==root).count()>=59;
-                let prev=self.chat.extra.more_thread;
-                self.update_extra(Update::Thread(root,false,posts));
-                self.chat.thread_ui.after=full && self.chat.results.len()>before && self.chat.results.len()<LIMIT;
-                if !initial{self.chat.extra.more_thread=prev;}
+            Update::ThreadRange(root, initial, mut posts) => {
+                if !matches!(&self.chat.panel, Panel::Thread(id) if *id == root) {
+                    return;
+                }
+                let cursor = |posts: &[Post]| posts.iter().rev()
+                    .find(|p| p.root_id == root).map(|p| (p.create_at, p.id.clone()));
+                let before = self.chat.thread_cursor_before_gap(&root)
+                    .map(|p| (p.create_at, p.id.clone()));
+                let full = posts.iter().filter(|p| p.root_id == root).count() >= 59;
+                // A captured websocket tail must not certify a missing range.
+                self.chat.thread_ui.range_edge = Some(posts.iter()
+                    .filter(|p| p.root_id == root && p.channel_id == self.chat.current)
+                    .map(|p| p.create_at).max().unwrap_or_default());
+                let pending = self.chat.thread_ui.during_fetch.finish(&mut posts, !full);
+                let prev = self.chat.extra.more_thread;
+                if (initial || self.chat.thread_ui.check.blocked()) && full
+                    && let Some(end) = posts.iter().filter(|p| p.root_id == root)
+                    .map(|p| (p.create_at, &p.id)).max()
+                {
+                    // A socket tail may arrive before the first history response.
+                    // Do not advance the forward cursor across the unseen gap.
+                    self.chat.results.retain(|p| p.id == root || (p.create_at, &p.id) <= end);
+                }
+                self.update_extra(Update::Thread(root.clone(), false, posts));
+                // The response may itself contain a deleted root.
+                if !matches!(&self.chat.panel, Panel::Thread(id) if *id == root) {
+                    return;
+                }
+                let next = cursor(&self.chat.results);
+                // At capacity, progression is determined by the cursor, not the
+                // number of retained posts. Do not retry a stalled cursor forever.
+                let advanced = next.is_some() && (initial || next > before);
+                let view = &mut self.chat.thread_ui;
+                view.after = (full || pending) && next.is_some();
+                if (full || pending) && !advanced {
+                    view.limited = true;
+                    view.failed = true;
+                    view.fetching_newer = view.after;
+                }
+                if !initial {
+                    self.chat.extra.more_thread = prev || self.chat.results.len() >= LIMIT;
+                }
             }
             Update::Thread(root, older, mut posts) => {
+                // A tombstone consumes a row in the response even though it
+                // is no longer present in the list of renderable posts.
+                let full = posts.len() >= 60;
+                let delivered = self.chat.thread_ui.range_edge.take().unwrap_or_else(|| posts.iter()
+                    .filter(|p| p.root_id == root && p.channel_id == self.chat.current)
+                    .map(|p| p.create_at).max().unwrap_or_default());
+                let tail = !older && self.chat.thread_ui.fetching_tail;
+                let pending = self.chat.thread_ui.during_fetch.finish(&mut posts, tail);
                 self.chat.clean_page(&mut posts);
                 if !matches!(&self.chat.panel,Panel::Thread(id) if *id==root) {
                     return;
@@ -1543,15 +1614,14 @@ impl Controller {
                     // A disjoint tail is a new window. Never glue it to older replies.
                     merged.retain(|p|p.id==root);
                     let thread=&mut self.chat.thread_ui;
-                    thread.smooth_tail=true;
-                    thread.after=false;
+                    thread.smooth_tail = !pending;
+                    thread.after = pending;
                     thread.opening=true;
                     thread.edge=0;
                     thread.unread=0;
                     thread.jump=None;
                 }
                 let previous = merged.len();
-                let full = posts.len() >= 60;
                 for p in posts.into_iter().filter(|p| {
                     &p.channel_id == ch
                         && p.delete_at == 0
@@ -1568,13 +1638,28 @@ impl Controller {
                 merged.sort_by(|a, b| {
                     (a.id != root, a.create_at, &a.id).cmp(&(b.id != root, b.create_at, &b.id))
                 });
-                // A server repeating a full page provides no evidence of completeness.
-                self.chat.thread_ui.failed = false;
-                self.chat.thread_ui.limited =
-                    full && (merged.len() >= LIMIT || (older && merged.len() == previous));
-                self.chat.extra.more_thread = full && !self.chat.thread_ui.limited;
+                let view = &mut self.chat.thread_ui;
+                view.received_page = true;
+                view.fetching_newer = false;
+                view.failed = false;
+                // Keep one bounded window, including the root. When paging
+                // backwards, expose the opposite cursor for returning to now.
+                view.limited = full && older && merged.len() == previous;
+                self.chat.extra.more_thread = full && !view.limited;
+                if merged.len() > LIMIT {
+                    if older {
+                        merged.truncate(LIMIT);
+                        view.after = true;
+                    } else {
+                        let start = usize::from(merged[0].id == root);
+                        let excess = merged.len() - LIMIT;
+                        merged.drain(start..start + excess);
+                        self.chat.extra.more_thread = true;
+                    }
+                }
                 if self.chat.thread_ui.opening && self.chat.thread_ui.edge==0 && self.chat.thread_ui.unread>0 && let Some(first)=merged.iter().filter(|p|p.id!=root).rev().take(self.chat.thread_ui.unread).last(){self.chat.thread_ui.edge=first.create_at.saturating_sub(1);}
                 self.chat.results = merged;
+                if !older { self.chat.check_thread_tail(delivered); }
                 self.replay_reactions();
                 // The visible thread viewport, not a history fetch, advances the read marker.
                 self.profiles()
@@ -1800,7 +1885,10 @@ impl Controller {
             self.profiles()
         }
     }
-    pub(super) fn merge(&mut self, mut p: Post) {
+    pub(super) fn merge(&mut self, p: Post) {
+        self.merge_event(p, true);
+    }
+    pub(super) fn merge_event(&mut self, mut p: Post, new: bool) {
         if p.delete_at>0{self.chat.deleted_at(matterflow::removals::Position::from_post(&p));return}
         if self.chat.removals.contains(&p.id){return}
         self.chat.quotes.changed(&p);
@@ -1827,6 +1915,12 @@ impl Controller {
             self.refresh_at
                 .get_or_insert(Instant::now() + Duration::from_millis(650));
         } else {
+            if !new && !self.chat.feed.posts.iter().any(|old| old.id == p.id) {
+                // An edit outside the current range must never create a new
+                // first row separated from the loaded page by a history gap.
+                self.chat.feed.note_edit(&p);
+                return;
+            }
             if self.chat.extra.context
                 && self
                     .chat
@@ -1848,12 +1942,19 @@ impl Controller {
     }
     pub(super) fn received(&mut self, p: &Post, new: bool) {
         let inline = self.chat.inline(&p.channel_id);
+        if self.chat.peek.is_some() && (inline || p.root_id.is_empty()) {
+            let pending = self.running("peek");
+            if let Some(peek) = &mut self.chat.peek {
+                peek.receive(p, new, pending);
+            }
+        }
         self.remember_preview(p);
  self.chat.track_signal(p);
  let classification=self.chat.classify(p);
  let kind=self.chat.channels.iter().find(|c|c.id==p.channel_id).map_or("",|ch|ch.kind.as_str());
  let tagged=self.chat.signals.accepts(classification)||self.chat.signals.dm_at&&kind=="D";
- let ch = &p.channel_id;
+        let ch = &p.channel_id;
+        let fetching_side = self.chat.split.id == *ch && self.running("split-page");
         let ex = &mut self.chat.extra;
         if let Some(root) = ex
             .tracked
@@ -1871,7 +1972,15 @@ impl Controller {
         if let Some(t) = ex.cache.get_mut(ch)
             && (inline || p.root_id.is_empty())
         {
-            t.upsert(p.clone())
+            if (new && (t.newer.is_none() || t.refreshing())) || t.posts.iter().any(|old| old.id == p.id) {
+                t.upsert(p.clone());
+            } else if (!new && fetching_side)
+                || (t.newer.is_some() && self.chat.split.id == *ch && self.chat.split.advancing)
+            {
+                self.chat.split.during_fetch.observe(p, new);
+            } else if !new {
+                t.note_edit(p);
+            }
         }
         if self.chat.current == *ch {
             ex.typing.remove(&p.user_id);
@@ -1980,6 +2089,7 @@ impl Controller {
             "submit",
             "photo",
             "plugins",
+            "ktalk",
             "tracked",
             "more_discussions",
             "previewreply",
@@ -2095,3 +2205,6 @@ fn channel21_late_results_and_partial_invites() {
     s.dismiss();
     assert!(s.chat.extra.invite.is_none());
 }
+
+#[derive(Clone, Copy)]
+pub enum ViewerLane { Peek(u64), Pinned(u64) }

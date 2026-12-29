@@ -35,8 +35,106 @@ impl Chat {
         })
     }
 }
+/// A channel summary can advance before the outstanding page, or a read
+/// replica can lag behind it. A later socket post is not evidence that the
+/// intervening range was loaded. Only a server page (or a known deletion
+/// at the missing edge) can certify it. Probe once per unresolved gap.
+#[derive(Default)]
+pub(super) struct TailCheck {
+    missing: i64,
+    due: Option<Instant>,
+}
+
+impl TailCheck {
+    pub(super) fn blocked(&self) -> bool { self.missing > 0 }
+
+    pub(super) fn allows_cursor(&self, at: i64) -> bool {
+        !self.blocked() || at < self.missing
+    }
+
+    fn observe(&mut self, expected: i64, loaded: i64, page: i64, deleted: impl Fn(i64) -> bool) {
+        if self.blocked() && (page >= self.missing || deleted(self.missing)) {
+            *self = Self::default();
+        }
+        if self.blocked() && expected > self.missing && expected > loaded && !deleted(expected) {
+            self.missing = expected;
+        } else if !self.blocked() && expected > loaded && !deleted(expected) {
+            self.missing = expected;
+            self.due = Some(Instant::now() + Duration::from_millis(350));
+        }
+    }
+
+    fn probe(&mut self, now: Instant, ctx: &egui::Context) -> bool {
+        let Some(at) = self.due else { return false };
+        if let Some(wait) = at.checked_duration_since(now) {
+            ctx.request_repaint_after(wait);
+            return false;
+        }
+        self.due = None;
+        true
+    }
+}
+
+impl Chat {
+    pub(super) fn check_main_tail(&mut self, page: i64) {
+        if self.extra.context { return; }
+        let Some(ch) = self.active() else { return };
+        let inline = self.inline_channel(ch);
+        let edge = if inline { ch.last_post_at } else { ch.last_root_post_at };
+        let feed = &self.feed;
+        let loaded = feed.posts.last().map_or(0, |p| p.create_at);
+        self.reading.check.observe(edge, loaded, page, |at| feed.markers(None, inline).any(|t| t == at));
+    }
+
+    pub(super) fn check_side_tail(&mut self, page: i64) {
+        let id = &self.split.id;
+        if id.is_empty() || id == &self.current { return; }
+        let Some(ch) = self.channels.iter().find(|c| &c.id == id) else { return };
+        let inline = self.inline_channel(ch);
+        let edge = if inline { ch.last_post_at } else { ch.last_root_post_at };
+        let Some(feed) = self.extra.cache.get(id) else { return };
+        if feed.newer.is_some() { return; }
+        let loaded = feed.posts.last().map_or(0, |p| p.create_at);
+        self.split.check.observe(edge, loaded, page, |at| feed.markers(None, inline).any(|t| t == at));
+    }
+
+    pub(super) fn check_thread_tail(&mut self, page: i64) {
+        let Panel::Thread(id) = &self.panel else { return };
+        let edge = self.extra.topic(id).map_or(0, |t| t.last_reply_at);
+        let loaded = self.results.last().filter(|p| p.root_id == *id).map_or(0, |p| p.create_at);
+        let feed = &self.feed;
+        self.thread_ui.check.observe(edge, loaded, page, |at| feed.markers(Some(id), false).any(|t| t == at));
+    }
+}
+
+impl Controller {
+    pub(super) fn probe_missing_tails(&mut self, now: Instant) {
+        if !self.chat.online || self.paused || self.api.is_none() { return; }
+        if !self.chat.loading && !self.chat.extra.context && self.chat.reading.loaded
+            && !self.chat.history_failed && self.chat.reading.check.probe(now, &self.ctx)
+        {
+            self.page(false);
+        }
+        if self.chat.split.loaded && self.chat.split.error.is_none()
+            && !self.running("split-page") && self.chat.split.check.probe(now, &self.ctx)
+        {
+            self.side_page(false);
+        }
+        if self.chat.thread_ui.received_page && !self.chat.thread_ui.after
+            && !self.chat.thread_ui.failed && !self.running("panel")
+            && self.chat.thread_ui.check.probe(now, &self.ctx)
+        {
+            // Recover from the current cursor. Fetching the newest page
+            // outright could jump past a long gap while the user scrolls.
+            self.chat.thread_ui.after = true;
+            self.next_replies();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Reading {
+    pub check: TailCheck,
     pub opened: Option<Snapshot>,
     pub loaded: bool,
     pub fetching: Option<Snapshot>,
@@ -77,6 +175,11 @@ impl Controller {
         old.mention_count_root=m.mention_count_root;
         old.last_viewed_at=m.last_viewed_at;
         self.chat.desk.anchors.remove(&m.channel_id);
+        if self.chat.pinned(&m.channel_id)
+            && let Some(ch) = self.chat.channels.iter().find(|c| c.id == m.channel_id)
+        {
+            self.chat.manual_side_unread = Some((self.chat.split.token, ch.last_post_at));
+        }
         if self.chat.current==m.channel_id{
             self.cancel("view");
             self.chat.reading.last=None;
@@ -86,7 +189,35 @@ impl Controller {
         }
         self.list_at=Some(Instant::now()+Duration::from_millis(650));
     }
-    pub fn read_chat(&mut self, id: &str) {
+    pub fn read_chat(&mut self, id: &str) {self.queue_read(id,true)}
+    pub fn read_side(&mut self,id:&str){
+        if !self.chat.pinned(id) || !self.foreground || self.paused || !self.chat.online ||
+            self.running("sidebar-read") || self.running("sidebar-unread") {return}
+        let Some(ch)=self.chat.channels.iter().find(|c|c.id==id) else{return};
+        let stamp=ch.last_post_at;
+        if self.chat.manual_side_unread.is_some_and(|(token, at)| {
+            token == self.chat.split.token && stamp <= at
+        }) {
+            return;
+        }
+        let inline = self.chat.inline_channel(ch);
+        let edge = if inline { stamp } else { ch.last_root_post_at };
+        // The bottom of an older window is not the bottom of the chat.
+        let Some(t) = self.chat.extra.cache.get(id) else { return };
+        if !self.chat.split.loaded || self.chat.split.error.is_some() || t.newer.is_some()
+            || self.chat.split.check.blocked() {
+            return;
+        }
+        if edge > 0 && t.posts.last().is_none_or(|p| p.create_at < edge)
+            && !t.markers(None, inline).any(|at| at >= edge)
+        {
+            return;
+        }
+        if self.chat.split.read_attempt.is_some_and(|(at,time)|time.elapsed()<Duration::from_millis(if at==stamp{15000}else{600})){return}
+        self.chat.split.read_attempt=Some((stamp,Instant::now()));
+        self.queue_read(id,false)
+    }
+    fn queue_read(&mut self,id:&str,include_threads:bool){
         let c = &mut self.chat;
         if self.paused
             || self.api.is_none()
@@ -96,7 +227,7 @@ impl Controller {
         }
         let Some(stamp) = c.activity(id) else { return };
         let mut threads = Vec::new();
-        if c.extra.crt {
+        if include_threads && c.extra.crt {
             for t in c.extra.unread_topics().filter(|t| {
                 t.post.as_ref().is_some_and(|p| p.channel_id == id) && t.last_reply_at > 0
             }) {
@@ -157,6 +288,9 @@ impl Controller {
             if let Err(e) = result {
                 self.error("sidebar-read", e)
             } else {
+                if self.chat.pinned(&stamp.channel) {
+                    self.chat.manual_side_unread = None;
+                }
                 if self.chat.current == stamp.channel && self.chat.epoch == stamp.epoch {
                     self.chat.keep_unread=false;
                     self.chat.navigator.read_through(stamp.at, threads.is_ok());
@@ -195,6 +329,8 @@ impl Controller {
             || c.extra.context
             || c.loading
             || !c.reading.loaded
+            || c.reading.check.blocked()
+            || (c.history_failed && c.feed.before.is_some() && c.feed.posts.is_empty())
             || self.running("view")
             || self.paused
         {
@@ -220,7 +356,9 @@ impl Controller {
                 && page.roots >= stamp.roots
         });
         let covered = tail >= required && (required > 0 || stamp.at <= tail);
-        if !(current_page
+        // A request-start snapshot is not a receipt for a newer root.
+        // Fall back to metadata only on servers without a root timestamp.
+        if !((current_page && required == 0)
             || covered
             || c.feed
                 .markers(None, c.inline_channel(ch))
@@ -236,7 +374,8 @@ impl Controller {
                 .reading
                 .opened
                 .as_ref()
-                .is_some_and(|s| s.epoch == stamp.epoch && s.at >= stamp.at)
+                .is_some_and(|s| s.epoch == stamp.epoch && s.at >= stamp.at
+                    && s.total >= stamp.total && s.roots >= stamp.roots)
         {
             return;
         }
@@ -321,6 +460,7 @@ impl Controller {
             self.chat.reading = Reading {
                 loaded: true,
                 fetched: self.chat.reading.fetched.take(),
+                check: std::mem::take(&mut self.chat.reading.check),
                 acknowledged: Some(Instant::now()),
                 last: Some(stamp),
                 ..Default::default()
@@ -390,6 +530,101 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn current_session_list_can_overtake_either_side_of_page() {
+        for order in 0..3 {
+            let mut s = session();
+            s.foreground = true;
+            s.chat.current = "room".into();
+            let set_list = |s: &mut Controller, n| {
+                let mut ch = s.chat.channels[0].clone();
+                ch.kind = "O".into();
+                ch.last_root_post_at = n;
+                ch.last_post_at = n;
+                ch.total_msg_count_root = n;
+                ch.total_msg_count = n;
+                let members = vec![Membership { channel_id: "room".into(), ..Default::default() }];
+                s.apply(Reply::Channels(String::new(), vec![ch], Some(members)));
+            };
+            let deliver = |s: &mut Controller, n| {
+                let posts = (1..=n).map(|k| item(&k.to_string(), k, "")).collect();
+                s.apply(Reply::RawPage("room".into(), WindowPage { posts, ..Default::default() }));
+            };
+            // 0 = list already newer at GET start, 1 = list during GET, 2 = list after GET.
+            set_list(&mut s, if order == 0 { 8 } else { 2 });
+            s.began_reading();
+            s.chat.loading = true;
+            s.chat.feed.begin_refresh();
+            s.chat.reading.fetching = s.chat.activity("room");
+            s.chat.check_main_tail(0);
+            if order == 1 { set_list(&mut s, 8); }
+            deliver(&mut s, 2);
+            if order == 2 { set_list(&mut s, 8); }
+            assert!(s.chat.reading.check.blocked());
+            push(&mut s, item("9", 9, ""));
+            s.api = Some(Api::new("http://127.0.0.1:1").unwrap());
+            s.mark_read(true);
+            assert!(!s.running("view"), "late socket post hides the gap in order {order}");
+            s.api = None;
+            deliver(&mut s, 9);
+            assert_eq!(s.chat.feed.posts.len(), 9);
+            assert!(!s.chat.reading.check.blocked());
+        }
+    }
+
+    #[test]
+    fn empty_partial_page_cannot_certify_read_or_loop_on_deleted_tail() {
+        let mut s = active_room();
+        let key = s.chat.current.clone();
+        s.chat.reading.fetching = s.chat.activity(&key);
+        s.chat.feed = Timeline::default();
+        s.apply(Reply::RawPage(key, WindowPage {
+            before: Some("older".into()), ..Default::default()
+        }));
+        s.mark_read(true);
+        assert!(s.chat.history_failed && !s.running("view"));
+        let now = Instant::now() + Duration::from_secs(2);
+        assert!(s.chat.reading.check.probe(now, &s.ctx));
+        for _ in 0..10 {
+            s.chat.check_main_tail(0);
+            assert!(!s.chat.reading.check.probe(now, &s.ctx));
+        }
+        s.chat.feed.mark("one", 100, "");
+        s.chat.check_main_tail(0);
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn pinned_chat_and_thread_require_their_own_confirmation() {
+        let mut s = session();
+        let id = "other".to_owned();
+        s.chat.channels.push(Channel {
+            id: id.clone(), kind: "O".into(), last_root_post_at: 8, last_post_at: 8,
+            ..Default::default()
+        });
+        s.chat.split.id = id.clone();
+        let mut first = item("b2", 2, "");
+        first.channel_id.clone_from(&id);
+        s.chat.extra.cache.entry(id.clone()).or_default().page(vec![first]);
+        s.chat.check_side_tail(2);
+        s.chat.panel = Panel::Thread("thread".into());
+        s.chat.extra.tracked.push(serde_json::from_value(serde_json::json!({
+            "id":"thread","last_reply_at":8,"unread_replies":6
+        })).unwrap());
+        s.chat.results = vec![item("reply", 2, "thread")];
+        s.chat.check_thread_tail(2);
+        assert!(s.chat.split.check.blocked() && s.chat.thread_ui.check.blocked());
+        s.chat.results.push(item("late", 9, "thread"));
+        s.chat.check_thread_tail(0);
+        assert!(s.chat.thread_ui.check.blocked());
+        assert_eq!(s.chat.thread_cursor_before_gap("thread").unwrap().create_at, 2);
+        s.chat.check_thread_tail(8);
+        assert!(!s.chat.thread_ui.check.blocked() && s.chat.split.check.blocked());
+        s.chat.extra.cache.get_mut(&id).unwrap().mark("gone", 8, "");
+        s.chat.check_side_tail(0);
+        assert!(!s.chat.split.check.blocked());
+    }
+
     fn active_room()->Controller{
  let mut s=session();
  s.api=Some(Api::new("http://127.0.0.1:1").unwrap());

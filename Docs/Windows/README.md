@@ -8,13 +8,13 @@
 - [Установка и развёртывание](DEPLOYMENT.md)
 - [Обновление из приложения](UPDATING.md)
 - [Быстрая настройка](QUICK_SETUP.md)
-- [Изменения в 0.2.5](RELEASE.md)
+- [Изменения в 0.2.6](RELEASE.md)
 - [Уведомления, счётчики и закрепления](NOTIFICATIONS.md)
 - [Производительность](PERFORMANCE.md)
 
 ## Подключения и защита данных
 
-- [eXpress](EXPRESS.md) · [Jira](JIRA.md) · [Active Directory](AD.md)
+- [Контур.Толк](KTALK.md) · [eXpress](EXPRESS.md) · [Jira](JIRA.md) · [Active Directory](AD.md)
 - [Сетевые обращения](NETWORK.md) · [Приватность](PRIVACY.md)
 - [Безопасность Active Directory и Jira](SECURITY-AD-JIRA.md)
 - [Как сообщить об уязвимости](../../SECURITY.md)

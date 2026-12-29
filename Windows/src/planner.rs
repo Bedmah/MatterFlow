@@ -153,8 +153,7 @@ impl Chat {
         let v = &self.extra.cfg[key];
         v == true || v == "true"
     }
-    pub fn plan(&mut self, scheduled: bool, root: String) {
-        let ch = self.current.clone();
+    pub fn plan(&mut self, scheduled: bool, root: String,ch:String) {
         let key = slot(&ch, &root);
         if !self.valid_slot(&key) {
             return;
@@ -229,8 +228,8 @@ fn same_job(a: &WorkingPost, b: &WorkingPost) -> bool {
             .all(|k| a.fields.get(*k) == b.fields.get(*k))
 }
 impl Controller {
-    pub fn show_queue(&mut self, root: &str) {
-        self.chat.desk.queue_view = Some((self.chat.current.clone(), root.to_owned()));
+    pub fn show_queue(&mut self, root: &str,ch:String) {
+        self.chat.desk.queue_view = Some((ch, root.to_owned()));
         self.fetch_work(true);
     }
     fn queue_tick(&mut self) {

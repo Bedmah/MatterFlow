@@ -15,12 +15,12 @@ fn issue(lang: Lang, e: Error) -> String {
         lang.error(e).to_string()
     }
 }
-pub(super) fn schedule_bar(ui: &mut Ui, s: &mut Controller, l: Lang, root: &str) {
+pub(super) fn schedule_bar(ui: &mut Ui, s: &mut Controller, l: Lang, root: &str,channel:&str) {
     let c = &s.chat;
     let mut n = 0;
     let mut failed = 0;
     let mut first = None;
-    for v in c.desk.queue(&c.current, root) {
+    for v in c.desk.queue(channel, root) {
         if v.error_code.is_empty() {
             n += 1;
             first.get_or_insert(v.scheduled_at);
@@ -82,7 +82,7 @@ pub(super) fn schedule_bar(ui: &mut Ui, s: &mut Controller, l: Lang, root: &str)
         r,
     );
     if b.on_hover_text(label).clicked() {
-        s.show_queue(root)
+        s.show_queue(root,channel.into())
     }
 }
 impl App {
@@ -107,7 +107,7 @@ impl App {
         let Some((ch, root)) = c.desk.queue_view.clone() else {
             return;
         };
-        if ch != c.current || !root.is_empty() && !matches!(&c.panel,Panel::Thread(k) if k==&root) {
+        if !c.valid_slot(&crate::controller::slot(&ch,&root)) || !root.is_empty() && !matches!(&c.panel,Panel::Thread(k) if k==&root) {
             self.state.chat.desk.queue_view = None;
             return;
         }
@@ -203,7 +203,7 @@ let today=planner::local_time(planner::now()).date();
         let s = &mut self.state;
         if create {
             s.chat.desk.queue_view = None;
-            s.chat.plan(true, root);
+            s.chat.plan(true, root,ch);
             return;
         }
         if retry {
@@ -505,7 +505,7 @@ ui.horizontal_wrapped(|ui|{
 });
 if let Some(id)=&d.quote{
  let (r,_)=ui.allocate_exact_size(vec2(ui.available_width(),48.),Sense::hover());
- if feed::quote_card(ui,c,s.api.as_ref().map_or("",|a|&a.base),id,lang,r,true).1{d.quote=None}
+ if feed::quote_card(ui,&mut self.media,c,s.api.as_ref().map_or("",|a|&a.base),id,lang,r,true).1{d.quote=None}
 }
 Frame::NONE.fill(field_color()).corner_radius(10).show(ui,|ui|{
  editor::Field{id:key,lang,hint:t("Текст сообщения","Message"),size:self.dock.cfg.text_size,focus:false,images:false,submit:None}.show(ui,&mut d.post.message,&mut self.media,&c.extra.emoji);

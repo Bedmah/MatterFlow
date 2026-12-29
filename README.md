@@ -7,7 +7,7 @@
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows и macOS также доступен eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/MatterFlow-0.2.5-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.5/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.5 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.6 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.4 Beta · Android 9+ · APK"></a>
 </p>
@@ -17,14 +17,14 @@
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-024-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-026-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Windows за все версии" title="Загрузки установочных пакетов Windows за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Android за все версии" title="Загрузки установочных пакетов Android за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов macOS за все версии" title="Загрузки установочных пакетов macOS за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a></p>
 </div>
 
-## Windows 0.2.5 Beta
+## Windows 0.2.6 Beta
 
 ![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/Screenshots/Windows/chat.png)
 
@@ -34,6 +34,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 | Задача | Как это работает |
 | --- | --- |
+| Оставить второй чат открытым | Перетащите чат в область переписки. Потяните разделитель, чтобы изменить размер панелей. Чтобы закрыть второй чат, нажмите ×. |
 | Разделить рабочие пространства | У каждого аккаунта своя вкладка. Чат или обсуждение можно вынести в отдельное окно. |
 | Разобрать непрочитанные | Откройте папку «Новые» или нажмите правой кнопкой на чат и выберите «Прочитал». |
 | Упорядочить чаты | Выделите несколько чатов с Ctrl или Shift и перетащите их в папку. Категории Mattermost синхронизируются, умные папки остаются на устройстве. |
@@ -65,7 +66,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.5) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SBOM.json) |
+| Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
 | Android 9+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SBOM.json) |
 | macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
@@ -75,9 +76,9 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Аккаунты и подключения».
 
-В версиях 0.2.2–0.2.4 нажмите кнопку справа вверху и выберите [«Обновить»](Docs/Windows/UPDATING.md). Если у вас 0.2.1 или более ранняя версия, закройте приложение через значок в трее и запустите установщик вручную.
+В версиях 0.2.2–0.2.5 нажмите кнопку справа вверху и выберите [«Обновить»](Docs/Windows/UPDATING.md). Если у вас 0.2.1 или более ранняя версия, закройте приложение через значок в трее и запустите установщик вручную.
 
-**При обновлении с 0.2.3 или 0.2.4** правила уведомлений сохраняются. Если вы пропустили 0.2.3, проверьте уведомления и звук. Локальные правила для всех аккаунтов однократно возвращаются к значениям по умолчанию. Настройки приватности и заглушение в Mattermost сохраняются.
+**При обновлении с 0.2.3–0.2.5** правила уведомлений сохраняются. Если вы пропустили 0.2.3, проверьте уведомления и звук. Локальные правила для всех аккаунтов однократно возвращаются к значениям по умолчанию. Настройки приватности и заглушение в Mattermost сохраняются.
 
 Клиент проверяет подпись манифеста обновления и SHA-256 файла. У приложения и установщика нет подписи Authenticode. При ручной установке сверьте SHA-256 с таблицей выше.
 
@@ -105,17 +106,17 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 В macOS 12 нужная кнопка находится в разделе «Защита и безопасность» → «Основные».
 Если Mac сообщает об угрозе или повреждении файла, не открывайте его.
 
-## Что нового в 0.2.5 Beta
+## Что нового в 0.2.6 Beta
 
-- **Вход в Mattermost.** Если сервер передал неполную цепочку сертификатов, клиент может дополнить её двумя встроенными промежуточными сертификатами. Пароль повторно не отправляется.
-- **Несколько аккаунтов eXpress.** Исправлено исчезновение окна входа при сворачивании и смене вкладки. Для нового подключения сохраняется отдельный профиль со своим списком доверенных сайтов.
-- **Обсуждения.** Исправлены зависшие упоминания в последнем ответе и потеря отметок при быстром переходе между тредами. В меню колокольчика можно заглушить обсуждение на этом устройстве или отписаться в Mattermost.
-- **Галочки в списке чатов.** Статус отправленных сообщений в видимых личных чатах обновляется без открытия переписки. Пока подтверждения нет, клиент проверяет его примерно раз в 10 секунд с учётом нагрузки и ограничений сервера.
-- **Jira.** Если у нескольких полей User одинаковое название, а заполнено одно, MatterFlow использует его для связи с чатом. При нескольких заполненных полях выберите ID в настройках Jira.
+- **Два чата в одном окне.** Перетащите чат из списка в область переписки. Он останется открытым при переключении диалогов. Размер панелей можно менять.
+- **Предпросмотр без отметки о прочтении.** Удерживайте аватар или выберите «Предпросмотр» в меню чата. Доступны фотографии, видео и файлы.
+- **Контур.Толк.** Создавайте встречи прямо в чате или обсуждении, если на сервере подключён совместимый плагин.
+- **История и непрочитанные.** Исправлены пропуски сообщений и преждевременные отметки о прочтении при медленной загрузке и переподключении.
+- **eXpress и интерфейс.** Упростили добавление аккаунта, исправили счётчик после выхода, отображение эмодзи и меню сообщений. Добавили копирование ссылки на канал.
 
-<p align="center"><img src="Docs/Screenshots/Windows/setup-ru.png" width="510" alt="Быстрая настройка Windows, пример отображения имени сотрудника"></p>
+<p align="center"><img src="Docs/Screenshots/Windows/preview-026.png" width="720" alt="Предпросмотр чата с фотографией и PDF без отметки о прочтении"></p>
 
-[Быстрая настройка](Docs/Windows/QUICK_SETUP.md) · [Настройки уведомлений](Docs/Screenshots/Windows/notifications.png) · [Обсуждения](Docs/Screenshots/Windows/discussions.png) · [Как считаются непрочитанные](Docs/Windows/NOTIFICATIONS.md)
+[Как создать встречу в Толке](Docs/Windows/KTALK.md) · [Быстрая настройка](Docs/Windows/QUICK_SETUP.md) · [Настройки уведомлений](Docs/Screenshots/Windows/notifications.png) · [Обсуждения](Docs/Screenshots/Windows/discussions.png) · [Как считаются непрочитанные](Docs/Windows/NOTIFICATIONS.md)
 
 ## Ещё возможности Windows
 

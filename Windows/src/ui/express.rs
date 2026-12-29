@@ -624,6 +624,28 @@ fn profile(root: &Path, url: &str) -> PathBuf {
     root.join("eXpress")
         .join(format!("{:x}", Sha256::digest(url.as_bytes())))
 }
+// Older versions separated URL hashes into a long per-instance hierarchy.
+// Never move WebView data or treat a failed existence check as an empty
+// account. A fresh profile gets a short, deterministic, per-instance path
+// so Chromium still has room for nested cache and service worker files.
+fn profile_for(root: &Path, instance: u64, url: &str) -> PathBuf {
+    let legacy = if instance == 0 {
+        profile(root, url)
+    } else {
+        profile(&root.join("Instances").join(format!("{instance:016x}")), url)
+    };
+    if legacy.try_exists().unwrap_or(true) {
+        return legacy;
+    }
+    let digest = Sha256::new()
+        .chain_update(instance.to_le_bytes())
+        .chain_update(url.as_bytes())
+        .finalize();
+    let key = format!("{digest:x}");
+    // Reuse the directory covered by explicit profile removal in the installer.
+    root.join("eXpress").join(&key[..32])
+}
+
 #[derive(Default)]
 pub struct Express {
     run: Option<Running>,
@@ -639,6 +661,7 @@ pub struct Express {
     pub site_visible: Option<bool>,
     pub loaded: bool,
     pub login_route: bool,
+    awaiting_login: bool,
     pub title: String,
     pub instance: u64,
     pub last_notice: Option<(i64, usize)>,
@@ -666,6 +689,7 @@ pub struct Express {
     pending: VecDeque<Request>,
     pub permission_error: bool,
     pub decisions: [Option<bool>; 5],
+    permission_updated: [bool; 5],
     pub allow_notifications: bool,
 
     apartment: Option<platform::Apartment>,
@@ -688,8 +712,8 @@ impl Express {
             ..Default::default()
         }
     }
-    #[cfg(feature = "lab")]
-    #[allow(dead_code)] // Only examples/dual.rs uses the isolated test surface.
+    #[cfg(any(feature = "lab", test))]
+    #[allow(dead_code)] // Isolated loopback test surface.
     pub fn lab_view(&self) -> Option<ICoreWebView2> {
         let r = self.run.as_ref()?;
         (self.lab && r.url == LAB)
@@ -699,7 +723,7 @@ impl Express {
     pub(super) fn has_profile(&self, url:&str)->bool {
         // Only used to determine whether the original empty placeholder may
         // be assigned on first use. Unreadable profile directories count as used.
-        self.instance!=0 || !self.root.is_absolute() || profile(&self.root,url).try_exists().unwrap_or(true)
+        self.instance!=0 || !self.root.is_absolute() || profile_for(&self.root,self.instance,url).try_exists().unwrap_or(true)
     }
     pub fn windows(&self) -> usize {
         self.run
@@ -727,6 +751,7 @@ impl Express {
         if let Some(req) = self.pending.pop_front() {
             let i = req.index;
             if req.complete(choice) {
+                self.permission_updated[i] = true;
                 self.decisions[i] = choice;
             } else {
                 self.permission_error = true
@@ -795,11 +820,13 @@ impl Express {
             self.answer(None)
         }
         self.decisions = Default::default();
+        self.permission_updated = Default::default();
         self.permission_error = false;
         self.viewport = [0; 3];
         self.loaded = false;
         self.site_visible = None;
         self.login_route = false;
+        self.awaiting_login = false;
         self.permission_checked = false;
         self.requested = None;
         self.toggle = false;
@@ -874,15 +901,8 @@ impl Express {
             self.phase = Phase::Blocked;
             return;
         }
-        let base = if self.instance == 0 {
-            self.root.clone()
-        } else {
-            self.root
-                .join("Instances")
-                .join(format!("{:016x}", self.instance))
-        };
-        let profile = profile(&base, url.as_str());
-        if clear && !profile.exists() {
+        let profile = profile_for(&self.root, self.instance, url.as_str());
+        if clear && matches!(profile.try_exists(), Ok(false)) {
             self.phase = Phase::Cleared;
             return;
         }
@@ -948,6 +968,11 @@ impl Express {
             let Some(r) = &mut self.run else { return };
             let ev = r.queue.borrow_mut().pop_front();
             let Some(ev) = ev else { break };
+            // A navigation or retry can change Phase before an explicit sign-in.
+            // Ignore late activity from the signed-out page until login is confirmed.
+            if self.awaiting_login && matches!(&ev, Event::Unread(_) | Event::Notice(_)) {
+                continue;
+            }
             let owner = r.float.as_ref().map_or(parent, |f| f.0);
             match ev {
                 Event::Environment(Some(env)) => {
@@ -1010,7 +1035,9 @@ impl Express {
                     };
                 }
                 Event::Permissions(d) => {
-                    self.decisions = d;
+                    for (i, state) in d.into_iter().enumerate() {
+                        if !self.permission_updated[i] { self.decisions[i] = state; }
+                    }
                     self.permission_checked = true;
                 }
                 Event::Visibility(visible) => {
@@ -1043,6 +1070,7 @@ impl Express {
                 Event::LoginRequired => {
                     // An unauthenticated initial page is not evidence that a session expired.
                     self.phase = login_required(self.signed, self.phase);
+                    self.awaiting_login |= self.phase == Phase::Expired;
                     self.signed = false;
                     self.login_route = true;
                     self.unread = None;
@@ -1052,6 +1080,7 @@ impl Express {
                 }
                 Event::Signed(signed) => {
                     self.signed = signed;
+                    self.awaiting_login = !signed;
                     if signed {
                         self.warning = None;
                     }
@@ -1067,7 +1096,13 @@ impl Express {
                         self.revision += 1;
                     }
                 }
-                Event::Unread(n) => self.unread = Some(n),
+                Event::Unread(n) => {
+                    self.unread = Some(n);
+                    // An explicit zero supersedes a notice received in the background.
+                    if n == 0 {
+                        self.activity = false;
+                    }
+                }
                 Event::Notice(note) => {
                     self.last_notice = Some((jiff::Timestamp::now().as_millisecond(), 0));
                     self.received += 1;
@@ -1092,6 +1127,7 @@ impl Express {
                 Event::Changed(i, c, ok) => {
                     self.permission_error = !ok;
                     if ok {
+                        self.permission_updated[i] = true;
                         self.decisions[i] = c;
                     }
                 }
@@ -1343,6 +1379,48 @@ mod tests {
         assert_eq!(login_required(false, Phase::Expired), Phase::Expired);
     }
     #[test]
+    fn expired_web_page_cannot_restore_activity_before_login() {
+        let ctx = Context::default();
+        for end in ["mf:logout", "mf:login-required"] {
+            let mut web = Express::new(true);
+            let queue = Rc::new(Inbox::default());
+            let tx = Dispatch { queue: Rc::downgrade(&queue), ctx: ctx.clone() };
+            web.run = Some(Running {
+                main: None, popup: Default::default(), counter: 0, float: None, env: None,
+                rules: Rules {
+                    origin: "http://127.0.0.1".into(), trusted: vec![], lab: true,
+                    shortcuts: Rc::new(Cell::new(0)),
+                },
+                url: "http://127.0.0.1/".into(), queue, dispatch: tx.clone(),
+                profile: Default::default(), launched: Instant::now(), clearing: false, focus: false,
+            });
+            let send = |web: &mut Express, event| {
+                tx.send(event);
+                // No WebView or native calls for these in-memory lifecycle events.
+                web.pump(&ctx, std::ptr::dangling_mut(), 0);
+            };
+            send(&mut web, Event::Signed(true));
+            send(&mut web, Event::Unread(2));
+            assert_eq!(web.unread, Some(2));
+            web.activity = true;
+            send(&mut web, signal(end).unwrap());
+            assert_eq!(web.phase, Phase::Expired);
+            send(&mut web, Event::Unread(3));
+            assert!(web.unread.is_none() && !web.activity);
+            send(&mut web, Event::Route);
+            send(&mut web, Event::Unread(4));
+            assert!(web.unread.is_none());
+            send(&mut web, Event::Signed(true));
+            send(&mut web, Event::Unread(5));
+            assert_eq!(web.unread, Some(5));
+            web.activity = true;
+            send(&mut web, Event::Unread(0));
+            assert_eq!(web.unread, Some(0));
+            assert!(!web.activity);
+        }
+    }
+
+    #[test]
     fn distinguish_transport_from_access() {
         use AccessProblem::*;
         for (status, http, expected) in [
@@ -1380,6 +1458,25 @@ mod tests {
             assert_eq!(AccessProblem::from_navigation(status, http), expected);
         }
     }
+    #[test]
+    fn short_profiles_do_not_mix_accounts_or_replace_old_sessions() {
+        let root = std::env::temp_dir().join(format!("mf-profile-{:016x}", rand::random::<u64>()));
+        let first = profile_for(&root, 0, HOME);
+        let another = profile_for(&root, 17, HOME);
+        assert_ne!(first, another);
+        assert_ne!(another, profile_for(&root, 17, "https://example.invalid/"));
+        assert!(another.starts_with(root.join("eXpress")));
+        let instance = root.join("Instances").join("0000000000000011");
+        let old = profile(&instance, HOME);
+        assert!(another.as_os_str().len() < old.as_os_str().len());
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(profile_for(&root, 17, HOME), old);
+        assert_eq!(profile_for(&root, 0, HOME), first);
+        for dir in [old, instance.join("eXpress"), instance, root.join("Instances"), root] {
+            std::fs::remove_dir(dir).unwrap();
+        }
+    }
+
     #[test]
     fn https_only_and_profiles_scoped() {
         for u in [

@@ -462,7 +462,7 @@ fn with_jira(c:&Chat,l:Lang,p:&Prefs,jira:Option<&matterflow::jira::Board>)->Vec
     let names = labels(l);
     let mut v = vec![
         Folder::new("all", l.t("Все", "All"), 0),
-        Folder::new("unread", l.t("Непрочитанные", "Unread"), 1),
+        Folder::new("unread", l.t("Новые", "Unread"), 1),
         Folder::new("mention", l.t("Упоминания", "Mentions"), 2),
         Folder::new("dm", names[0], 3),
         Folder::new("groups", names[1], 4),
@@ -600,6 +600,9 @@ pub(super) fn scope(c: &Chat) -> String {
     format!("{}-{}-{}-{}", c.dm_scope, c.me.id, c.team, c.drag_nonce)
 }
 impl Chats {
+    pub(super) fn single(&self)->Option<&str>{
+        (self.0.len()==1 && self.2.is_none()).then(||self.0[0].as_str())
+    }
     pub(super) fn begin(b: &Response, c: &Chat, ids: Vec<String>, user: Option<&User>) {
         if b.drag_started_by(PointerButton::Primary) {
             DragAndDrop::set_payload(
@@ -1902,6 +1905,7 @@ fn preview_author_all_modes(){
 pub(super) fn post_snippet(s: &Controller, post: &Post, l: Lang, cards: bool) -> String {
     let c = &s.chat;
     let _ = cards;
+    if matterflow::api::ktalk::card(post) {return l.t("Встреча в Толке","Kontur Talk meeting").into();}
     if post.props["is_sensitive"] == true
         || post.props["is_burn_on_read"] == true
         || post.kind.contains("burn_on_read")
@@ -1972,16 +1976,15 @@ fn row_symbols(mut tail:&str)->(String,Vec<(usize,String)>){
     let mut out=String::new();let mut icons=vec![];let mut index=0;
     while !tail.is_empty(){
         let g=tail.graphemes(true).next().unwrap();
-        let code=tail.strip_prefix(':').and_then(|r|r.split_once(':')).map(|v|v.0)
-            .filter(|s|(2..=64).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"+-_".contains(&b)));
-        if let Some(name)=code.or_else(||(!g.is_ascii()&&emojis::get(g).is_some()).then_some(g)){
+        let code=rich::shortcode(tail);
+if let Some(name)=code.or_else(||(!g.is_ascii()&&emojis::get(g).is_some()).then_some(g)){
             icons.push((index,name.into()));out.push('\u{2003}');index+=1;
             tail=&tail[if code.is_some(){name.len()+2}else{g.len()}..];
         }else{out.push_str(g);index+=g.chars().count();tail=&tail[g.len()..];}
     }
     (out,icons)
 }
-fn preview_line(ui:&Ui,m:&mut media::Media,c:&Chat,at:Pos2,s:&str,f:FontId,color:Color32,w:f32){
+pub(super) fn preview_line(ui:&Ui,m:&mut media::Media,c:&Chat,at:Pos2,s:&str,f:FontId,color:Color32,w:f32){
     if w<8.||!ui.is_rect_visible(Rect::from_center_size(at+vec2(w/2.,0.),vec2(w,18.))){return}
     if !s.contains(':')&&!s.chars().any(|ch|ch as u32>=0x2000){return truncated(ui,at,s,f,color,w)}
     let (line,icons)=row_symbols(s);
@@ -2405,11 +2408,7 @@ impl App {
                             let mut needs_tip = narrow;
                             if !narrow {
                                 let mut job = egui::text::LayoutJob::simple_singleline(
-                                    if f.key == "unread" {
-                                        t("Новые", "Unread").to_owned()
-                                    } else {
-                                        f.title.clone()
-                                    },
+                                    f.title.clone(),
                                     font(11.5),
                                     fg,
                                 );
@@ -2738,6 +2737,7 @@ if nav.recommended {
  let badge=Rect::from_center_size(r.right_center()-vec2(reserve/2.+4.,0.),vec2(reserve-5.,30.));
  ui.painter().rect_filled(badge,9,if active{field_color()}else{selected_color()});
  ui.painter().text(badge.center(),Align2::CENTER_CENTER,if narrow{if active{"✓"}else{"+"}}else{caption},semibold(13.),acc_color());
+ if f.key=="threads"{qa_rect(ui,s,"qa_recommend_thread",r);}
  if f.key=="mention"{qa_rect(ui,s,"qa_rec_mention",r);}
  if b.on_hover_text(format!("{tip} · {}",if active{t("Убрать с панели","Remove from sidebar")}else{caption})).clicked(){
  p.show_folder(&f.key,!active);
@@ -3279,7 +3279,9 @@ if !focused{nav.list_drag=None;}
                                 )).inner;
                                 if !avatar && ch.kind=="D" && ui.is_rect_visible(b.rect){receipt_rows.push(ids[j])}
                                     if let Some(d)=&mut carry{d.chat(ui,&b,s,&ch.id);}
-                                if b.clicked() && carry.is_none() && payload.is_none() && nav.drag.is_none() {
+                                let center=if avatar{b.rect.center()}else{b.rect.left_center()+vec2(31.,0.)};
+                                let peeking=peek::hold(&b,c,ch,center,(h*0.34).min(20.));
+                                if !peeking && b.clicked() && carry.is_none() && payload.is_none() && nav.drag.is_none() {
                                     if ui.input(|i| i.modifiers.shift) {
                                         let at = ids
                                             .iter()
@@ -3355,7 +3357,7 @@ if !focused{nav.list_drag=None;}
                                 } else {
                                     vec![ch.id.clone()]
                                 };
-                                Chats::begin(&b, c, group.clone(), None);
+                                if !peeking {Chats::begin(&b, c, group.clone(), None);}
                                 if let Some(g) = payload.as_ref().filter(|g| {
                                     g.2.is_none() && preview.is_none() && b.contains_pointer()
                                 }) && !g.0.contains(&ch.id)
@@ -3378,6 +3380,7 @@ if !focused{nav.list_drag=None;}
                                 b.context_menu(|ui| {
                                     ui.set_width(276_f32.min((ui.ctx().content_rect().width()-28.).max(156.)));
                                     ui.spacing_mut().item_spacing.y=2.;
+                                    peek::entry(ui,c,ch,l);
                                     if let Some(read)=chats::read_menu(ui,l,c,ch){mark_read=Some((ch.id.clone(),read));ui.close();}
                                     p.pin_menu(ui,l,c,&f.key,ch,s.running("command")||s.running("categories"),&mut cmd);
                                     if kit::command(ui,"check",t("Выбрать  ·  Ctrl", "Select  ·  Ctrl"),false,nav.selected.contains(&ch.id))
@@ -3405,7 +3408,7 @@ if !focused{nav.list_drag=None;}
                                         profile = Some(u.to_string());
                                         ui.close()
                                     }
-                                    if let Some(a) = super::chats::leave_menu(ui, c, ch, l) {
+                                    if let Some(a) = super::chats::leave_menu(ui, c, ch, l, s.api.as_ref().map(|a|a.base.as_str())) {
                                         cmd = Some(a)
                                     }
                                 });
@@ -3438,12 +3441,15 @@ if !focused{nav.list_drag=None;}
             if let Some(name)=jira_direct {s.jira_direct(name)}else if !jira_check.is_empty(){s.jira_batch(jira_check)}
             if let Some(id) = open {
                 s.dismiss();
+                if mention_jump.is_none() && unread_root.is_none() && split::focus_pinned(ctx,s,&id){self.focus=false;}
+                else {
                 if id != s.chat.current || s.chat.parked_chat || s.chat.extra.context || s.chat.keep_unread {
                     s.open(id)
                 } else {
                     s.began_reading();
                 }
                 self.focus = true;
+                }
             }
         }
         if let Some((id,read)) = mark_read {s.set_read(&id,read);

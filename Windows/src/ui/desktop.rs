@@ -361,6 +361,33 @@ pub(super) struct Desktop {
     retry_icon: Option<Instant>,
 }
 impl Desktop {
+    pub(super) fn enqueue_web(&mut self, dock: &mut super::services::Services, quiet: bool) {
+        for p in &dock.cfg.order {
+            let Some(w) = dock.webs.get_mut(p) else {
+                continue;
+            };
+            for n in w.notices.drain(..) {
+                if quiet || !w.allow_notifications {
+                    continue;
+                }
+                if !n.tag.is_empty() {
+                    let same = |t: &Target| matches!(t,Target::Web(k,_,a) if k==p&&a.tag==n.tag);
+                    self.queue.retain(|t| !same(t));
+                    if self.target.as_ref().is_some_and(same) {
+                        self.dismiss_balloon()
+                    }
+                }
+                w.last_notice = Some((jiff::Timestamp::now().as_millisecond(), 1));
+                w.queued += 1;
+                self.queue.push_back(Target::Web(*p, w.revision, n))
+            }
+        }
+
+    }
+    #[cfg(test)]
+    pub(super) fn web_pending(&self, page:Page)->usize {
+        self.queue.iter().filter(|t| matches!(t,Target::Web(p,..) if *p==page) && t.valid()).count()
+    }
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
@@ -722,7 +749,7 @@ impl Desktop {
                     tray::SETTINGS => self.switch = Some(Page::Settings),
                     tray::ADD => {
                         dock.welcome = true;
-                        dock.setup_url = None
+                        dock.setup_web = false
                     }
                     tray::CHECK => {
                         if let Some(v) = tray::SELECTED.with_borrow(|s| s.offer.clone()) {
@@ -991,27 +1018,7 @@ impl Desktop {
                 }
             }
         }
-        for p in &dock.cfg.order {
-            let Some(w) = dock.webs.get_mut(p) else {
-                continue;
-            };
-            for n in w.notices.drain(..) {
-                if quiet || scheduled || level >= 3 || !w.allow_notifications {
-                    continue;
-                }
-                if !n.tag.is_empty() {
-                    let same = |t: &Target| matches!(t,Target::Web(k,_,a) if k==p&&a.tag==n.tag);
-                    self.queue.retain(|t| !same(t));
-                    if self.target.as_ref().is_some_and(same) {
-                        self.dismiss_balloon()
-                    }
-                }
-                w.last_notice = Some((jiff::Timestamp::now().as_millisecond(), 1));
-                w.queued += 1;
-                self.queue.push_back(Target::Web(*p, w.revision, n))
-            }
-        }
-
+        self.enqueue_web(dock, quiet || scheduled || level >= 3);
         let unread = |t: &Target| {
             t.valid()
                 && match t {

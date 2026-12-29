@@ -59,6 +59,7 @@ impl eframe::App for Check {
                 let dir = std::env::var("FLOW_QA_OUT").unwrap();
                 let file = std::fs::File::create(format!("{dir}/view-{}.png", self.phase)).unwrap();
                 let mut enc = png::Encoder::new(file, img.width() as u32, img.height() as u32);
+                enc.set_compression(png::Compression::Fast);
                 enc.set_color(png::ColorType::Rgba);
                 enc.set_depth(png::BitDepth::Eight);
                 enc.write_header()
@@ -619,7 +620,7 @@ impl eframe::App for Check {
                                 s.open(s.chat.current.clone());
                                 assert!(!s.chat.parked_chat);
                                 assert!(s.chat.drafts.has(&s.chat.current));
-                                s.chat.plan(true, String::new());
+                                s.chat.plan(true, String::new(), s.chat.current.clone());
                             }
                             54 => click(&mut self.events, "qa_calendar"),
                             55 => self.events.push_back(esc()),
@@ -774,8 +775,11 @@ impl eframe::App for Check {
                                         .unwrap()
                                         .center()
                                 };
-                                let from = at("qa_discussions");
-                                let to = at("qa_all");
+                                let from = at("qa_smart");
+                                // The midpoint is the boundary between dropping before and after.
+                                let target = ctx.data(|d| d.get_temp::<Rect>(Id::new("qa_discussions"))).unwrap();
+                                let to = target.center() - vec2(0., target.height() * 0.25);
+                                assert!(from.y > target.center().y);
                                 ctx.data_mut(|d| {
                                     d.insert_temp(Id::new("target-before-animation"), to)
                                 });
@@ -813,7 +817,8 @@ impl eframe::App for Check {
                                         .unwrap()
                                         .center()
                                 };
-                                assert!(at("qa_discussions").y < at("qa_all").y);
+                                assert!(at("qa_smart").y < at("qa_discussions").y);
+                                assert!(at("qa_all").y < at("qa_smart").y);
                                 println!("PASS rail reorder");
                                 self.phase = 66;
 

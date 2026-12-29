@@ -81,6 +81,7 @@ pub(super) fn paint_emoji(
     } else {
         MediaKey::Named(name.into())
     };
+    let unavailable=m.failed(&key);
     if let Some((id, dims)) = m.texture(ui.ctx(), key) {
         let rect = Rect::from_center_size(at, dims * (size / dims.max_elem().max(1.)));
         let clip = ui
@@ -113,30 +114,13 @@ pub(super) fn paint_emoji(
             ui.painter().add(mesh);
             return;
         }
-        if neutral && symbol.starts_with(':') {
-            mark(ui, at, "message-circle", size, dim_color());
+        // Do not show three arbitrary characters while server emoji load.
+        if symbol.starts_with(':') || !ui.fonts_mut(|f| f.has_glyphs(&font(size * 0.8), symbol.trim_end_matches('\u{fe0f}'))) {
+            let placeholder=if neutral{"message-circle"}else if unavailable{"circle-help"}else{"smile"};
+            mark(ui,at,placeholder,size,dim_color());
             return;
         }
-        let short = if symbol.starts_with(':') {
-            name.chars().take(3).collect::<String>()
-        } else if symbol.chars().count() > 2
-            || !ui
-                .fonts_mut(|f| f.has_glyphs(&font(size * 0.8), symbol.trim_end_matches('\u{fe0f}')))
-        {
-            emojis::get(&symbol)
-                .and_then(|e| e.shortcode())
-                .unwrap_or("…")
-                .chars()
-                .take(3)
-                .collect()
-        } else {
-            String::new()
-        };
-        let (label, scale) = if short.is_empty() {
-            (symbol, 0.8)
-        } else {
-            (short, 0.48)
-        };
+        let (label,scale)=(symbol,0.8);
         ui.painter().text(
             at,
             Align2::CENTER_CENTER,

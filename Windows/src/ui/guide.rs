@@ -80,7 +80,7 @@ impl App {
         let index = pages.iter().position(|&id| id == g.step).unwrap_or(0);
         g.step = pages[index];
         let heading = [
-            t("Внешний вид", "Appearance"),
+            if web { t("Вид MatterFlow", "MatterFlow appearance") } else { t("Внешний вид", "Appearance") },
             t("Переписка", "Chats"),
             t("Папки и уведомления", "Folders and notifications"),
             t("Корпоративные сервисы", "Integrations"),
@@ -123,10 +123,11 @@ impl App {
         content.set_clip_rect(body.intersect(ui.clip_rect()));
         ScrollArea::vertical().auto_shrink([false,false]).max_height(h).show(&mut content,|ui|{
  ui.add_space(5.);
- if g.step==0 && self.dock.cfg.order.iter().filter(|p|!matches!(p,Page::Jira|Page::Settings)).count()>1{
+ let native = |p:Page| match p { Page::Mattermost=>self.dock.cfg.mm, Page::Native(i)=>self.dock.cfg.native.get(&i).is_some_and(|a|a.enabled), _=>false };
+ if g.step==0 && self.dock.cfg.order.iter().filter(|&&p|native(p)).count()>1{
  ui.horizontal_wrapped(|ui|{
   for &p in &self.dock.cfg.order{
-   if matches!(p,Page::Jira|Page::Settings){continue}
+   if !native(p){continue}
    let name=if let Some(v)=self.dock.controller(&self.state,p)&&v.api.is_some(){v.chat.me.title()}else{self.dock.label(p)};
    let b=ui.add_sized(vec2(ui.max_rect().width().min(160.),28.),Button::selectable(p==g.page,name.clone()).truncate()).on_hover_text(name);if b.clicked(){*pick=Some(p)}
   }
@@ -148,8 +149,7 @@ impl App {
  if !web{let mut bubbles = !g.classic;kit::toggle(ui,&mut bubbles,t("Пузырьки сообщений","Message bubbles"));g.classic = !bubbles;}
  kit::toggle(ui,&mut g.compact,t("Компактная панель сервисов","Compact service bar"));
  kit::toggle(ui,&mut g.animations,t("Анимации","Animations"));
- if web{ui.label(small(t("Вид переписки и уведомления задаются в eXpress.","Manage chats and notifications in eXpress.")));}
- else if active && self.dock.controller(&self.state,g.page).is_some_and(|s|{[false,true].into_iter().any(|light|{let k=wallpaper::scope(s,light);self.dock.cfg.wallpapers.contains_key(&k)||self.dock.cfg.local_overlays.contains_key(&k)})}){
+ if !web && active && self.dock.controller(&self.state,g.page).is_some_and(|s|{[false,true].into_iter().any(|light|{let k=wallpaper::scope(s,light);self.dock.cfg.wallpapers.contains_key(&k)||self.dock.cfg.local_overlays.contains_key(&k)})}){
  kit::toggle(ui,&mut g.standard,t("Вернуть стандартный фон","Restore default wallpaper"));
  }
  }else{

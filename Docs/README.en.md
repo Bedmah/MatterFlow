@@ -7,7 +7,7 @@
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/MatterFlow-0.2.5-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.5/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.5 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.6 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.4 Beta · Android 9+ · APK"></a>
 </p>
@@ -17,14 +17,14 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-024-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-026-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for macOS across all releases" title="Package downloads for macOS across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a></p>
 </div>
 
-## Windows 0.2.5 Beta
+## Windows 0.2.6 Beta
 
 ![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
@@ -34,6 +34,7 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 
 | Task | How to do it |
 | --- | --- |
+| Keep a second chat open | Drag a chat into the conversation area. Use the divider to resize the panes or × to close the second chat. |
 | Separate workspaces | Open each account in its own tab. Move a chat or thread into a separate window. |
 | Catch up | Open the unread folder or right-click a chat to mark it as read. |
 | Organize chats | Select chats with Ctrl or Shift and drag them into folders. Mattermost categories sync across clients. Smart folders stay on this device. |
@@ -65,7 +66,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.5) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.5/SBOM.json) |
+| Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
 | Android 9+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SBOM.json) |
 | macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
@@ -75,9 +76,9 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Accounts and connections.
 
-On 0.2.2–0.2.4, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
+On 0.2.2–0.2.5, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
 
-**Upgrading from 0.2.3 or 0.2.4** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
+**Upgrading from 0.2.3–0.2.5** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
 
 The updater verifies the signed manifest and the SHA-256 digest. The application and installer have no Authenticode signature. For manual installs, check the SHA-256 digest using the table above.
 
@@ -96,17 +97,17 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 Stop if the file is damaged or macOS reports malware. For managed devices, contact your administrator. [Apple’s guidance](https://support.apple.com/en-us/102445)
 
-## What’s new in 0.2.5 Beta
+## What’s new in 0.2.6 Beta
 
-- **Mattermost sign-in.** MatterFlow can complete an incomplete certificate chain using two bundled intermediates. It does not resend your password.
-- **Multiple eXpress accounts.** Switching tabs or minimizing the app could close the sign-in window. New connections now keep separate profiles and trusted site lists.
-- **Threads.** Mentions in the last reply and quick switches between threads now update read status correctly. Use the bell to mute a thread on this device or unfollow it in Mattermost.
-- **Read indicators.** While the chat list is visible, MatterFlow checks outstanding direct message receipts about every 10 seconds, subject to server and load limits.
-- **Jira.** When several User fields share a name and only one is populated, MatterFlow uses that field to link issues to chats. If more than one has a value, select the field ID in Jira settings.
+- **Two chats in one window.** Drag a chat from the list onto the conversation area. It stays open as you switch chats. Drag the divider to resize the panes.
+- **Preview without marking as read.** Hold the avatar or choose Preview from the chat menu to see messages, photos, videos and files.
+- **Kontur Talk.** Start a meeting from a chat or thread on servers with a compatible plugin.
+- **History and unread messages.** Fixed gaps and premature read receipts when loading messages over slow connections or reconnecting.
+- **eXpress and chat controls.** Adding an account is simpler. Fixed stale badges after sign-out, emoji display and message menus. You can now copy channel links.
 
-<p align="center"><img src="Screenshots/Windows/setup-en.png" width="510" alt="Quick setup in Windows, employee name preview"></p>
+<p align="center"><img src="Screenshots/Windows/preview-026.png" width="720" alt="Previewing a chat with a photo and a PDF without marking it as read"></p>
 
-[Quick setup guide (RU)](Windows/QUICK_SETUP.md) · [Notification settings](Screenshots/Windows/notifications.png) · [Threads](Screenshots/Windows/discussions.png) · [Badge rules in Russian](Windows/NOTIFICATIONS.md)
+[Kontur Talk guide (RU)](Windows/KTALK.md) · [Quick setup guide (RU)](Windows/QUICK_SETUP.md) · [Notification settings](Screenshots/Windows/notifications.png) · [Threads](Screenshots/Windows/discussions.png) · [Badge rules in Russian](Windows/NOTIFICATIONS.md)
 
 ## More Windows features
 

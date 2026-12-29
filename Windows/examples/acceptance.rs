@@ -91,7 +91,7 @@ struct Check {
     q: Queue,
     start: Instant,
     at: Instant,
-    phase: u8,
+    phase: u16,
     round: u8,
     out: PathBuf,
     snap: Option<String>,
@@ -106,7 +106,7 @@ impl Check {
         self.snap = Some(label.into());
         ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
     }
-    fn step(&mut self, n: u8) {
+    fn step(&mut self, n: u16) {
         self.phase = n;
         self.at = Instant::now();
         println!("step {n}")
@@ -380,7 +380,12 @@ impl eframe::App for Check {
             14 => {
                 assert_eq!(
                     self.app.upgrade.captured.as_deref(),
-                    Some("https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.3")
+                    Some(format!(
+                        "https://github.com/Bedmah/MatterFlow/releases/tag/v{}.{}.{}",
+                        env!("CARGO_PKG_VERSION_MAJOR"),
+                        env!("CARGO_PKG_VERSION_MINOR"),
+                        env!("CARGO_PKG_VERSION_PATCH").parse::<u64>().unwrap() + 1,
+                    ).as_str())
                 );
                 set("", 0);
                 self.step(15)
@@ -457,7 +462,7 @@ impl eframe::App for Check {
                 self.step(38)
             }
             38 => {
-                s.chat.plan(true, String::new());
+                s.chat.plan(true, String::new(), s.chat.current.clone());
                 let d = s.chat.desk.dialog.as_mut().unwrap();
                 d.date = jiff::Zoned::now()
                     .date()

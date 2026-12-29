@@ -19,6 +19,7 @@ use tokio_tungstenite::{
 };
 
 pub enum Event {
+    Meeting(String,String,String),
     Online,
     PersonalReminder(String, i64),
     Offline(Error, u64),
@@ -56,6 +57,10 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
     };
     let kind = v["event"].as_str().unwrap_or_default();
     let result = match kind {
+        crate::api::ktalk::STARTED => {
+            let Some(url)=data["meeting_url"].as_str().filter(|v|v.len()<=4096) else{return Ok(None)};
+            Event::Meeting(ch(),data["root_id"].as_str().unwrap_or_default().into(),url.into())
+        }
         "ephemeral_message" => {
             let Some(p) = data["post"]
                 .as_str()
@@ -411,6 +416,13 @@ pub async fn listen_with_presence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ktalk_socket_parses_routing_and_ignores_missing_links(){
+        let mut v=serde_json::json!({"event":crate::api::ktalk::STARTED,"broadcast":{"channel_id":"channel"},"data":{"root_id":"root"}});
+        assert!(parse(&v,"me").unwrap().is_none());
+        v["data"]["meeting_url"]="https://talk.example/room".into();
+        assert!(matches!(parse(&v,"me").unwrap(),Some(Event::Meeting(c,r,url)) if c=="channel" && r=="root" && url=="https://talk.example/room"));
+    }
     #[test]
     fn live23_channel_viewed_is_not_mark_unread(){
         let parse_event=|kind:&str|parse(&serde_json::json!({"event":kind,"data":{"channel_id":"room"}}),"me").unwrap().unwrap();

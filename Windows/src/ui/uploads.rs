@@ -706,7 +706,7 @@ impl Uploads {
         if ctx.viewport_id() != e.window {
             return;
         }
-        if e.chat.split(':').next() != Some(&s.chat.current) || !s.chat.valid_slot(&e.chat) {
+        if !s.chat.valid_slot(&e.chat) {
             self.editor = None;
             return;
         }

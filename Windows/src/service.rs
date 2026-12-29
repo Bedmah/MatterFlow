@@ -63,6 +63,10 @@ impl Api {
         self.get(&format!("emoji?page={page}&per_page=200&sort=name"))
             .await
     }
+    pub async fn small_picture(&self, file:&str)->Result<Vec<u8>> {
+        let path=format!("files/{}",id(file)?);
+        bytes(self.request(self.http.get(self.url(&path))).await?,3<<20).await
+    }
     pub async fn media(&self, m: &MediaKey) -> Result<Vec<u8>> {
         let path = match m {
             MediaKey::Standard(name) => {

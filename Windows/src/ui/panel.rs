@@ -994,7 +994,11 @@ impl App {
                         let info = matches!(panel, Panel::Info);
                         if info && let Some(ch) = c.active() {
                             ui.label(title(ch.title(&c.me.id, &c.users), 17.));
-                            for (label,value) in [
+                            if let Some(link)=chats::channel_url(c,ch,base){
+                                    let b=kit::row(ui,"link",t("Скопировать ссылку на канал","Copy channel link"),"");
+                                    copy_value(b,&link,l);
+                                }
+                                for (label,value) in [
                                 (t("Назначение канала","Channel purpose"),&ch.purpose),
                                 (t("Заголовок канала","Channel header"),&ch.header),
                             ] {
@@ -1469,7 +1473,7 @@ impl App {
                                         });
                                     }
                                     let b = feed::detail_body(
-                                        ui,
+                                        ui, &mut self.media,
                                         c,
                                         base,
                                         p,
@@ -1623,6 +1627,7 @@ impl App {
         }
     }
     pub(super) fn dialogs(&mut self, ctx: &Context) {
+        ktalk::dialog(ctx,&mut self.state,self.lang,false);
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
         let s = &mut self.state;
@@ -1685,7 +1690,7 @@ impl App {
                 {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-                    let clear = feed::quote_card(ui, &s.chat, base, target, lang, r, true).1;
+                    let clear = feed::quote_card(ui,&mut self.media, &s.chat, base, target, lang, r, true).1;
                     (
                         if clear {
                             ""

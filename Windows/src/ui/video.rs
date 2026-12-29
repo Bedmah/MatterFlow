@@ -61,6 +61,7 @@ fn triangle(ui: &Ui, at: Pos2, r: f32) {
     ));
 }
 impl Movie {
+    #[cfg(test)] pub fn ready_for_test(&self)->bool { self.texture.is_some() && !self.failed }
     pub fn open(
         ctx: &Context,
         api: matterflow::api::Api,
@@ -438,6 +439,7 @@ pub(super) fn card(
             Sense::hover()
         },
     );
+    if cfg!(test){ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_preview_video"),r));}
     let p = ui.painter();
     p.rect_filled(r, 9, Color32::from_rgb(25, 40, 61));
     let shown = ui.clip_rect().intersect(r);
@@ -494,6 +496,7 @@ impl App {
         }
         movie.seen = false;
         if movie.expanded {
+            movie.seen = true;
             let modal = Modal::new(Id::new("cinema"))
                 .frame(Frame::NONE)
                 .backdrop_color(Color32::from_black_alpha(235))

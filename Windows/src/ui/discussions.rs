@@ -21,7 +21,7 @@ impl App {
                         sub.request_repaint_of(ViewportId::ROOT);
                         return;
                     }
-                    if self.state.chat.desk.queue_view.is_none()
+                    if self.state.chat.extra.meeting.is_none() && self.state.chat.desk.queue_view.is_none()
                         && self.state.chat.desk.dialog.is_none()
                         && !self.state.chat.extra.thread_picker
                         && !self.uploads.editing()
@@ -39,6 +39,7 @@ impl App {
                     CentralPanel::default()
                         .frame(Frame::NONE.fill(bg_color()))
                         .show(sub, |ui| self.thread_content(ui, false));
+                    ktalk::dialog(sub,&mut self.state,self.lang,true);
                     self.uploads.dialog(sub, &mut self.state, self.lang);
                     self.scheduled_dialogs(sub, true);
                     if opening && self.state.chat.extra.picker.is_some() {
@@ -97,9 +98,9 @@ impl App {
                 .results
                 .iter()
                 .any(|p| p.id == id && p.is_following == Some(true));
-        let name = s
-            .chat
-            .active()
+        let name = s.chat.results.iter().find(|p|p.id==id)
+            .and_then(|root|s.chat.channels.iter().find(|ch|ch.id==root.channel_id))
+            .or_else(||s.chat.active())
             .map(|ch| ch.title(&s.chat.me.id, &s.chat.users))
             .unwrap_or_default();
         let mut jump = false;
@@ -112,8 +113,9 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = vec2(2., 2.);
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - if s.chat.extra.crt { 158. } else { 127. })
-                        .max(72.);
+                    let can_meet=s.meeting_target(true).is_some();
+                    let w = (ui.available_width() - if s.chat.extra.crt { 158. } else { 127. } - if can_meet {31.} else {0.})
+                        .max(12.);
                     let (r, b) = ui.allocate_exact_size(vec2(w, 51.), Sense::click());
                     truncated(
                         ui,
@@ -134,6 +136,11 @@ impl App {
                     jump = b
                         .on_hover_text(t("К исходному сообщению", "Go to original"))
                         .clicked();
+                    if can_meet {
+                        let b=tool(ui,"ktalk",t("Встреча в Толке · Обсуждение","Kontur Talk meeting in thread"),29.);
+                        qa_rect(ui,s,"qa_ktalk_thread",b.rect);
+                        if b.clicked(){s.ask_meeting(true);}
+                    }
                     let q = tool(
                         ui,
                         "search",
@@ -338,8 +345,7 @@ impl App {
                     dim_color(),
                 );
                 let preview = post_snippet(s, p, l, self.dock.cfg.link_cards);
-                truncated(
-                    ui,
+                nav::preview_line(ui,&mut self.media,c,
                     at + vec2(0., 19.),
                     &preview,
                     font(14.),
@@ -430,7 +436,7 @@ impl App {
                         let mut content=|ui:&mut Ui| {
                                 let limit=ui.cursor().top()+cap;
                                 let mut body = feed::detail_body(
-                                    ui,
+                                    ui, &mut self.media,
                                     c,
                                     base,
                                     p,
@@ -872,8 +878,7 @@ impl App {
                                 } else {
                                     format!("{who} · {snippet}")
                                 };
-                                truncated(
-                                    ui,
+                                nav::preview_line(ui,&mut self.media,c,
                                     pos2(x, y + 20.),
                                     &root,
                                     semibold(13.),
@@ -891,8 +896,7 @@ impl App {
                                 } else {
                                     t("Нет ответов", "No replies").to_owned()
                                 };
-                                truncated(
-                                    ui,
+                                nav::preview_line(ui,&mut self.media,c,
                                     pos2(x, y + 39.),
                                     &line,
                                     font(13.),

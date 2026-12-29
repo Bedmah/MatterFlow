@@ -165,7 +165,60 @@ fn columns(text: &str) -> std::collections::VecDeque<Vec<usize>> {
     }
     tables
 }
+pub(super) fn shortcode(s: &str) -> Option<&str> {
+    let s = s.strip_prefix(':')?;
+    let n = s.as_bytes().iter().take(65).position(|v| *v == b':')?;
+    let name = &s[..n];
+    (n > 0
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+-_".contains(&b))
+        && (name == "100" || name.bytes().any(|b| !b.is_ascii_digit())))
+    .then_some(name)
+}
+// Keep byte offsets stable for the composer. Otherwise CommonMark turns
+// :_name_: into emphasis, and can split one shortcode into multiple events.
+pub(super) fn protect_names(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('_') || text.contains('\x01') {
+        return text.into();
+    }
+    let mut bytes = None;
+    // Preserve Markdown destinations. Bare URLs still need protection
+    // because CommonMark can otherwise split them at underscores.
+    let mut link_dest = false;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() || ch == ')' || ch == '>' {
+            link_dest = false;
+        }
+        if ch == '<' || (ch == '(' && text[..i].ends_with(']')) {
+            link_dest = true
+        }
+        if ch != ':' || link_dest {
+            continue;
+        }
+        if let Some(name) = shortcode(&text[i..])
+            && name.contains('_')
+        {
+            let buf = bytes.get_or_insert_with(|| text.as_bytes().to_vec());
+            for b in &mut buf[i + 1..i + 1 + name.len()] {
+                if *b == b'_' {
+                    *b = 1
+                }
+            }
+        }
+    }
+    match bytes {
+        None => text.into(),
+        Some(v) => String::from_utf8(v).expect("ASCII substitution").into(),
+    }
+}
 pub(super) fn render(text: &str, width: f32) -> Body {
+    let source = protect_names(text);
+    let restore = |v: &mut pulldown_cmark::CowStr<'_>| {
+        if matches!(source, std::borrow::Cow::Owned(_)) && v.contains('\x01') {
+            *v = v.replace('\x01', "_").into();
+        }
+    };
     let mut tables = columns(text);
     let mut widths = Vec::new();
     let mut column = 0;
@@ -183,12 +236,17 @@ pub(super) fn render(text: &str, width: f32) -> Body {
     let mut lists = Vec::new();
     let mut chars = 0;
     let mut icons = Vec::new();
-    for (evt, span) in Parser::new_ext(
-        text,
+    for (mut evt, span) in Parser::new_ext(
+        &source,
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS,
     )
     .into_offset_iter()
     {
+        match &mut evt {
+            E::Text(v) | E::Code(v) | E::Html(v) | E::InlineHtml(v) => restore(v),
+            E::Start(Tag::Link { dest_url, .. }) => restore(dest_url),
+            _ => {}
+        }
         if pending && !matches!(evt, E::End(_)) && !job.text.is_empty() {
             job.append("\n", 0., fmt.clone());
             chars += 1;
@@ -328,7 +386,19 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                     job.append("\\", 0., fmt.clone());
                     chars += 1;
                 }
-                let body = expand(&s);
+                let body = if s.contains("://") {
+                    s.split_inclusive(char::is_whitespace)
+                        .map(|w| {
+                            if w.contains("://") {
+                                w.to_string()
+                            } else {
+                                expand(w)
+                            }
+                        })
+                        .collect()
+                } else {
+                    expand(&s)
+                };
                 for word in body.split_inclusive(char::is_whitespace) {
                     let mut f = fmt.clone();
                     let clean = word.trim_end();
@@ -338,8 +408,7 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                             let mut offset = 0;
                             for (bytes, name) in hits {
                                 let prefix = &word[offset..bytes.start];
-                                chars += prefix.chars().count();
-                                job.append(prefix, 0., fmt.clone());
+                                append_icons(&mut job, &mut icons, &mut chars, prefix, fmt.clone());
                                 let value = &word[bytes.clone()];
                                 let end = chars + value.chars().count();
                                 mentions.push((chars..end, name));
@@ -351,8 +420,7 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                                 offset = bytes.end;
                             }
                             let tail = &word[offset..];
-                            chars += tail.chars().count();
-                            job.append(tail, 0., fmt.clone());
+                            append_icons(&mut job, &mut icons, &mut chars, tail, fmt.clone());
                             continue;
                         }
                     }
@@ -360,7 +428,11 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                         f.color = acc_color();
                         f.background = selected_color()
                     }
-                    let mut clean = clean.trim_end_matches(['.', ',', '!', ':', ';', '…']);
+                    let mut clean = if clean.ends_with(':') && clean.contains("://") {
+                        clean
+                    } else {
+                        clean.trim_end_matches(['.', ',', '!', ':', ';', '…'])
+                    };
                     if clean.ends_with(')')
                         && clean.matches(')').count() > clean.matches('(').count()
                     {
@@ -370,48 +442,12 @@ pub(super) fn render(text: &str, width: f32) -> Body {
                         f.color = acc_color();
                         links.push((chars..chars + clean.chars().count(), clean.to_owned()))
                     }
-                    if f.color == acc_color() || (word.is_ascii() && !word.contains(':')) {
+                    if clean.contains("://") || (word.is_ascii() && !word.contains(':')) {
                         chars += word.chars().count();
                         job.append(word, 0., f);
                         continue;
                     }
-                    use unicode_segmentation::UnicodeSegmentation;
-                    let mut rest = word;
-                    let mut start = 0;
-                    while !rest.is_empty() {
-                        let g = rest.graphemes(true).next().unwrap();
-                        let custom = rest
-                            .strip_prefix(':')
-                            .and_then(|n| n.split_once(':'))
-                            .map(|(n, _)| n)
-                            .filter(|n| {
-                                (2..=64).contains(&n.len())
-                                    && n.bytes()
-                                        .all(|c| c.is_ascii_alphanumeric() || b"-_+".contains(&c))
-                            });
-                        let len = if let Some(name) = custom {
-                            name.len() + 2
-                        } else {
-                            g.len()
-                        };
-                        if icons.len() < 128
-                            && (custom.is_some() || (!g.is_ascii() && emojis::get(g).is_some()))
-                        {
-                            let plain = &word[start..word.len() - rest.len()];
-                            job.append(plain, 0., f.clone());
-                            chars += plain.chars().count();
-                            icons.push((chars, custom.unwrap_or(g).to_string()));
-                            let mut reserved = f.clone();
-                            reserved.font_id = font(18.);
-                            reserved.color = Color32::TRANSPARENT;
-                            job.append("\u{2003}", 0., reserved);
-                            chars += 1;
-                            start = word.len() - rest.len() + len;
-                        }
-                        rest = &rest[len..];
-                    }
-                    chars += word[start..].chars().count();
-                    job.append(&word[start..], 0., f);
+                    append_icons(&mut job, &mut icons, &mut chars, word, f);
                 }
             }
             E::SoftBreak | E::HardBreak => pending = true,
@@ -807,4 +843,91 @@ fn channel21_compact_heading_link_only_on_label() {
         }
         assert_eq!(hit.as_deref(), expected);
     }
+}
+
+#[test]
+fn media26_markup() {
+    for s in [
+        ":team_ok:",
+        ":_team_:",
+        ":a_b_c:",
+        ":team_ok::team_ok:",
+        "**:team_ok:**",
+        "@person:team_ok:",
+        "Привет:team_ok:",
+        ":a-b:",
+        ":_one:",
+        ":one_:",
+        ":ok_hand_custom:",
+        ":x:",
+    ] {
+        let b = render(s, 180.);
+        assert_eq!(
+            b.icons.len(),
+            if s.contains("::") { 2 } else { 1 },
+            "{s} {:?}",
+            b.job.text
+        );
+    }
+}
+
+fn append_icons(
+    job: &mut LayoutJob,
+    icons: &mut Vec<(usize, String)>,
+    chars: &mut usize,
+    word: &str,
+    f: TextFormat,
+) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut rest = word;
+    let mut start = 0;
+    while !rest.is_empty() {
+        let g = rest.graphemes(true).next().unwrap();
+        let custom = shortcode(rest);
+        let len = if let Some(name) = custom {
+            name.len() + 2
+        } else {
+            g.len()
+        };
+        if icons.len() < 128 && (custom.is_some() || (!g.is_ascii() && emojis::get(g).is_some())) {
+            let plain = &word[start..word.len() - rest.len()];
+            job.append(plain, 0., f.clone());
+            *chars += plain.chars().count();
+            icons.push((*chars, custom.unwrap_or(g).to_string()));
+            let mut reserved = f.clone();
+            reserved.font_id = font(18.);
+            reserved.color = Color32::TRANSPARENT;
+            job.append("\u{2003}", 0., reserved);
+            *chars += 1;
+            start = word.len() - rest.len() + len;
+        }
+        rest = &rest[len..];
+    }
+    *chars += word[start..].chars().count();
+    job.append(&word[start..], 0., f);
+}
+
+#[test]
+fn media26_code_links_and_names() {
+    let b = render(
+        "**:_demo_icon_:** @member:demo_cat: \u{1f60a} \x60:_literal_:\x60 [manual](https://example.invalid/:_docs_:) https://example.invalid/:_demo_icon_: ",
+        520.,
+    );
+    assert_eq!(
+        b.icons.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+        ["_demo_icon_", "demo_cat", "😊"]
+    );
+    assert!(b.job.text.contains(":_literal_:"));
+    assert_eq!(
+        b.links
+            .iter()
+            .map(|(_, url)| url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://example.invalid/:_docs_:",
+            "https://example.invalid/:_demo_icon_:"
+        ]
+    );
+    assert_eq!(b.mentions.len(), 1);
+    assert!(!b.job.text.contains('\x01'));
 }

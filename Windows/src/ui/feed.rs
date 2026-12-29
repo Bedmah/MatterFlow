@@ -55,6 +55,8 @@ pub(super) fn receipt_hint(value:&Mark,l:Lang,direct:bool)->String {
 }
 #[derive(Default, PartialEq)]
 struct LayoutKey {
+    generation: u64,
+    limited: bool,
     channel: String,
     epoch: u64,
     version: u64,
@@ -69,6 +71,8 @@ struct LayoutKey {
     light: bool,
     graphite: Option<u8>,
     history_retry: bool,
+    marker_start: i64,
+    bounded_end: bool,
     english: bool,
     hide: bool,
     hide_events: bool,
@@ -122,6 +126,7 @@ const UNREAD: f32 = 25.;
 const FOOT: f32 = 32.;
 const AVATAR: f32 = 16.;
 const GUTTER: f32 = 40.;
+pub(super) const MIN_LANE_HISTORY: f32 = 54.;
 
 fn lane_x(left: f32, right: f32, w: f32, own: bool, pulse: f32) -> f32 {
     if own { right - w - pulse * 8. } else { left + GUTTER + pulse * 8. }
@@ -130,6 +135,7 @@ struct RemovedRow {
     y: f32, h: f32, w: f32, split: bool, header: bool, own: bool, id: String, at: i64,
 }
 impl LayoutCache {
+    #[cfg(test)] pub(super) fn split_position(&self)->(f32,bool){(self.travel.offset,self.bottom)}
     fn push_removed(&mut self, ui: &Ui, c: &Chat, key: &LayoutKey, usable: f32, id: &str, at: i64) {
         let author = c.removals.find(id).map_or("", |r| r.author.as_str());
         let own = !key.classic && !author.is_empty() && author == c.me.id;
@@ -408,6 +414,7 @@ pub(super) fn highlight_strength(ctx: &Context, c: &Chat, id: &str) -> Option<(f
 // original message intact for editing, copying and server operations.
 pub(super) fn detail_body(
     ui: &mut Ui,
+    m: &mut media::Media,
     chat: &Chat,
     base: &str,
     p: &Post,
@@ -415,10 +422,14 @@ pub(super) fn detail_body(
     cfg: &services::Prefs,
     action: &mut Option<Action>,
 ) -> rich::Body {
+    if matterflow::api::ktalk::card(p) {
+        ktalk::card(ui,p,l);
+        return rich::render("",ui.available_width());
+    }
     let quoted = quote::display(chat, base, p, cfg.link_cards);
     if let Some(target) = quoted.map(|(id, _)| id).or_else(|| quote::reminder_post(p)) {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-        if quote_card(ui, chat, base, target, l, r, false).0 {
+        if quote_card(ui, m, chat, base, target, l, r, false).0 {
             *action = Some(Action::Quoted(target.into()));
         }
     }
@@ -452,7 +463,7 @@ fn body(p: &Post, quoted: Option<(&str, &str)>, width: f32) -> rich::Body {
         }
     }
     if text.trim().is_empty() && p.files().is_empty() {
-        text = p.kind.clone()
+        text = if p.incomplete_files(){ "📎".to_owned() }else{ p.kind.clone() }
     }
     rich::render(&text, width)
 }
@@ -587,39 +598,66 @@ impl LayoutCache {
         cfg: &services::Prefs,
         root: Option<&str>,
     ) -> bool {
+        self.update_lane(ui,s,width,l,light,cfg,root,false)
+    }
+    fn update_lane(&mut self,ui:&Ui,s:&Controller,width:f32,l:Lang,light:bool,cfg:&services::Prefs,root:Option<&str>,side:bool)->bool{
         let c = &s.chat;
+        let (channel,timeline)=if side {(&c.split.id,&c.extra.cache[&c.split.id])}else{(&c.current,&c.feed)};
         let posts = if root.is_some() {
             &c.results
         } else {
-            &c.feed.posts
+            &timeline.posts
         };
         let key = LayoutKey {
-            channel: root.unwrap_or(&c.current).into(),
-            epoch: c.epoch,
+            generation: timeline.generation(),
+            limited: root.is_some() && c.thread_ui.limited,
+            channel: root.unwrap_or(channel).into(),
+            epoch: if side { c.split.token } else { c.epoch },
             version: if root.is_some() {
-                thread_version(posts).wrapping_add(c.feed.version.rotate_left(32))
+                thread_version(posts).wrapping_add(timeline.version.rotate_left(32))
             } else {
-                c.feed.version
+                timeline.version
             },
             width: width.to_bits(),
             scale: ui.ctx().pixels_per_point().to_bits(),
+            // A paged window must not expose older, unrelated tombstones.
+            // Its cursor can itself refer to a removed post.
+            marker_start: if root.is_some() {
+                if c.extra.more_thread || c.thread_ui.limited {
+                    posts.iter().find(|p| Some(p.id.as_str()) != root)
+                        .map_or(i64::MAX, |p| p.create_at)
+                } else {
+                    0
+                }
+            } else if let Some(cursor) = &timeline.before {
+                let first = posts.first().map_or(i64::MAX, |p| p.create_at);
+                c.removals.find(cursor).filter(|p| p.channel_id == *channel && p.create_at > 0)
+                    .map_or(first, |p| first.min(p.create_at))
+            } else {
+                0
+            },
+            bounded_end: if root.is_some() {
+                c.thread_ui.after
+            } else {
+                if side {timeline.newer.is_some()} else {c.extra.context}
+            },
             history_retry: if root.is_some() {
                 c.thread_ui.failed
             } else {
-                c.history_failed && c.feed.before.is_some()
+                !side && c.history_failed && timeline.before.is_some()
             },
             english: l.0,
             light,
             graphite:graphite::current(),
             text: cfg.text_size,
             classic: cfg.classic,
-            direct: c.active().is_some_and(|ch| ch.kind == "D"),
+            direct: c.channels.iter().find(|ch|ch.id==*channel).is_some_and(|ch| ch.kind == "D"),
             link_cards: cfg.link_cards,
-            inline_dm: root.is_none() && c.inline(&c.current),
+            inline_dm: root.is_none() && c.inline(channel),
             scope: Id::new((&c.dm_scope, &c.team, c.teams.len())).value(),
             hide: cfg.hide_joins,
             hide_events: cfg.hide_events,
-            unread: if root.is_some() { c.thread_ui.edge } else { c.extra.unread },
+            unread: if side {0} else if root.is_some() { c.thread_ui.edge } else { c.extra.unread },
             dense: cfg.compact_rows,
         };
         if key == self.key {
@@ -643,12 +681,17 @@ impl LayoutCache {
         };
         self.rows.clear();
         self.deletions.clear();
-        let lower=if root.is_none() && c.feed.before.is_some(){posts.first().map_or(0,|p|p.create_at)}else if root.is_some() && posts.len()>=LIMIT { posts.get(1).map_or(0,|p|p.create_at) }else{0};
-        let upper=if root.is_none() && c.extra.context{posts.last().map_or(i64::MAX,|p|p.create_at)}else{i64::MAX};
-        let mut removed = c.feed.positions(root, key.inline_dm).filter(|(at,_)|*at>=lower&&*at<=upper).collect::<Vec<_>>();
+        let upper = if key.bounded_end {
+            posts.last().map_or(0, |p| p.create_at)
+        } else {
+            i64::MAX
+        };
+        let mut removed = timeline.positions(root, key.inline_dm)
+            .filter(|(at, _)| *at >= key.marker_start && *at <= upper)
+            .collect::<Vec<_>>();
         removed.sort_unstable();
         let mut markers = removed.into_iter().peekable();
-        self.height = if key.history_retry || (root.is_some() && posts.len() >= LIMIT) {
+        self.height = if key.history_retry || key.limited {
             46.
         } else {
             8.
@@ -685,7 +728,8 @@ impl LayoutCache {
             let header =
                 !group && (classic || !own && !key.direct || p.props["from_webhook"] == "true");
             let rails = if own && !classic { 0. } else { GUTTER };
-            let technical = p.message.len() > 450
+            let meeting=matterflow::api::ktalk::card(p);
+            let technical = meeting || p.message.len() > 450
                 || p.message.contains("```")
                 || p.message.contains('|')
                 || p.message.lines().count() > 4
@@ -714,7 +758,7 @@ impl LayoutCache {
                         .then_some(p.root_id.as_str())
                 })
                 .or_else(|| quote::reminder_post(p));
-            let (body, text_size, last_line) = if system {
+            let (body, text_size, last_line) = if system || meeting {
                 (rich::render("", cap), Vec2::ZERO, 0.)
             } else {
                 let (mut b, measured) =
@@ -765,6 +809,7 @@ impl LayoutCache {
             let inline = files.is_empty() && text_size.y > 0. && last_line + mw + 10. <= cap;
             let base_width = text_size
                 .x
+                .max(if meeting {256.}else{0.})
                 .max(media.x)
                 .max(if body.code.is_empty() { 0. } else { 184. })
                 .max(if target.is_some() { 262. } else { 0. })
@@ -776,6 +821,7 @@ impl LayoutCache {
             } else {
                 (if header { 20. } else { 0. })
                     + text_size.y
+                    + if meeting {ktalk::HEIGHT} else {0.}
                     + if body.code.is_empty() { 0. } else { CODE_BAR }
                     + if target.is_some() { 54. } else { 0. }
                     + files_h
@@ -824,14 +870,14 @@ impl LayoutCache {
         for (at,pid) in markers {
             self.push_removed(ui, c, &key, usable, pid, at);
         }
-        // The typing gutter travels with the final message, not the viewport.
-        self.height += 30.;
+        // The typing gutter depends on the viewport, unlike the cached rows.
         self.key = key;
         true
     }
 }
 pub(super) fn quote_card(
     ui: &Ui,
+    m: &mut media::Media,
     c: &Chat,
     base: &str,
     target: &str,
@@ -914,19 +960,31 @@ pub(super) fn quote_card(
         2,
         acc_color(),
     );
-    truncated(
-        ui,
-        r.left_top() + vec2(12., if summary.is_empty() { 24. } else { 14. }),
-        &author,
-        semibold(13.),
-        acc_color(),
-        area.width() - 18.,
-    );
-    if !summary.is_empty() {
+    let compact = r.height() < 42.;
+    if compact && !summary.is_empty() {
+        nav::preview_line(
+            ui, m, c,
+            r.left_center() + vec2(12., 0.),
+            &format!("{author} · {}", nav::snippet(&summary)),
+            font(13.),
+            acc_color(),
+            area.width() - 18.,
+        );
+    } else {
         truncated(
             ui,
+            pos2(r.left() + 12., if summary.is_empty() { r.center().y } else { r.top() + 14. }),
+            &author,
+            semibold(13.),
+            acc_color(),
+            area.width() - 18.,
+        );
+    }
+    if !compact && !summary.is_empty() {
+        nav::preview_line(
+            ui, m, c,
             r.left_top() + vec2(12., 33.),
-            &summary,
+            &nav::snippet(&summary),
             font(13.),
             txt_color(),
             area.width() - 18.,
@@ -987,6 +1045,7 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
         Action::Photo => s.photo(),
         Action::Portrait(user) => {
             if matches!(&s.chat.panel,Panel::Profile(id) if *id==user){
+                s.chat.extra.viewer_lane=None;
                 s.chat.extra.viewer_thread=false;
                 s.chat.extra.viewer=Some((Vec::new(),0,1.));
             }
@@ -1062,6 +1121,7 @@ pub(super) fn handle(s: &mut Controller, a: Action) {
             s.chat.extra.picker_query.clear()
         }
         Action::View(list, i) => {
+            s.chat.extra.viewer_lane = None;
             s.chat.extra.viewer_thread = false;
             s.chat.extra.viewer = Some((list, i, 1.))
         }
@@ -1311,13 +1371,26 @@ pub(super) fn menu(
 #[allow(clippy::too_many_arguments)]
 fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Action>,m:&mut media::Media,span:Option<(Span,&[Row])>){
     let t = |a, b| l.t(a, b);
+    let height=ui.ctx().content_rect().height();
+    // The default popup area is only 400 points tall. Give its scroll area
+    // room to measure all actions before egui positions the popup on screen.
+    ui.set_max_height((height - 24.).max(80.));
+    let selected = span.is_some() || selected_fragment(ui.ctx(), post_key(base, c, p)).is_some();
+    let extra_rows = usize::from(selected)
+        + usize::from(!p.files().is_empty())
+        + usize::from(matches!(p.files(), [f] if c.downloads.get(&f.id).is_some()));
+    let compact = if extra_rows == 0 {
+        height < 525.
+    } else {
+        height < 580. + 34. * (extra_rows - 1) as f32
+    };
     let picks = c.quick.top(jiff::Timestamp::now().as_second());
     let size = ((ui.ctx().content_rect().width() - 36.) / 8.).clamp(23., 34.);
     let cols = if c.quick.favorites.len() > 5 { 8 } else { 7 };
     ui.set_width(size * cols as f32);
     ui.spacing_mut().item_spacing.y = 2.;
     let mut emit = None;
-    if c.hide_quick {
+    if c.hide_quick || height<358. {
         if kit::command(ui,"plus",t("Добавить реакцию","Add reaction"),false,false).clicked(){emit=Some(Action::Pick(p.id.clone()))}
     }else{ui.scope(|ui| {
         ui.spacing_mut().item_spacing = vec2(0., 3.);
@@ -1464,12 +1537,13 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
 
     ui.separator();
     // Keep reactions visible even when the file actions need a scrollbar.
-    ScrollArea::vertical()
+    let _actions = ScrollArea::vertical()
         .id_salt(("message-actions", &p.id))
-        .max_height((ui.ctx().content_rect().height() - 2. * size - 64.).max(80.))
+        .max_height((height - if c.hide_quick || height<358. {70.}else{2.*size+55.}).max(80.))
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let mut item = |title: &str, choice: Action| {
+            if compact {ui.spacing_mut().item_spacing.y=0.;}
+            let item = |ui:&mut Ui,action:&mut Option<Action>,title: &str, choice: Action| {
                 let icon = match &choice {
                     Action::Thread(_) => "messages-square",
                     Action::Quote(_) => "reply",
@@ -1502,7 +1576,7 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
             };
             let inline = c.inline(&p.channel_id);
             if !inline {
-                item(
+                item(ui,action,
                     if p.reply_count > 0 || !p.root_id.is_empty() {
                         t("Открыть обсуждение", "Open thread")
                     } else {
@@ -1512,7 +1586,7 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                 );
             }
 
-            item(
+            item(ui,action,
                 if inline {
                     t("Ответить", "Reply")
                 } else {
@@ -1521,13 +1595,15 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                 Action::Quote(p.id.clone()),
             );
             if !inline && !p.root_id.is_empty() {
-                item(t("К исходному", "Go to original"), Action::Jump(root(p)))
+                item(ui,action,t("К исходному", "Go to original"), Action::Jump(root(p)))
             }
             if p.delete_at==0 && !p.id.is_empty() && c.channels.iter().any(|ch|ch.id==p.channel_id && matches!(ch.kind.as_str(),"G"|"O"|"P")){
-                item(t("Переслать","Forward"),Action::Forward(p.id.clone()))
+                item(ui,action,t("Переслать","Forward"),Action::Forward(p.id.clone()))
             }
-            let saved = c.extra.pref("flagged_post", &p.id).is_some();
-            item(
+
+            let more=|ui:&mut Ui,action:&mut Option<Action>|{
+                let saved = c.extra.pref("flagged_post", &p.id).is_some();
+            item(ui,action,
                 if saved {
                     t("Из сохранённых", "Unsave")
                 } else {
@@ -1539,7 +1615,7 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                     (!saved).then(|| "true".into()),
                 )),
             );
-            item(
+            item(ui,action,
                 if p.is_pinned {
                     t("Открепить", "Unpin")
                 } else {
@@ -1555,14 +1631,14 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                 if limit < 0
                     || planner::now().saturating_sub(p.create_at) < limit.saturating_mul(1000)
                 {
-                    item(
+                    item(ui,action,
                         t("Редактировать", "Edit"),
                         Action::Edit(p.id.clone(), p.message.clone()),
                     );
                 }
                 }
             if (p.user_id==c.me.id || c.moderate(&p.channel_id)) && !p.kind.starts_with("system_") && p.delete_at==0{
-                item(t("Удалить…", "Delete…"), Action::Delete(p.id.clone()))
+                item(ui,action,t("Удалить…", "Delete…"), Action::Delete(p.id.clone()))
             }
             if !p.id.is_empty()
                 && p.delete_at == 0
@@ -1648,6 +1724,17 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                     }
                 });
             }
+
+            };
+            if compact {
+                kit::submenu(ui,"ellipsis",t("Ещё","More"),|ui| {
+                    ui.set_width(218.);
+                    ui.spacing_mut().item_spacing.y=1.;
+                    more(ui,action);
+                });
+            } else {
+                more(ui,action);
+            }
             ui.separator();
             let selected=if let Some((pick,rows))=span{
                 if kit::command(ui,"clipboard",t("Копировать выделенное","Copy selection"),false,false).clicked(){
@@ -1677,7 +1764,9 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                 ui.ctx().copy_text(link);
                 ui.close()
             }
-            for f in p.files() {
+
+            let mut download=|ui:&mut Ui|{
+                for f in p.files() {
                 if c.downloads.get(&f.id).is_some()
                     && kit::command(
                         ui,
@@ -1696,7 +1785,22 @@ fn span_menu(ui:&mut Ui,c:&Chat,base:&str,p:&Post,l:Lang,action:&mut Option<Acti
                     ui.close()
                 }
             }
+
+            };
+            if p.files().len()>1 || compact && !p.files().is_empty(){
+                kit::submenu(ui,"paperclip",t("Вложения","Attachments"),|ui|{
+                    ui.set_width(240.);
+                    ui.set_max_height((height - 48.).max(60.));
+                    ScrollArea::vertical().max_height((height-48.).max(60.)).show(ui,&mut download);
+                });
+            }else {download(ui)}
         });
+    #[cfg(test)]
+    {
+        // ScrollAreaOutput::inner_rect is measured before vertical auto-shrink.
+        let visible = _actions.inner_rect.intersect(ui.min_rect());
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new("qa_menu_extent"), (visible, _actions.content_size, compact)));
+    }
 }
 pub(super) fn file_size(f: &FileInfo, l: Lang) -> String {
     let n = f.size.max(0) as f64;
@@ -1752,7 +1856,7 @@ pub(super) fn files(
             } else {
                 MediaKey::Thumbnail(f.id.clone())
             };
-            if let Some((tex, d)) = m.texture(ui.ctx(), key) {
+            if let Some((tex, d)) = m.picture(ui.ctx(), &key,f) {
                 let scale = (r.width() / d.x).min(r.height() / d.y);
                 let fit = d * scale.min(if f.width > 0 && f.height > 0 {
                     (f.width as f32 / d.x).max(f.height as f32 / d.y).max(2.)
@@ -1763,7 +1867,7 @@ pub(super) fn files(
                     .corner_radius(8)
                     .paint_at(ui, Rect::from_center_size(r.center(), fit));
             } else {
-                mark(ui, r.center(), "image", 25., dim_color());
+                if !m.failed(&key){mark(ui, r.center(), "image", 25., dim_color());}
             }
             pnt.rect_stroke(
                 r,
@@ -1784,7 +1888,18 @@ pub(super) fn files(
             {
                 ui.ctx().data_mut(|d| d.insert_temp(Id::new("qa_image"), r));
             }
-            if hit.clicked() {
+            let mut retry=false;
+            if m.failed(&key) {
+                let btn=Rect::from_center_size(r.center(),vec2(r.width().min(128.),30.));
+                let b=ui.interact(btn,id.with("retry"),Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(t("Миниатюра недоступна · Повторить загрузку","Preview unavailable · Retry"));
+                pnt.rect_filled(btn,10,if b.hovered(){selected_color()}else{button_color()});
+                mark(ui,if btn.width()>=115.{btn.left_center()+vec2(16.,0.)}else{btn.center()},"refresh-cw",16.,txt_color());
+                if btn.width()>=115.{pnt.text(btn.center()+vec2(10.,0.),Align2::CENTER_CENTER,t("Повторить","Retry"),font(13.),txt_color());}
+                retry=b.clicked();
+                if retry{m.retry(ui.ctx(),&key);}
+            }
+            if !retry && hit.clicked() {
                 let photos = data.iter().filter(|v| v.picture()).cloned().collect();
                 *action = Some(Action::View(
                     photos,
@@ -2358,25 +2473,36 @@ impl App {
         self.feed_view(ui, false)
     }
     pub(super) fn feed_view(&mut self, ui: &mut Ui, thread: bool) {
+        self.feed_lane(ui,thread,false);
+    }
+    pub(super) fn feed_lane(&mut self, ui:&mut Ui, thread:bool, side:bool) {
         self.wall.feed(ui, &self.state, &self.dock.cfg, self.light);
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
+        if side && s.chat.split.tail && s.chat.split.error.is_none()
+            && s.chat.extra.cache.get(&s.chat.split.id).is_some_and(|t| t.newer.is_some())
+        {
+            s.side_page(false);
+        }
         if thread && s.chat.thread_ui.smooth_tail && s.chat.thread_ui.after {
             s.latest_replies();
-        }else if !thread && s.chat.smooth_tail && s.chat.go_end && s.chat.extra.context {
+        }else if !side && !thread && s.chat.smooth_tail && s.chat.go_end && s.chat.extra.context {
             s.latest_chat();
         }
         let root = match &s.chat.panel {
             Panel::Thread(id) if thread => Some(id.clone()),
             _ => None,
         };
+        let channel=if side {&s.chat.split.id}else{&s.chat.current};
+        let Some(timeline) = (if side { s.chat.extra.cache.get(channel) } else { Some(&s.chat.feed) }) else { return };
+        let side_older = side && timeline.newer.is_some();
         let posts = if thread {
             &s.chat.results
         } else {
-            &s.chat.feed.posts
+            &timeline.posts
         };
-        let loading = if thread {
+        let loading = if side {s.running("split-page")} else if thread {
             s.running("panel")
         } else {
             s.chat.loading
@@ -2398,28 +2524,35 @@ impl App {
         let available = if thread {
             s.chat.extra.more_thread
         } else {
-            s.chat.feed.before.is_some()
+            timeline.before.is_some()
         };
-        let failed = if thread {
+        let failed = if side {s.chat.split.error.is_some()} else if thread {
             s.chat.thread_ui.failed
         } else {
             s.chat.history_failed
+        };
+        // A restore can supply years of deletion markers before the first
+        // response establishes the history boundaries. Never paint that as a
+        // page, nor let a racing websocket event end the loading transition.
+        let initial = if thread {
+            !s.chat.thread_ui.received_page
+        } else {
+            !timeline.has_page()
         };
         let empty = (posts.is_empty()
             || thread && posts.len() == 1 && root.as_ref() == Some(&posts[0].id))
             && !available
             && !failed
-            && s.chat
-                .feed
-                .markers(root.as_deref(), !thread && s.chat.inline(&s.chat.current))
+            && timeline
+                .markers(root.as_deref(), !thread && s.chat.inline(channel))
                 .next()
                 .is_none();
-        let layout = if thread {
+        let layout = if side {&mut self.side_layout} else if thread {
             &mut self.thread_layout
         } else {
             &mut self.layout
         };
-        let key = root.as_deref().unwrap_or(&s.chat.current);
+        let key = root.as_deref().unwrap_or(channel);
         let scope = Id::new((
             &s.chat.dm_scope,
             &s.chat.team,
@@ -2432,16 +2565,17 @@ impl App {
                 || i.pointer.hover_pos().is_some_and(|p| bounds.contains(p))
                     && (i.pointer.any_down() || i.raw_scroll_delta.y != 0.)
         });
-        let targeted = if thread {
+        let targeted = if side {false} else if thread {
             s.chat.thread_ui.jump.is_some()
         } else {
             s.chat.extra.jump.is_some()
         };
+        let waiting_for_page = loading && (initial || empty);
         let mut reveal = layout.room_change.update(
             ui,
             scope,
             Id::new(key),
-            loading && empty,
+            waiting_for_page,
             interrupt || s.relay.drag.is_some() || targeted || failed,
             if thread {
                 t("Загружаем ответы…", "Loading replies…")
@@ -2449,12 +2583,25 @@ impl App {
                 t("Загружаем сообщения…", "Loading messages…")
             },
         );
-        if empty && loading {
+        if waiting_for_page || initial && failed {
             layout.travel.cancel();
+            // The pinned pane already has its own error and retry control.
+            if !loading && !side {
+                ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    ui.add_space((bounds.height() * 0.5 - 18.).max(0.));
+                    if ui.add(button(t("Повторить загрузку истории", "Retry loading history"))).clicked() {
+                        if thread {
+                            s.thread_page(false);
+                        } else {
+                            s.page(false);
+                        }
+                    }
+                });
+            }
             return;
         }
         if empty && posts.is_empty() {
-            if !thread {
+            if !thread && !side {
                 let focused = ui.input(|i| i.focused && i.viewport().minimized != Some(true))
                     && !Popup::is_any_open(ui.ctx())
                     && ui.ctx().memory(|m| m.top_modal_layer().is_none())
@@ -2469,7 +2616,7 @@ impl App {
                         .chat
                         .channels
                         .iter()
-                        .find(|ch| ch.id == s.chat.current)
+                        .find(|ch| ch.id == if side {&s.chat.split.id}else{&s.chat.current}.as_str())
                         .and_then(|ch| ch.peer(&s.chat.me.id))
                         .and_then(|id| s.chat.users.get(id))
                         .filter(|_| !thread)
@@ -2492,8 +2639,8 @@ impl App {
         }
         let width = (ui.available_width() - 50.).floor().max(80.);
         let height = ui.available_height();
-        let same = layout.key.channel == key && layout.key.epoch == s.chat.epoch;
-        let changed = layout.update(ui, s, width, l, self.light, &self.dock.cfg, root.as_deref());
+        let same = layout.key.channel == key && layout.key.epoch == if side {s.chat.split.token} else {s.chat.epoch};
+        let changed = if side {layout.update_lane(ui,s,width,l,self.light,&self.dock.cfg,None,true)}else{layout.update(ui, s, width, l, self.light, &self.dock.cfg, root.as_deref())};
         let classic = layout.key.classic;
         let mut area = ScrollArea::vertical()
             .id_salt(("messages", &s.chat.dm_scope, thread, key))
@@ -2502,32 +2649,35 @@ impl App {
             .stick_to_bottom(true);
         let changed = changed || (layout.viewport - height).abs() > 0.5;
         layout.viewport = height;
-        let opening = if thread {
+        let opening = if side {!same} else if thread {
             s.chat.thread_ui.opening
         } else {
             s.chat.just_opened || s.chat.anchor.is_some()
         };
         let wait = (loading || failed && layout.rows.is_empty()) && opening;
         use travel::Destination;
-        let smooth_tail = if thread {
+        let smooth_tail = if side {s.chat.split.tail && !side_older} else if thread {
             s.chat.thread_ui.smooth_tail
         } else {
             s.chat.smooth_tail && s.chat.go_end
         };
-        let end = if thread { smooth_tail } else { s.chat.go_end };
-        let jump = if thread {
+        let end = if thread || side { smooth_tail } else { s.chat.go_end };
+        let jump = if side {None} else if thread {
             s.chat.thread_ui.jump.clone()
         } else {
             s.chat.extra.jump.clone()
         };
-        let saved = if thread {
+        let saved = if side {None} else if thread {
             s.chat.thread_ui.resume.clone()
         } else {
             s.chat.anchor.clone()
         };
         let resume = saved.as_ref().and_then(|(id, d)| layout.offset(id, *d));
-        let inset = (height - layout.height).max(0.);
-        let max_y = (layout.height - height).max(0.);
+        // Below 82 points typing is hidden. Reclaim the bottom gap gradually
+        // so resizing a split lane keeps the last line in view.
+        let extent = layout.height + (height - MIN_LANE_HISTORY + 4.).clamp(4., 30.);
+        let inset = (height - extent).max(0.);
+        let max_y = (extent - height).max(0.);
         let center = |row: &Row| {
             let top = row.y + row.h - row.inner_h - row.footer_h;
             (top - (height - row.inner_h).max(0.) * 0.5).clamp(0., max_y)
@@ -2632,11 +2782,11 @@ impl App {
         } else if end && !(smooth_tail && interrupt && !replaced)
             || !wait && opening && resume.is_none()
             || !same && resume.is_none()
-            || changed && same && layout.bottom && resume.is_none() && (thread || !s.chat.guard_read)
+            || changed && same && layout.bottom && resume.is_none() && (side || thread || !s.chat.guard_read)
         {
             area = area.vertical_scroll_offset(max_y);
         } else if let Some(y) = resume.or_else(|| {
-            let point = if thread {
+            let point = if thread || side {
                 &layout.anchor
             } else {
                 &s.chat.last_visible
@@ -2651,7 +2801,7 @@ impl App {
                 .vertical_scroll_offset(y.min(max_y));
         }
         if !wait && (!ui.ctx().will_discard() || moving) {
-            if thread {
+            if side {if !side_older {s.chat.split.tail=false;}} else if thread {
                 s.chat.thread_ui.opening = false;
                 s.chat.thread_ui.resume = None;
                 s.chat.thread_ui.smooth_tail = false;
@@ -2666,6 +2816,8 @@ impl App {
         let mut navigate = None;
         let mut visible = None;
         let mut in_view = Vec::new();
+        let mut removal_visible = false;
+        let mut missing=None;
         let mut action = None;
         let cfg=&mut self.dock.cfg;
         let mut retry = false;
@@ -2703,7 +2855,7 @@ impl App {
         let mut nearest=None;
         let mut distance=f32::INFINITY;
         let out = area.show_viewport(ui, |ui, v| {
-            ui.set_height(layout.height.max(height));
+            ui.set_height(extent.max(height));
             let normal_alpha=ui.opacity();
             if page_alpha<1. {ui.multiply_opacity(page_alpha);}
             let base = s.api.as_ref().map(|a| a.base.as_str()).unwrap_or_default();
@@ -2727,14 +2879,14 @@ impl App {
                             cfg.hide_joins=false;
                             cfg.hide_events=false;
                         }
-                    } else if thread && posts.len() >= LIMIT {
+                    } else if thread && s.chat.thread_ui.limited {
                     ui.place(
                         rect,
                         Label::new(small(t("Достигнут лимит истории", "History limit reached"))),
                     );
                 }
             }
-            let remaining = if v.max.y + 2. >= layout.height
+            let remaining = if v.max.y + 2. >= extent
                 && let Some((_, at)) = entering
             {
                 let progress = at.elapsed().as_secs_f32() / 0.18;
@@ -2757,7 +2909,7 @@ impl App {
                     // The input can be shrinking at the same time. Account for
                     // that travel once, so the bubble never reverses direction.
                     let slot =
-                        crate::controller::slot(&s.chat.current, root.as_deref().unwrap_or(""));
+                        crate::controller::slot(channel, root.as_deref().unwrap_or(""));
                     let lift_key = Id::new(("compose", &s.chat.dm_scope, &slot))
                         .with(("box", s.serial_session, ui.ctx().viewport_id()))
                         .with("collapsing");
@@ -2772,6 +2924,7 @@ impl App {
             let origin = origin + vec2(0., inset + rise);
             let start = layout.deletions.partition_point(|d| d.y + d.h <= v.min.y);
             for d in layout.deletions.iter().skip(start).take_while(|d| d.y < v.max.y) {
+                removal_visible = true;
                 let info = s.chat.removals.find(&d.id);
                 let author = info.map_or("", |r| r.author.as_str());
                 let name = if author.is_empty() { String::new() } else if author == s.chat.me.id {
@@ -2812,7 +2965,12 @@ impl App {
                 .get(first)
                 .map(|r| (r.signature.0.clone(), v.min.y - r.y));
             for (index,row) in layout.rows.iter().enumerate().skip(first).take_while(|(_,r)| r.y < v.max.y) {
-                let p = &posts[row.index];
+                let Some(p) = posts.get(row.index).filter(|p| p.id == row.signature.0) else {
+                    // A stale row must never draw or act on a different message.
+                    layout.key.generation = 0;
+                    ui.ctx().request_repaint();
+                    continue;
+                };
                 let mut on_name = false;
                 let dy=if index+1==layout.rows.len(){launch}else{0.};
                 let top = origin.y + row.y+dy;
@@ -2936,6 +3094,7 @@ impl App {
                 let final_x=lane_x(left, right, w, own, pulse);
                 let x=if own {final_x-(final_x-left).clamp(0.,88.)*entry}else{final_x};
                 let bubble = place(x, y, w, row.inner_h);
+                if missing.is_none() && ui.is_rect_visible(bubble) && s.chat.needs_files(p){missing=Some((p.channel_id.clone(),p.id.clone()));}
                 if ui.is_rect_visible(bubble)&&p.delete_at==0{s.chat.view.seen(ui.ctx(),&p.user_id,if thread{3}else{1})}
                 let visible_bubble=if rise==0. {ui.clip_rect().intersect(bubble)}
                 else {bounds.intersect(bubble.translate(vec2(0.,-rise-dy)))};
@@ -3100,7 +3259,7 @@ impl App {
                 }
                 if let Some(target) = &row.quote {
                     if quote_card(
-                        ui,
+                        ui, &mut self.media,
                         &s.chat,
                         base,
                         target,
@@ -3218,6 +3377,11 @@ impl App {
                     child.shrink_clip_rect(rect);
                     child
                 };
+                if matterflow::api::ktalk::card(p) {
+                    let mut child=section("meeting",line,ktalk::HEIGHT);
+                    ktalk::card(&mut child,p,l);
+                    line+=ktalk::HEIGHT;
+                }
                 if row.files_h > 0. {
                     let mut child = section("attachments", line + 4., row.files_h - 4.);
                     files(&mut child, &mut self.media, &s.chat, p, l, &mut action);
@@ -3339,7 +3503,7 @@ impl App {
                 if let Some(end)=nearest && (down||released){pick.end=end}
                 if down && focus && !popup && let Some(point)=point{
                     let delta=edge_scroll(bounds,point,ui.input(|i|i.stable_dt));
-                    if delta>0. && v.top()>0. || delta<0. && v.bottom()<layout.height {
+                    if delta>0. && v.top()>0. || delta<0. && v.bottom()<extent {
                         ui.scroll_with_delta_animation(vec2(0.,delta),egui::style::ScrollAnimation::none());
                         ui.ctx().request_repaint();
                     }
@@ -3348,7 +3512,7 @@ impl App {
             }
             if page_alpha<1. {ui.set_opacity(normal_alpha);}
             if v.height() >= 42. {
-                let (mentions, missed) = s.chat.navigator.counts();
+                let (mentions, missed) = if side {(0,0)}else{s.chat.navigator.counts()};
                 let origin = origin - vec2(0., inset + rise);
                 let mut y = origin.y + v.max.y - 31.;
                 for (kind, count, show, hint) in [
@@ -3357,9 +3521,9 @@ impl App {
                         if thread {
                             0
                         } else {
-                            s.chat.extra.arrivals.len()
+                            if side {0} else {s.chat.extra.arrivals.len()}
                         },
-                        v.max.y + 12. < layout.height || if thread{s.chat.thread_ui.after}else{s.chat.extra.context},
+                        v.max.y + 12. < extent || if thread{s.chat.thread_ui.after}else if side{side_older}else{s.chat.extra.context},
                         t("К последнему сообщению", "Latest message"),
                     ),
                     (
@@ -3375,7 +3539,7 @@ impl App {
                         t("К следующему упоминанию", "Next unread mention"),
                     ),
                 ] {
-                    let id = Id::new(("latest", &s.chat.dm_scope, thread, &s.chat.current, kind));
+                    let id = Id::new(("latest", &s.chat.dm_scope, thread, channel, kind));
                     let (gap,opacity) = layout.buttons[kind].frame(ui.ctx(), id.with(lane), show);
                     let center = pos2(origin.x + width + 20., y);
                     y -= gap;
@@ -3428,7 +3592,7 @@ impl App {
         qa_rect(
             ui,
             s,
-            if thread {
+            if side {"qa_split_scroll"}else if thread {
                 "qa_replies_scroll"
             } else {
                 "qa_main_scroll"
@@ -3436,7 +3600,7 @@ impl App {
             out.inner_rect,
         );
         // Only paint in the unoccupied tail. Scrolling history uses the full viewport.
-        if bounds.height() >= 82.
+        if !side && bounds.height() >= 82.
             && s.chat.online
             && out.content_size.y - out.state.offset.y <= out.inner_rect.height() + 1.
             && let Some(who) = s.chat.typing_names(root.as_deref().unwrap_or(""))
@@ -3459,7 +3623,9 @@ impl App {
         layout.selection=span.filter(|v|v.dragging||v.start.row!=v.end.row);
         layout.travel.offset = out.state.offset.y;
         if latest {
-            if thread {
+            if side {
+                s.chat.split.tail=true;
+            } else if thread {
                 s.chat.thread_ui.jump = None;
                 if s.chat.thread_ui.after {
                     s.latest_replies()
@@ -3475,7 +3641,7 @@ impl App {
             ui.ctx().request_repaint();
             return;
         }
-        let ahead = !thread
+        let ahead = !side && !thread
             && !failed
             && s.chat.extra.context
             && !s.chat.loading
@@ -3496,17 +3662,20 @@ impl App {
             && !ui.ctx().will_discard();
         if !moving && thread && !loading && !failed && s.chat.thread_ui.after && out.state.offset.y+out.inner_rect.height()+120.>=out.content_size.y{
             s.next_replies();
+        } else if side_older && !loading && !moving && !failed
+            && out.state.offset.y + out.inner_rect.height() + 120. >= out.content_size.y {
+            s.side_newer()
         }else if !moving && ahead {
             s.newer()
         } else if !loading && !wait && (retry || prefetch) {
-            if thread {
+            if side {s.side_page(true)} else if thread {
                 s.thread_page(true)
             } else {
                 s.page(true)
             }
         }
         layout.bottom = !moving && out.state.offset.y + out.inner_rect.height() + 3. >= out.content_size.y;
-        if thread {
+        if side {layout.anchor=visible;} else if thread {
             if !wait && !s.chat.thread_ui.fetching_tail && let Some(id)=&root {
                 if layout.bottom && !s.chat.thread_ui.after{s.chat.thread_history.remove(id);}
                 else if let Some((pid,d))=&visible && let Some(p)=s.chat.results.iter().find(|p|p.id==*pid){
@@ -3533,8 +3702,23 @@ impl App {
             && ui.ctx().memory(|m| m.top_modal_layer().is_none())
             && self.viewer.is_none()
             && self.media.movie.is_none();
+        if let Some((ch,id))=missing{s.repair_files(ch,id);}
         // Do not consume mentions or acknowledge posts merely passing through.
         if moving {in_view.clear();}
+        if side {
+            let interacting=ui.input(|i| i.pointer.hover_pos().is_some_and(|p| bounds.contains(p)) &&
+                (i.pointer.primary_clicked() || i.raw_scroll_delta.y != 0.));
+            let writing=ui.memory(|m|m.has_focus(Id::new(("compose",&s.chat.dm_scope,&s.chat.split.id))));
+            if focused && !moving && !wait && layout.bottom && s.chat.split.loaded && s.chat.split.error.is_none()
+                && !s.chat.split.closing && (interacting || writing)
+                && s.chat.channels.iter().find(|ch|ch.id==s.chat.split.id).is_some_and(|ch|s.chat.unread_count(ch)>0)
+                && !side_older && (!in_view.is_empty() || removal_visible) {
+                let id=s.chat.split.id.clone();
+                s.read_side(&id);
+            }
+            if let Some(a)=action{super::split::handle_side(s,a,&mut self.side_pending); ui.ctx().request_repaint();}
+            return
+        }
         s.note_visible(thread, &in_view, focused && !moving);
         if let Some(at) = navigate {
             s.go_missed(at);
@@ -3553,6 +3737,9 @@ impl App {
         self.compose(ctx, None, "")
     }
     pub(super) fn compose(&mut self, ctx: &Context, inside: Option<&mut Ui>, root: &str) {
+        self.compose_lane(ctx,inside,root,false);
+    }
+    pub(super) fn compose_lane(&mut self,ctx:&Context,inside:Option<&mut Ui>,root:&str,side:bool){
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
         let s = &mut self.state;
@@ -3568,14 +3755,14 @@ impl App {
         };
         // Outer margins, padding, separator and the row with the send button.
         let budget = available - history - 94.;
-        let ch = crate::controller::slot(&s.chat.current, root);
+        let ch = if side{s.chat.split.id.clone()}else{crate::controller::slot(&s.chat.current, root)};
         let lane = if thread { "thread-send" } else { "send" };
-        let valid = s.chat.valid_slot(&ch);
+        let valid = s.chat.valid_slot(&ch) && !(side && s.chat.split.closing);
         let id = Id::new(("compose", &s.chat.dm_scope, &ch));
         let dock_id=id.with(("box",s.serial_session,ctx.viewport_id()));
         let formatting=ctx.data(|d|d.get_temp::<bool>(id.with("format")).unwrap_or_default());
-        let downloading = !thread && s.running("download");
-        let saved = if !thread && !downloading {
+        let downloading = !side && !thread && s.running("download");
+        let saved = if !side && !thread && !downloading {
             s.chat.download_notice(std::time::Instant::now()).and_then(|(id,remain)|{
                 ctx.request_repaint_after(remain);
                 s.chat.downloads.get(&id).is_some().then_some(id)
@@ -3585,12 +3772,19 @@ impl App {
         let overhead_key=dock_id.with("extras");
         let previous=ctx.data(|d|d.get_temp::<f32>(overhead_key)).unwrap_or_default();
         let field_width=(zone.width()-42.).max(60.);
+        let line = ctx.fonts_mut(|f| f.row_height(&font(self.dock.cfg.text_size.into()))).ceil();
         let bar=editor::bar_height(ctx,dock_id,formatting);
         let reserved=if formatting{32.}else{0.};
         let goal=editor::editor_lift(ctx,s.chat.drafts.get(&ch),&s.chat.extra.emoji,field_width,buttons,self.dock.cfg.text_size,budget-previous-reserved,formatting);
-        let lift=motion::composer_lift(ctx,dock_id.with(previous.to_bits()),goal,field_width);
+        // A divider drag can reduce the available space in a single frame.
+        // Clamp the animation, not the current text layout, so the controls
+        // cannot trail behind the divider while the editor is shrinking.
+        let growth = (available - 70. - previous - MIN_LANE_HISTORY).max(goal + reserved);
+        let bar = bar.min(growth - goal);
+        let lift=motion::composer_lift(ctx,dock_id.with(previous.to_bits()),goal,field_width)
+            .min(growth - bar);
         ctx.data_mut(|d|d.insert_temp(dock_id.with("collapsing"),if goal==0. && !formatting{lift}else{0.}));
-        let panel = TopBottomPanel::bottom(if thread { "write-thread" } else { "write" })
+        let panel = TopBottomPanel::bottom(if side {"write-side"} else if thread { "write-thread" } else { "write" })
             .resizable(false)
             .frame(
                 Frame::NONE
@@ -3600,13 +3794,14 @@ impl App {
         let panel=panel.exact_height((70.+lift+bar+previous).min(available.max(1.)));
         let draw = |ui: &mut Ui| {
             let start_y = ui.cursor().top();
-            super::inbox::schedule_bar(ui, s, lang, root);
-            let mut focus = if thread {
+            let room_id=if side {ch.clone()}else{s.chat.current.clone()};
+            super::inbox::schedule_bar(ui, s, lang, root,&room_id);
+            let mut focus = if side {std::mem::take(&mut s.chat.split.focus)}else if thread {
                 std::mem::take(&mut s.chat.thread_ui.editor_focus)
             } else {
                 std::mem::take(&mut self.focus)
             };
-            let preview = if thread {
+            let preview = if side {s.chat.split.preview}else if thread {
                 s.chat.thread_ui.preview
             } else {
                 s.chat.desk.preview
@@ -3663,10 +3858,16 @@ impl App {
                 );
             }
             if let Some(id) = s.chat.drafts.1.get(&ch).cloned() {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
+                // In a short lane the file strip and a two-line quote can
+                // otherwise displace the last message when Aa is expanded.
+                let quote_h = if available < 396. && s.chat.attached.contains_key(&ch) {
+                    30.
+                } else {
+                    48.
+                };
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), quote_h), Sense::hover());
                 let (jump, clear) = quote_card(
-                    ui,
+                    ui, &mut self.media,
                     &s.chat,
                     s.api.as_ref().map_or("", |a| &a.base),
                     &id,
@@ -3677,7 +3878,7 @@ impl App {
                 if clear {
                     s.chat.drafts.1.remove(&ch);
                     focus = true
-                } else if jump {
+                } else if jump && side {self.side_pending=Some((s.chat.split.token,Action::Quoted(id)));ctx.request_repaint()} else if jump {
                     s.quote_jump(id)
                 }
             }
@@ -3753,7 +3954,7 @@ impl App {
             let ctrl = self.dock.cfg.ctrl_enter;
             let mut suggested = false;
             let mut accepted = false;
-            let planned = s.chat.desk.queue(&s.chat.current, root).count();
+            let planned = s.chat.desk.queue(&room_id, root).count();
             let draft = s.chat.drafts.text(&ch);
             let token = draft
                 .split_whitespace()
@@ -3790,7 +3991,14 @@ impl App {
                         .map(|c| format!("#{}", c.name))
                         .collect()
                 };
-                ui.horizontal_wrapped(|ui| {
+                let hints = (budget - (ui.cursor().top() - start_y) - reserved - 48.)
+                    .clamp(34., 240.);
+                ScrollArea::vertical()
+                    .id_salt(id.with("suggestions"))
+                    .min_scrolled_height(30.)
+                    .max_height(hints)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.horizontal_wrapped(|ui| {
                     suggested = !options.is_empty();
                     let enter = suggested
                         && ui.memory(|m| m.has_focus(Id::new(("compose", &s.chat.dm_scope, &ch))))
@@ -3808,13 +4016,18 @@ impl App {
                             focus = true
                         }
                     }
-                });
+                }));
             }
-            if preview && !draft.trim().is_empty() {
+            // Markdown duplicates the draft. Yield that space before losing
+            // the Aa toolbar, active mention suggestions or the editable row.
+            let preview_room = available - (ui.cursor().top() - start_y)
+                - 70. - reserved - line - 22. - MIN_LANE_HISTORY - ui.spacing().item_spacing.y;
+            if preview && !draft.trim().is_empty() && preview_room >= 32. {
                 ScrollArea::vertical()
                     .id_salt("md-preview")
                     .min_scrolled_height(32.)
-                    .max_height((budget - (ui.cursor().top() - start_y) - 48.).clamp(32., 144.))
+                    .max_height((budget - (ui.cursor().top() - start_y) - reserved - 48.)
+                        .clamp(32., 144.).min(preview_room))
                     .show(ui, |ui| {
                         let b = rich::render(draft, ui.available_width())
                             .scaled(self.dock.cfg.text_size);
@@ -3829,10 +4042,7 @@ impl App {
             } else {
                 t("Написать сообщение…", "Write a message…")
             };
-            if !(self.uploads.editing() || cfg!(test) && s.isolated) && paste::take(ui, has_focus)
-                || has_focus
-                    && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::V))
-            {
+            if !(self.uploads.editing() || cfg!(test) && s.isolated) && paste::take(ui, has_focus) {
                 paste = true
             }
             if (previous-overhead).abs()>0.5 {
@@ -3861,7 +4071,7 @@ impl App {
                 if s.isolated {
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(
-                            Id::new(if thread { "qa_reply" } else { "qa_composer" }),
+                            Id::new(if side {"qa_split_editor"}else if thread { "qa_reply" } else { "qa_composer" }),
                             out.response.rect,
                         )
                     });
@@ -3884,9 +4094,6 @@ impl App {
                         // One persistent TextEdit. The controls stay docked, even while
                         // the editor crosses the single-line wrapping threshold.
                         let origin = ui.cursor().min;
-                        let line = ui
-                            .fonts_mut(|f| f.row_height(&font(self.dock.cfg.text_size.into())))
-                            .ceil();
                         let slide = ((lift - line - 6.) / 15.).clamp(0., 1.);
                         let dx = 36. * (1. - slide);
                         let right = buttons * (1. - slide);
@@ -3957,8 +4164,8 @@ impl App {
                                 if s.isolated {
                                     ctx.data_mut(|d| {
                                         d.insert_temp(
-                                            Id::new(if thread {
-                                                "qa_send_reply"
+                                            Id::new(if side {"qa_split_send"}else if thread {
+                                "qa_send_reply"
                                             } else {
                                                 "qa_send_room"
                                             }),
@@ -4022,8 +4229,8 @@ impl App {
                                         plan = Some(false);
                                         ui.close();
                                     }
-                                    if width < 285. {
-                                        if kit::command(
+                        if width < 285. {
+                            if kit::command(
                                             ui,
                                             "paperclip",
                                             t("Прикрепить файлы", "Attach files"),
@@ -4060,7 +4267,7 @@ impl App {
                                         paste = true;
                                         ui.close()
                                     }
-                                    let toggle = if thread {
+                                    let toggle = if side {&mut s.chat.split.preview}else if thread {
                                         &mut s.chat.thread_ui.preview
                                     } else {
                                         &mut s.chat.desk.preview
@@ -4131,11 +4338,11 @@ impl App {
             }
             focus = false;
             if queue {
-                s.show_queue(root);
+                s.show_queue(root,room_id.clone());
             }
             if let Some(scheduled) = plan {
                 s.error = None;
-                s.chat.plan(scheduled, root.into());
+                s.chat.plan(scheduled, root.into(),room_id);
             }
             #[cfg(windows)]
             if pick {
@@ -4143,7 +4350,7 @@ impl App {
             }
             if typed {
                 s.suggest(&ch);
-                s.typing(root.into())
+                if side{s.typing_in(ch.clone(),String::new())}else{s.typing(root.into())}
             }
             if emoji {
                 s.chat.extra.picker = Some(format!("draft/{ch}"));
@@ -4155,13 +4362,13 @@ impl App {
             if send {
                 let msg = s.chat.drafts.text(&ch).clone();
                 if msg.starts_with('/') && !file && !s.chat.drafts.1.contains_key(&ch) {
-                    s.command(Command::Slash(s.chat.current.clone(), root.into(), msg))
+                    s.command(Command::Slash(if side {ch.clone()}else{s.chat.current.clone()}, root.into(), msg))
                 } else {
                     s.send_to(ch.clone(), false);
                 }
                 focus = true;
             }
-            if thread {
+            if side {s.chat.split.focus=focus;} else if thread {
                 s.chat.thread_ui.editor_focus = focus
             } else {
                 self.focus = focus
@@ -4184,6 +4391,7 @@ pub(super) fn thread_action(s: &mut Controller, a: Action, root: &str) {
             s.chat.thread_ui.editor_focus = true;
         }
         Action::View(list, i) => {
+            s.chat.extra.viewer_lane = None;
             s.chat.extra.viewer_thread = true;
             s.chat.extra.viewer = Some((list, i, 1.))
         }
@@ -4332,7 +4540,7 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let r = place(30., 60. + (i % 4) as f32, 220., 48.);
                     quote_card(
-                        ui,
+                        ui, &mut media::Media::default(),
                         &c,
                         "https://example.test",
                         "aaaaaaaaaaaaaaaaaaaaaaaaaa",

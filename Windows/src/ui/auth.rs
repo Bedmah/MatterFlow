@@ -115,34 +115,17 @@ impl App {
                         ui.add_space(10.);
                         ui.label(title("MatterFlow", 28.));
                         let d = &mut self.dock;
-                        if let Some(address) = &mut d.setup_url {
-                            ui.label(small(t(
-                                "Вставьте адрес веб-клиента eXpress вашей организации",
-                                "Paste the web address of your eXpress site",
-                            )));
+                        if d.setup_web {
+                            ui.label(title("eXpress",20.));
+                            ui.add_space(8.);
+                            ui.label(small(t("Сервер организации, логин и пароль укажите на странице входа в eXpress.","Enter your organization’s server and credentials on the eXpress sign-in page.")));
                             ui.add_space(18.);
-                            let edit = ui.add_sized(
-                                [382., 44.],
-                                TextEdit::singleline(address)
-                                    .hint_text("https://chat.example.org")
-                                    .margin(11)
-                                    .char_limit(2048),
-                            );
-                            if self.focus {
-                                edit.request_focus();
-                                self.focus = false
-                            }
-                            let accept =
-                                edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            if edit.changed() {
-                                d.setup_error = false
-                            }
                             if d.setup_error {
                                 ui.colored_label(
                                     bad_color(),
                                     t(
-                                        "Проверьте HTTPS-адрес и разрешения организации",
-                                        "Check the HTTPS address and organization policy",
+                                        "Не удалось открыть eXpress. Проверьте разрешения организации",
+                                        "Cannot open eXpress. Check your organization’s policy",
                                     ),
                                 );
                             }
@@ -151,10 +134,9 @@ impl App {
                                     [382., 42.],
                                     primary(t("Подключить eXpress", "Connect eXpress")),
                                 )
-                                .clicked()
-                                || accept
+                                .clicked() || ui.input(|i| i.key_pressed(Key::Enter))
                             {
-                                if let Some(url) = express::canonical(address, d.lab)
+                                if let Some(url) = express::canonical(if d.lab { express::LAB } else { express::HOME }, d.lab)
                                     && (d.lab || matterflow::policy::Policy::read().allows(&url))
                                 {
                                     let page = d.welcome_web(url);
@@ -175,7 +157,7 @@ impl App {
                                 .clicked()
                                 || ui.input(|i| i.key_pressed(Key::Escape))
                             {
-                                d.setup_url = None;
+                                d.setup_web = false;
                                 d.setup_error = false;
                             }
                         } else {
@@ -252,10 +234,7 @@ impl App {
                                 if b.clicked() {
                                     self.focus = true;
                                     if web {
-                                        d.setup_url = Some(d.cfg.accounts.first().map_or_else(
-                                            || express::HOME.into(),
-                                            |a| a.url.clone(),
-                                        ))
+                                        d.setup_web = true
                                     } else {
                                         d.select(ctx, &mut self.state, Page::Mattermost)
                                     }

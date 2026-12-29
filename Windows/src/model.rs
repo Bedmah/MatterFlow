@@ -434,6 +434,11 @@ impl Post {
             list.push(r.clone())
         }
     }
+    pub fn incomplete_files(&self) -> bool {
+        self.delete_at==0 && !self.id.is_empty() && self.props["is_sensitive"]!=true
+            && self.props["is_burn_on_read"]!=true && !self.kind.contains("burn_on_read")
+            && self.file_ids.as_ref().is_some_and(|ids|ids.iter().any(|id|!self.files().iter().any(|f|f.id==*id)))
+    }
     pub fn files(&self) -> &[FileInfo] {
         self.metadata
             .as_ref()
@@ -504,6 +509,10 @@ impl FileInfo {
         }
     }
     pub fn picture(&self) -> bool {
+        if matches!(self.mime_type.as_str(),""|"application/octet-stream"){
+            return self.name.rsplit_once('.').is_some_and(|(_,ext)|
+                matches!(ext.to_ascii_lowercase().as_str(),"png"|"jpg"|"jpeg"|"gif"|"webp"));
+        }
         matches!(
             self.mime_type.as_str(),
             "image/jpeg" | "image/png" | "image/webp" | "image/gif"

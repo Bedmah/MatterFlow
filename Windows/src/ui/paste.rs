@@ -14,6 +14,26 @@ thread_local! {static REQUEST:std::cell::Cell<Option<(Instant,u32,isize)>>=const
 pub fn clipboard_sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub(super) enum Kind {
+    Text,
+    Attachment,
+}
+
+// A copied table or formatted text may also expose an image. Ctrl+V follows
+// the text selection. The attachment remains available as a separate action.
+pub(super) fn primary(text: bool, attachment: bool, text_only: bool) -> Option<Kind> {
+    if text {
+        Some(Kind::Text)
+    } else if attachment && !text_only {
+        Some(Kind::Attachment)
+    } else {
+        None
+    }
+}
+pub(super) fn text_available() -> bool {
+    unsafe { IsClipboardFormatAvailable(13) != 0 } // CF_UNICODETEXT
+}
 pub(super) fn files_available() -> bool {
     unsafe { IsClipboardFormatAvailable(15) != 0 }
 }
@@ -26,7 +46,7 @@ pub(super) fn binary() -> bool {
 }
 pub fn paste_hook() -> eframe::EventLoopBuilderHook {
     use windows_sys::Win32::UI::{
-        Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU},
+        Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT},
         WindowsAndMessaging::*,
     };
     use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -41,47 +61,40 @@ pub fn paste_hook() -> eframe::EventLoopBuilderHook {
                         && GetKeyState(VK_MENU as i32) >= 0
                         && msg.hwnd == GetForegroundWindow()
                 }
-                && binary()
             {
-                REQUEST.set(Some((
-                    Instant::now(),
-                    clipboard_sequence(),
-                    msg.hwnd as isize,
-                )));
+                // Invalidate any previous, unclaimed request even for text-only paste.
+                REQUEST.set(None);
+                let seq = clipboard_sequence();
+                let plain = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+                if primary(text_available(), binary(), plain) == Some(Kind::Attachment) {
+                    REQUEST.set(Some((Instant::now(), seq, msg.hwnd as isize)));
+                }
             }
             false
         });
     })
 }
+fn current((t, seq, w): (Instant, u32, isize)) -> bool {
+    t.elapsed().as_millis() < 350
+        && seq == clipboard_sequence()
+        && unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize == w
+        }
+}
 pub(super) fn requested() -> bool {
-    REQUEST.get().is_some_and(|(t, seq, w)| {
-        t.elapsed().as_millis() < 350
-            && seq == clipboard_sequence()
-            && unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize == w
-            }
-    })
+    REQUEST.get().is_some_and(current)
+}
+fn accepts_attachment(events: &[Event]) -> bool {
+    !events.iter().any(|e| matches!(e, Event::Paste(text) if !text.is_empty()))
 }
 pub(super) fn take(ui: &Ui, focus: bool) -> bool {
-    if !ui.input(|i| i.focused) {
+    if !focus || !ui.input(|i| i.focused) {
         return false;
     }
-    let actual = ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))));
-    if !focus {
-        return false;
-    }
-    let hook = REQUEST.take().is_some_and(|(t, seq, w)| {
-        t.elapsed().as_millis() < 350
-            && seq == clipboard_sequence()
-            && unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize == w
-            }
-    });
-    if (actual || hook) && binary() {
-        ui.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
-        return true;
-    }
-    false
+    // Never consume text events, including two pastes delivered in one frame.
+    REQUEST.take().is_some_and(|req| {
+        ui.input(|i| accepts_attachment(&i.events)) && current(req)
+    })
 }
 // Bound input before decoding. Windows synthesizes CF_DIB from a CF_BITMAP.
 #[link(name = "user32")]
@@ -252,6 +265,50 @@ pub fn read_paste(seq: u32) -> Result<Pasted> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_formats_and_plain_text_shortcut() {
+        for plain in [false, true] {
+            assert_eq!(primary(false, false, plain), None);
+            assert_eq!(primary(true, false, plain), Some(Kind::Text));
+            assert_eq!(primary(true, true, plain), Some(Kind::Text));
+        }
+        // CF_HDROP from Explorer, PNG and DIB alone take the attachment route.
+        assert_eq!(primary(false, true, false), Some(Kind::Attachment));
+        assert_eq!(primary(false, true, true), None);
+    }
+    #[test]
+    fn mixed_paste_keeps_all_unicode_events() {
+        let events = [
+            Event::Paste("таблица\t🙂\n".into()),
+            Event::Paste(" ".into()),
+        ];
+        assert!(!accepts_attachment(&events));
+        assert!(!accepts_attachment(&events[1..]));
+        assert!(accepts_attachment(&[]));
+    }
+    #[test]
+    fn text_reaches_focused_editor_even_with_pending_attachment() {
+        let ctx = Context::default();
+        let id = Id::new("paste-test");
+        let mut draft = String::new();
+        // Simulate a competing binary intent without touching the system clipboard.
+        REQUEST.set(Some((Instant::now(), 0, 0)));
+        let input = RawInput {
+            focused: true,
+            events: vec![Event::Paste("Отчёт\t42".into()), Event::Paste(" 🙂".into())],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.memory_mut(|m| m.request_focus(id));
+                assert!(!take(ui, false));
+                assert!(!take(ui, true));
+                ui.add(TextEdit::multiline(&mut draft).id(id));
+            });
+        });
+        assert!(REQUEST.get().is_none());
+        assert_eq!(draft, "Отчёт\t42 🙂");
+    }
     #[test]
     fn win_dib_rows_padding_and_limit() {
         let mut b = [0u8; 48];

@@ -8,6 +8,12 @@ fn main() {
     }
     let dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     wallpaper_masks(&dir);
+    // MatterFlow meeting icon. Render locally without a network request.
+    println!("cargo:rerun-if-changed=assets/ktalk.svg");
+    let icon = resvg::usvg::Tree::from_data(include_bytes!("assets/ktalk.svg"), &Default::default()).unwrap();
+    let mut pixels = resvg::tiny_skia::Pixmap::new(96, 96).unwrap();
+    resvg::render(&icon, resvg::tiny_skia::Transform::from_scale(4.,4.), &mut pixels.as_mut());
+    fs::write(dir.join("ktalk.rgba"), pixels.data()).unwrap();
     println!("cargo:rerun-if-changed=assets/spell");
     let lib = dir.join("libmfspell.a");
     let mut objects = vec![];

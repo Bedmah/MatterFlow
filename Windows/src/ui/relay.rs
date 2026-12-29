@@ -44,7 +44,7 @@ pub(super) struct Drag {
     pub preview: Option<String>,
     pub target: Option<String>,
     over_folder: bool,
-    invalid: bool,
+    invalid: Option<Error>,
     scroll: Vec<(Id, egui::scroll_area::State)>,
 }
 struct Task {
@@ -116,6 +116,9 @@ fn check(c: &Chat, source: &str, dest: &str, items: &[FileInfo]) -> Result<u64, 
     Ok(total)
 }
 pub(super) fn begin(s: &mut Controller, files: Vec<FileInfo>, ctx: &Context) {
+    begin_from(s, files, ctx, s.chat.current.clone());
+}
+pub(super) fn begin_from(s: &mut Controller, files: Vec<FileInfo>, ctx: &Context, source:String) {
     if files.is_empty() || s.api.is_none() || s.relay.drag.is_some() {
         return;
     }
@@ -125,12 +128,12 @@ pub(super) fn begin(s: &mut Controller, files: Vec<FileInfo>, ctx: &Context) {
     }
     s.relay.drag = Some(Drag {
         owner: Owner::current(s),
-        source: s.chat.current.clone(),
+        source,
         files,
         hovering: None,
         preview: None,
         target: None,
-        invalid: false,
+        invalid: None,
         over_folder: false,
         scroll: vec![],
     });
@@ -139,7 +142,7 @@ pub(super) fn begin(s: &mut Controller, files: Vec<FileInfo>, ctx: &Context) {
 impl Drag {
     pub fn reset(&mut self) {
         self.target = None;
-        self.invalid = false;
+        self.invalid = None;
         self.over_folder = false;
     }
     pub fn folder(&mut self, ui: &Ui, rect: Rect, key: &str) {
@@ -165,15 +168,15 @@ impl Drag {
     }
     pub fn chat(&mut self, ui: &Ui, b: &Response, s: &Controller, id: &str) {
         let hit = hot(ui, b.interact_rect);
-        let ok =
-            !hit || s.relay.task.is_none() && check(&s.chat, &self.source, id, &self.files).is_ok();
-        glow(ui, b.interact_rect, b.id, hit, ok);
         if hit {
-            self.invalid = !ok;
-            if ok {
-                self.target = Some(id.into());
-            }
+            self.invalid = if s.relay.task.is_some() {
+                Some(Error::Forbidden)
+            } else {
+                check(&s.chat, &self.source, id, &self.files).err()
+            };
+            self.target = self.invalid.is_none().then(|| id.into());
         }
+        glow(ui, b.interact_rect, b.id, hit, !hit || self.invalid.is_none());
     }
     pub fn scroll_area(&mut self, ui: &Ui, area: ScrollArea, id: Id) -> ScrollArea {
         let r = ui.available_rect_before_wrap().intersect(ui.clip_rect());
@@ -287,6 +290,11 @@ fn drop_on(s: &mut Controller, ctx: &Context, drag: Drag, dest: String) -> Resul
         job,
         result,
     });
+    // A gallery can sit above a chat preview. Keep it on cancelled
+    // drags, but don't leave its modal over the destination draft.
+    if s.chat.peek.is_some() {
+        s.close_peek();
+    }
     s.dismiss();
     if s.chat.current != dest || s.chat.parked_chat || s.chat.extra.context {
         s.open(dest)
@@ -376,8 +384,8 @@ pub(super) fn finish(ctx: &Context, s: &mut Controller, l: Lang) -> bool {
                 }
             } else {
                 d.restore(ctx);
-                if d.invalid {
-                    s.error = Some(Error::Forbidden)
+                if s.relay.task.is_none() && let Some(reason) = d.invalid {
+                    s.error = Some(reason);
                 }
             }
             ctx.request_repaint();
@@ -399,7 +407,7 @@ pub(super) fn finish(ctx: &Context, s: &mut Controller, l: Lang) -> bool {
                     ctx.layer_painter(LayerId::new(Order::Tooltip, Id::new("draft-drag")));
                 painter.rect_filled(r.translate(vec2(0., 3.)), 12, Color32::from_black_alpha(30));
                 painter.rect_filled(r, 12, surface_color().gamma_multiply(0.96));
-                let ink = if d.invalid { bad_color() } else { acc_color() };
+                let ink = if d.invalid.is_some() { bad_color() } else { acc_color() };
                 painter.rect_stroke(
                     r,
                     12,
@@ -409,7 +417,7 @@ pub(super) fn finish(ctx: &Context, s: &mut Controller, l: Lang) -> bool {
                 let c = r.left_center() + vec2(26., 0.);
                 painter.circle_filled(c, 17., ink.gamma_multiply(0.14));
                 let f = &d.files[0];
-                let icon = if d.invalid {
+                let icon = if d.invalid.is_some() {
                     "x"
                 } else if d.target.is_some() {
                     "plus"
@@ -445,8 +453,14 @@ pub(super) fn finish(ctx: &Context, s: &mut Controller, l: Lang) -> bool {
                     .files
                     .iter()
                     .fold(0i64, |sum, f| sum.saturating_add(f.size));
-                let label = if d.invalid {
-                    l.t("Недоступно", "Unavailable")
+                let label = if let Some(reason) = d.invalid {
+                    match reason {
+                        Error::LocalFile => l.t("Проверьте имя файла", "Check file name"),
+                        Error::TooLarge => l.t("Превышен лимит", "Limit exceeded"),
+                        Error::Missing => l.t("Файл недоступен", "File unavailable"),
+                        _ if s.relay.task.is_some() => l.t("Идёт перенос", "Transfer in progress"),
+                        _ => l.t("Недоступно", "Unavailable"),
+                    }
                 } else if d.over_folder {
                     l.t("Открыть папку", "Open folder")
                 } else if d.target.is_some() {
@@ -459,10 +473,10 @@ pub(super) fn finish(ctx: &Context, s: &mut Controller, l: Lang) -> bool {
                     r.min + vec2(51., 36.),
                     &format!("{} · {}", feed::file_size(&info, l), label),
                     font(12.),
-                    if d.invalid { ink } else { dim_color() },
+                    if d.invalid.is_some() { ink } else { dim_color() },
                     174.,
                 );
-                ctx.set_cursor_icon(if d.invalid {
+                ctx.set_cursor_icon(if d.invalid.is_some() {
                     CursorIcon::NotAllowed
                 } else if d.target.is_some() {
                     CursorIcon::Copy

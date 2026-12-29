@@ -1000,7 +1000,7 @@ impl Controller {
             && ready
             && c.extra.crt
             && let Panel::Thread(id) = &c.panel
-            && !c.thread_ui.fetching_tail && !c.thread_ui.failed
+            && !c.thread_ui.fetching_tail && !c.thread_ui.failed && !c.thread_ui.check.blocked()
             && posts.last().is_some_and(|p| p.root_id == *id && p.channel_id == ch)
             && c.extra.read_backoff.get(id).is_none_or(|t| *t <= now)
             && c.extra.topic(id).map_or_else(

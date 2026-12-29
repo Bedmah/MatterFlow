@@ -499,7 +499,7 @@ impl App {
             self.setup.resume = Some(page);
             self.dock.select(ctx, &mut self.state, Page::Settings);
         }
-        let p = if matches!(page,Page::Settings|Page::Jira) {
+        let p = if page.web() || matches!(page,Page::Settings|Page::Jira) {
             self.dock
                 .cfg
                 .order
@@ -702,7 +702,7 @@ impl App {
         self.desktop.finish_setup(&self.dock.cfg, self.light, sound,self.lang);
         let resume = self.setup.resume.take();
         if let Some(p) = if apply
-            && (resume.is_some() || g.page != self.dock.page)
+            && resume.is_none() && g.page != self.dock.page
             && self.dock.cfg.order.contains(&g.page)
             && (!self.dock.welcome || active || g.page != Page::Mattermost)
         {

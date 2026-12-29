@@ -413,7 +413,7 @@ impl eframe::App for Lab {
                 self.phase(52)
             }
             52 if !s.form.busy => ctx.send_viewport_cmd(ViewportCommand::Close),
-            5 if status == Phase::Unknown && ms > 1100 => {
+            5 if status == Phase::Unknown && ms > 1100 && (empty_count > 0 || ms > 8500) => {
                 assert_eq!(self.count("/event/empty"), 1);
                 self.app.dock.cfg.accounts[0].background = false;
                 self.switch(ctx, Page::Mattermost);
@@ -502,6 +502,11 @@ impl eframe::App for Lab {
             }
             331 => {
                 click(&mut self.events, "qa_instance_name");
+                let key = |key, pressed| Event::Key {
+                    key, physical_key: None, pressed, repeat: false,
+                    modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+                };
+                self.events.push_back(vec![key(Key::A, true), key(Key::A, false)]);
                 self.events
                     .push_back(vec![Event::Text("eXpress Office".into())]);
                 self.phase(332)
