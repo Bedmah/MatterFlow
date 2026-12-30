@@ -9,7 +9,7 @@
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.6 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/MatterFlow-0.0.4-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.4/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.4 Beta · Intel + Apple Silicon · ZIP"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.4 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.5 Beta · Android 9+ · APK"></a>
 </p>
 <p>В ZIP для Mac лежат установщик и инструкция. <a href="#macos-12">Что делать, если файл не открывается?</a></p>
 
@@ -17,7 +17,7 @@
 Если он нужен для подключения, включите его на экране входа в Mattermost. Устанавливать сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-026-beta">Windows</a> · <a href="#android-004-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-026-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-004-beta">macOS</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Windows за все версии" title="Загрузки установочных пакетов Windows за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Android за все версии" title="Загрузки установочных пакетов Android за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -44,13 +44,13 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 Возможности в таблице относятся к Mattermost. [Функции eXpress](Docs/Windows/EXPRESS.md) зависят от веб-клиента и настроек вашей организации.
 
-## Android 0.0.4 Beta
+## Android 0.0.5 Beta
 
-Закрепляйте чаты только на телефоне или добавляйте их в избранное Mattermost на всех устройствах. Удерживайте папку, чтобы увидеть, сколько пришло личных сообщений и упоминаний. В настройках можно выбрать вид счётчиков, задать тихие часы и сразу увидеть пример уведомления.
+Удерживайте аватар, чтобы посмотреть переписку и вложения без отметки о прочтении. Оставьте второй чат под рукой и переключайтесь одним касанием. На широком экране оба чата можно открыть рядом. Если на сервере подключён совместимый плагин, встречу в Контур.Толке можно создать прямо из чата или обсуждения.
 
-<p align="center"><img src="Docs/Screenshots/Android/compact.png" width="30%" alt="Компактные счётчики в списке чатов"> <img src="Docs/Screenshots/Android/notifications.png" width="30%" alt="Предпросмотр уведомления"> <img src="Docs/Screenshots/Android/folder-settings.png" width="30%" alt="Настройки папок и счётчиков"></p>
+<p align="center"><img src="Docs/Screenshots/Android/chats-005.png" width="30%" alt="Список чатов и счётчики"> <img src="Docs/Screenshots/Android/preview-005.png" width="30%" alt="Предпросмотр без отметки о прочтении"> <img src="Docs/Screenshots/Android/second-chat-005.png" width="30%" alt="Быстрый переход ко второму чату"></p>
 
-**Обновляетесь с 0.0.3?** Откройте «Настройки → Обновления» или [скачайте APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk) и установите его поверх текущей версии.
+**Обновляетесь с 0.0.4?** Откройте «Настройки → Обновления» или [скачайте APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk) и установите его поверх текущей версии.
 
 ## macOS 0.0.4 Beta
 
@@ -67,7 +67,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
-| Android 9+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/SBOM.json) |
+| Android 9+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SBOM.json) |
 | macOS 12+ | [0.0.4 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.4) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.4/SHA256SUMS.txt) |
 
 ### Windows x64
@@ -84,7 +84,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ### Android 9+
 
-[Скачайте подписанный APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.4/MatterFlow-0.0.4.apk) и откройте его на телефоне. Уведомления в фоне включаются в настройках. [Руководство и исходники](Android/) · [Что нового](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.4)
+[Скачайте подписанный APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk) и откройте его на телефоне. Уведомления в фоне включаются в настройках. [Руководство и исходники](Android/) · [Что нового](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5)
 
 ### macOS 12+
 

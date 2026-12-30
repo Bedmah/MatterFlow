@@ -37,6 +37,28 @@ internal fun Throwable.missingAnchor():Boolean {
    path.message.orEmpty().startsWith("Trust anchor for certification path not found"))
 }
 
+// Issuers are chain elements only. The existing root remains the sole extra trust anchor.
+internal fun bundledIssuers(ctx:Context,root:X509Certificate):List<X509Certificate> =
+ listOf(R.raw.russian_trusted_sub_2022 to "bbbde2103e790b999ec62bd03cf625a5a2e7c316e10afe6a490eedead8b3fd9b",
+        R.raw.russian_trusted_sub_2024 to "2155785036c900dbb5f1bb2a1569c80c55595bd6bf94867a29bbddbc7d88a3f2").mapNotNull{(id,digest)->
+  runCatching{
+   val bytes=ctx.resources.openRawResource(id).use{it.readBytes()}
+   require(MessageDigest.getInstance("SHA-256").digest(bytes).joinToString(""){"%02x".format(it)}==digest)
+   val issuer=CertificateFactory.getInstance("X.509").generateCertificate(bytes.inputStream()) as X509Certificate
+   require(issuer.basicConstraints>=0&&issuer.issuerX500Principal==root.subjectX500Principal)
+   issuer.verify(root.publicKey)
+   issuer.checkValidity()
+   issuer
+  }.getOrNull()
+ }
+
+internal fun completeChain(chain:Array<X509Certificate>,issuers:List<X509Certificate>):Array<X509Certificate>{
+ val leaf=chain.firstOrNull()?:return chain
+ return issuers.firstOrNull{ca->
+  leaf.issuerX500Principal==ca.subjectX500Principal&&runCatching{ca.checkValidity();leaf.verify(ca.publicKey)}.isSuccess
+ }?.let{if(it in chain)chain else chain+it}?:chain
+}
+
 private fun manager(store:KeyStore?):X509TrustManager {
  val factory=TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
  factory.init(store)
@@ -47,7 +69,8 @@ private fun manager(store:KeyStore?):X509TrustManager {
 internal class ScopedTrust(
  private val origin:HttpUrl,
  private val anchor:X509Certificate,
- private val allowed:()->Boolean
+ private val allowed:()->Boolean,
+ private val issuers:List<X509Certificate> = emptyList()
 ):X509ExtendedTrustManager(){
  private val platform=manager(null)
  private val extra=manager(KeyStore.getInstance(KeyStore.getDefaultType()).apply{
@@ -73,16 +96,17 @@ internal class ScopedTrust(
    if(!origin.isHttps||!origin.host.equals(peer.peerHost,true)||origin.port!=peer.peerPort||!allowed())throw failure
    anchor.checkValidity()
    chain.forEach{it.checkValidity()}
-   if(extra is X509ExtendedTrustManager)extra.checkServerTrusted(chain,auth,socket)
-   else extra.checkServerTrusted(chain,auth)
+   val completed=completeChain(chain,issuers)
+   if(extra is X509ExtendedTrustManager)extra.checkServerTrusted(completed,auth,socket)
+   else extra.checkServerTrusted(completed,auth)
   }
  }
 }
 
-internal fun OkHttpClient.Builder.withAnchor(base:String,anchor:X509Certificate,allowed:()->Boolean):OkHttpClient.Builder {
+internal fun OkHttpClient.Builder.withAnchor(base:String,anchor:X509Certificate,issuers:List<X509Certificate> = emptyList(),allowed:()->Boolean):OkHttpClient.Builder {
  val origin=base.toHttpUrl()
  require(origin.isHttps)
- val trust=ScopedTrust(origin,anchor,allowed)
+ val trust=ScopedTrust(origin,anchor,allowed,issuers)
  val tls=SSLContext.getInstance("TLS").apply{init(null,arrayOf(trust),null)}
  return sslSocketFactory(tls.socketFactory,trust).addInterceptor { c->
   val dest=c.request().url
@@ -105,7 +129,7 @@ internal fun loginProblem(t:Throwable):String {
   t is java.net.ConnectException->"Не удалось подключиться к серверу. Проверьте адрес, сеть и VPN."
   t is org.json.JSONException->"Сервер вернул неожиданный ответ. Проверьте адрес Mattermost и способ входа."
   t is Remote->when(t.status){
-   in 300..399->"Сервер перенаправляет запрос. Введите конечный адрес Mattermost. Вход через SSO пока не поддерживается."
+   in 300..399->"Сервер перенаправляет запрос. Введите конечный адрес Mattermost. Для SSO выберите «Войти через браузер»."
    400,401->"Сервер отклонил вход. Проверьте логин, пароль, код MFA или токен."
    403->"Сервер запретил доступ. Проверьте права и доступный способ входа."
    404->"Не найден API Mattermost. Проверьте адрес и путь к серверу."

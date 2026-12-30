@@ -82,14 +82,43 @@ data class Pick(val uri:Uri,val name:String,val size:Long,val mime:String,val so
  val stored:File?=null,val vaultId:String=java.util.UUID.randomUUID().toString())
 data class Original(val file:String,val post:String,val channel:String)
 class Api(val base:String,private var token:String="",private val jira:Boolean=false,trustContext:Context?=null):java.io.Closeable {
- private val client=OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS).readTimeout(35,TimeUnit.SECONDS)
-    .writeTimeout(90,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).apply{
-     if(trustContext!=null){
-      require(!jira)
-      val anchor=trustContext.resources.openRawResource(R.raw.russian_trusted_root).use{verifiedRoot(it.readBytes())}
-      withAnchor(base,anchor){embeddedRootAllowed(trustContext)}
-     }
-    }.build()
+ private val anchorContext=trustContext?.also{require(!jira)}
+ @Volatile private var closed=false
+ private var extraEnabled=anchorContext?.let(::embeddedRootAllowed)==true
+ @Volatile private var client:OkHttpClient=makeClient(extraEnabled)
+
+ private fun makeClient(enable:Boolean):OkHttpClient{
+  lateinit var selected:OkHttpClient
+  selected=OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS).readTimeout(35,TimeUnit.SECONDS)
+   .writeTimeout(90,TimeUnit.SECONDS).followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
+   .addInterceptor{chain->
+    // A media call or a socket may have been created before a policy change but not started yet.
+    if(closed||client!==selected)throw IOException("Transport retired")
+    chain.proceed(chain.request())
+   }.apply{
+    if(enable){
+     val context=requireNotNull(anchorContext)
+     val anchor=context.resources.openRawResource(R.raw.russian_trusted_root).use{verifiedRoot(it.readBytes())}
+     withAnchor(base,anchor,bundledIssuers(context,anchor)){embeddedRootAllowed(context)}
+    }
+   }.build()
+  return selected
+ }
+ private fun retire(old:OkHttpClient){
+  try{old.dispatcher.cancelAll()}finally{old.connectionPool.evictAll()}
+ }
+ // Call on IO. A new TLS context also discards previously negotiated TLS sessions.
+ internal fun rotateTrust(allowed:Boolean):Boolean{
+  val old=synchronized(this){
+   if(closed||anchorContext==null||allowed==extraEnabled)return false
+   val previous=client
+   client=makeClient(allowed)
+   extraEnabled=allowed
+   previous
+  }
+  retire(old)
+  return true
+ }
  private fun request(route:String):Request.Builder {
   val prefix=base+if(jira)"/rest/api/2/" else "/api/v4/"
   val b=Request.Builder().url(prefix+route)
@@ -97,9 +126,12 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
   if(token.isNotBlank())b.header("Authorization","Bearer "+token)
   return b
  }
- override fun close(){try{client.dispatcher.cancelAll()}finally{client.connectionPool.evictAll()}}
- private val socketClient by lazy{client.newBuilder().pingInterval(35,TimeUnit.SECONDS).build()}
- fun stream(events:WebSocketListener):WebSocket=socketClient.newWebSocket(request("websocket").build(),events)
+ override fun close(){
+  val old=synchronized(this){if(closed)return;closed=true;client}
+  retire(old)
+ }
+ fun stream(events:WebSocketListener):WebSocket=client.newBuilder().pingInterval(35,TimeUnit.SECONDS).build()
+  .newWebSocket(request("websocket").build(),events)
  fun handshake()=obj("seq" to 1,"action" to "authentication_challenge","data" to obj("token" to token)).toString()
  internal fun exchange(attempt:AuthAttempt,code:String):String{
   require(!jira&&token.isBlank()&&attempt.site==base)
@@ -111,6 +143,13 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
    require(result.s("token_type").ifBlank{"Bearer"}.equals("bearer",true))
    result.getString("access_token").also{value->require(value.length in 1..8192&&value.all{it in '!'..'~'});token=value}
   }
+ }
+ internal fun createMeeting(channel:String,root:String,sound:Boolean):String?{
+  require(!jira&&token.isNotBlank()&&(base.startsWith("https://")||Lab.testing&&base.startsWith("http://127.0.0.1:")))
+  val data=obj("channel_id" to channel.seg(),"topic" to "","root_id" to root.ifBlank{""}.also{if(it.isNotBlank())it.seg()},"call_everyone" to sound)
+  val req=Request.Builder().url(base+"/plugins/"+TALK_PLUGIN+"/api/v1/meetings")
+   .header("Authorization","Bearer "+token).post(json(data)).build()
+  return call(req,18).use{meetingResponse(it.bytes(65536).decodeToString())}
  }
  fun authenticate(login:String,pass:String,otp:String):String {
   if(pass.isNotEmpty()){
@@ -215,7 +254,7 @@ fun person(o:JSONObject):Person {
  val username=o.s("username")
  return Person(o.getString("id"),username,(o.s("first_name")+" "+o.s("last_name")).trim().ifBlank{username},o.s("position"),o.s("email"),o.s("nickname"),mood(o.o("props")),userZone(o.o("timezone")),!o.optBoolean("is_bot")&&o.o("props").optBoolean("show_last_active",true),o.s("first_name"),o.s("last_name"),o.optBoolean("is_bot"),o.optLong("delete_at")>0)
 }
-data class Room(val id:String,val kind:String,val name:String,val title:String,val time:Long,val peer:String,val unread:Int,val mentions:Int,val seen:Long,val muted:Boolean,val admin:Boolean,val header:String,val purpose:String,val push:String)
+data class Room(val id:String,val kind:String,val name:String,val title:String,val time:Long,val peer:String,val unread:Int,val mentions:Int,val seen:Long,val muted:Boolean,val admin:Boolean,val header:String,val purpose:String,val push:String,val rootTime:Long=0)
 fun room(c:JSONObject,m:JSONObject,me:String):Room {
  val type=c.s("type")
  val peer=if(type=="D") c.s("name").split("__").firstOrNull{it!=me}?:me else ""
@@ -225,11 +264,11 @@ fun room(c:JSONObject,m:JSONObject,me:String):Room {
  val mentions=m.optInt(if(root)"mention_count_root" else "mention_count")
  return Room(c.getString("id"),type,c.s("name"),c.s("display_name"),c.optLong("last_post_at"),peer,
   if(m.length()==0)0 else maxOf(mentions,(total-read).coerceIn(0,99999).toInt()),mentions,m.optLong("last_viewed_at"),
-  m.o("notify_props").s("mark_unread")=="mention",m.optBoolean("scheme_admin")||"channel_admin" in m.s("roles").split(" "),c.s("header"),c.s("purpose"),m.o("notify_props").s("push"))
+  m.o("notify_props").s("mark_unread")=="mention",m.optBoolean("scheme_admin")||"channel_admin" in m.s("roles").split(" "),c.s("header"),c.s("purpose"),m.o("notify_props").s("push"),c.optLong("last_root_post_at"))
 }
 data class FileRef(val id:String,val name:String,val size:Long,val image:Boolean,val mime:String="")
-data class Post(val id:String,val ch:String,val uid:String,val time:Long,val text:String,val root:String,val count:Int,val pinned:Boolean,val edited:Boolean,val deleted:Boolean,val files:List<FileRef>,val reacts:Map<String,List<String>>,val event:ChannelEvent?=null,val kind:String="",val ack:Set<String> = emptySet(),val follows:Boolean?=null,val cards:List<PostCard> = emptyList()) {
- fun tombstone()=copy(text="",cards=emptyList(),event=null,ack=emptySet(),deleted=true,files=emptyList(),reacts=emptyMap(),edited=false,pinned=false)
+data class Post(val id:String,val ch:String,val uid:String,val time:Long,val text:String,val root:String,val count:Int,val pinned:Boolean,val edited:Boolean,val deleted:Boolean,val files:List<FileRef>,val reacts:Map<String,List<String>>,val event:ChannelEvent?=null,val kind:String="",val ack:Set<String> = emptySet(),val follows:Boolean?=null,val cards:List<PostCard> = emptyList(),val meeting:String?=null) {
+ fun tombstone()=copy(text="",cards=emptyList(),meeting=null,event=null,ack=emptySet(),deleted=true,files=emptyList(),reacts=emptyMap(),edited=false,pinned=false)
 }
 internal fun attachment(id:String,f:JSONObject):FileRef{
  val mime=f.s("mime_type")
@@ -245,7 +284,7 @@ fun post(o:JSONObject):Post {
  val reactions=meta.a("reactions").rows().groupBy({it.s("emoji_name")},{it.s("user_id")})
  val event=if(files.isEmpty())channelEvent(o)else null
  val cards=if(event!=null||o.optLong("delete_at")>0)emptyList() else postCards(o,files.isEmpty()&&o.s("message").isBlank())
- val p=Post(o.getString("id"),o.getString("channel_id"),o.s("user_id"),o.optLong("create_at"),o.s("message"),o.s("root_id"),o.optInt("reply_count"),o.optBoolean("is_pinned"),o.optLong("edit_at")>0,false,files,reactions,event,o.s("type"),cards=cards,follows=if(o.isNull("is_following"))null else o.optBoolean("is_following"))
+ val p=Post(o.getString("id"),o.getString("channel_id"),o.s("user_id"),o.optLong("create_at"),o.s("message"),o.s("root_id"),o.optInt("reply_count"),o.optBoolean("is_pinned"),o.optLong("edit_at")>0,false,files,reactions,event,o.s("type"),meeting=meetingPost(o),cards=cards,follows=if(o.isNull("is_following"))null else o.optBoolean("is_following"))
  return if(o.optLong("delete_at")>0)p.tombstone() else if(meta.has("acknowledgements"))p.copy(ack=acknowledgements(meta,p)) else p
 }
 fun page(o:JSONObject):List<Post> {
@@ -264,7 +303,7 @@ fun Api.loadRooms(team:String,me:String):Pair<List<Room>,List<Folder>?> {
  }.distinctBy{it.s("id")}
  val members=array(url+"/members").filter{it.s("user_id").ifBlank{me}==me}.associateBy{it.s("channel_id")}
  val rooms=channels.filter{members.containsKey(it.s("id"))}.map{room(it,members.getValue(it.s("id")),me)}
- if(channels.isNotEmpty()&&rooms.isEmpty())throw IOException("Missing channel memberships")
+ if(channels.size!=rooms.size)throw IOException("Missing channel memberships")
  val folders=runCatching{sidebar(get(url+"/categories"),me,team)}.getOrNull()
  return rooms to folders
 }

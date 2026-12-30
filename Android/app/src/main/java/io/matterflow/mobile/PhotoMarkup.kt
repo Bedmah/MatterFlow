@@ -118,7 +118,15 @@ private val tools=listOf(
  }
 }
 
-@Composable internal fun PhotoMarkup(v:Flow,pick:Pick,close:()->Unit){
+// Survives configuration changes for this open draft only. No bitmap or file in saved state.
+internal class PhotoSession(val file:Pick){
+ val marks=mutableStateListOf<PhotoMark>()
+ val redo=mutableStateListOf<PhotoMark>()
+}
+@Composable internal fun PhotoMarkup(v:Flow,editor:PhotoSession,close:()->Unit){
+ val pick=editor.file
+ val marks=editor.marks
+ val redo=editor.redo
  val ctx=LocalContext.current
  val session=v.api;val room=v.key
  var photo by remember{mutableStateOf<Bitmap?>(null)}
@@ -129,11 +137,10 @@ private val tools=listOf(
  LaunchedEffect(pick){
   try{
    val original=withContext(Dispatchers.IO){pick.decodeImage(ctx,2048,true)}
-   photo=original;frame=PhotoFrame(original)
+   val edits=marks.toList()
+   photo=original;frame=if(edits.isEmpty())PhotoFrame(original)else withContext(Dispatchers.Default){replayPhoto(original,edits)}
   }catch(e:CancellationException){throw e}catch(_:Exception){problem="Не удалось открыть фото для правки. Исходный файл сохранён."}
  }
- val marks=remember{mutableStateListOf<PhotoMark>()}
- val redo=remember{mutableStateListOf<PhotoMark>()}
  var tool by remember{mutableIntStateOf(PEN)}
  var color by remember{mutableIntStateOf(inks.first())}
  var thickness by remember{mutableFloatStateOf(6f)}

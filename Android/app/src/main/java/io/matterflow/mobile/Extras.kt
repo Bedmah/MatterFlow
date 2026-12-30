@@ -66,7 +66,7 @@ import org.json.*
    Field(name,"Название канала"){name=it.take(64)}
    Field(slug,"Адрес канала"){slug=it.lowercase().take(64)}
    Text("От 2 до 64 символов. Латиница, цифры, дефис или подчёркивание.",color=sub,fontSize=13.sp)
-   Row(verticalAlignment=Alignment.CenterVertically){Line("Закрытый канал",M.weight(1f));Switch(privateRoom,{privateRoom=it})}
+   Row(verticalAlignment=Alignment.CenterVertically){Line("Закрытый канал",M.weight(1f));Switch(privateRoom,{privateRoom=it},colors=SwitchDefaults.colors(checkedTrackColor=blue,checkedThumbColor=androidx.compose.ui.graphics.Color.White,uncheckedTrackColor=colors.surfaceVariant,uncheckedThumbColor=sub,uncheckedBorderColor=colors.outline))}
    Primary("Создать канал",!v.busyAction&&name.isNotBlank()&&slug.matches(Regex("[a-z0-9][a-z0-9_-]{1,63}"))){v.createChannel(name,slug,privateRoom)}
   }
  }

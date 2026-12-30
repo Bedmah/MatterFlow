@@ -12,10 +12,10 @@ android {
   applicationId="io.matterflow.mobile"
   minSdk=28
   targetSdk=36
-  versionCode=24
+  versionCode=25
   testInstrumentationRunner="androidx.test.runner.AndroidJUnitRunner"
   buildConfigField "boolean","PUBLIC_VERSION_TEST","false"
-  versionName="0.0.4"
+  versionName="0.0.5"
  }
  // Optional artwork for local builds. The directory is outside the source tree.
  if(project.hasProperty("mfLocalArt")) {

@@ -59,7 +59,7 @@ fun plannedRows(data:JSONObject,team:String,me:String):List<JSONObject>{
   finally{busy=false}
  }
  Column{
-  Bar("Запланированные",v::goBack){if(!busy)Ico(Icons.Outlined.Refresh,"Обновить"){retry++}}
+  Bar("По расписанию",v::goBack){if(!busy)Ico(Icons.Outlined.Refresh,"Обновить"){retry++}}
   if(busy)LinearProgressIndicator(M.fillMaxWidth())
   if(failed)Empty("Не удалось получить список. Проверьте подключение и доступность планировщика на сервере.")
   else if(rows.isEmpty()&&!busy)Empty("Удерживайте кнопку отправки в чате, чтобы выбрать дату и время",Icons.Outlined.ScheduleSend)
@@ -72,7 +72,7 @@ fun plannedRows(data:JSONObject,team:String,me:String):List<JSONObject>{
       Column(M.padding(horizontal=12.dp).weight(1f)){
        Line(v.title(room),size=16,bold=true)
        if(item.s("error_code").isNotEmpty())Line("Не отправлено",size=13,color=colors.error)
-       Line(stamp(item.optLong("scheduled_at"),"d MMM yyyy · HH:mm"),size=13,color=accent)
+       Line(stamp(item.optLong("scheduled_at"),"HH:mm · d MMM yyyy"),size=13,color=accent,n=3)
        IconLine(v,item.s("message").ifBlank{"Вложение"},3)
       }
       if(!busy)Ico(Icons.Outlined.DeleteOutline,"Отменить отправку"){chosen=item}

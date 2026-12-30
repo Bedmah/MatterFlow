@@ -78,15 +78,19 @@ internal fun Flow.tabData():List<Pair<Pair<String,String>,FolderStats>>{
      java.util.Collections.swap(order,i,i+delta);v.rules(s.copy(order=order))
     }
     val shown=id !in s.hidden
+    val large=androidx.compose.ui.platform.LocalDensity.current.fontScale>1.25f
+    Column{
+    if(large)Line(title,M.fillMaxWidth().clickable{menu=id}.padding(start=16.dp,top=10.dp,end=12.dp),color=if(shown)fg else sub,n=3)
     Row(M.fillMaxWidth().padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically){
      if(id=="all")Box(M.size(48.dp),contentAlignment=Alignment.Center){Icon(Icons.Outlined.Inbox,null,tint=accent)}
      else Ico(if(shown)Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,if(shown)"Скрыть" else "Показать",if(shown)accent else sub){
       v.rules(s.copy(hidden=if(shown)s.hidden+id else s.hidden-id))
      }
-     Box(M.weight(1f).clickable{menu=id}.heightIn(min=48.dp),contentAlignment=Alignment.CenterStart){Line(title,color=if(shown)fg else sub,n=2)}
+     if(large)Spacer(M.weight(1f))else Box(M.weight(1f).clickable{menu=id}.heightIn(min=48.dp),contentAlignment=Alignment.CenterStart){Line(title,color=if(shown)fg else sub,n=2)}
      if(i>0)Ico(Icons.Outlined.KeyboardArrowUp,"Выше"){shift(-1)}
      if(i<tabs.lastIndex)Ico(Icons.Outlined.KeyboardArrowDown,"Ниже"){shift(1)}
      Ico(Icons.Outlined.MoreVert,"Настроить"){menu=id}
+    }
     }
    }
    item{

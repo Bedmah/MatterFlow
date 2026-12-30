@@ -20,6 +20,16 @@ class FlowApp:Application(){
  override fun onCreate(){
   super.onCreate()
   createNoticeChannels()
+  if(!Lab.testing){
+   val changes=object:BroadcastReceiver(){
+    override fun onReceive(context:Context,intent:Intent){
+     if(intent.action==Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED&&instance.isInitialized())flow.refreshTrustPolicy()
+    }
+   }
+   val filter=IntentFilter(Intent.ACTION_APPLICATION_RESTRICTIONS_CHANGED)
+   if(android.os.Build.VERSION.SDK_INT>=33)registerReceiver(changes,filter,Context.RECEIVER_NOT_EXPORTED)
+   else registerReceiver(changes,filter)
+  }
   // Camera files belong to in-memory drafts only. Discard leftovers from a killed process.
   val startup=System.currentTimeMillis()
   kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch{

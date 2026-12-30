@@ -48,6 +48,7 @@ import androidx.compose.runtime.setValue
 class MainActivity:androidx.activity.ComponentActivity(){
  private val vm get()=(application as FlowApp).flow
  internal val attachments=AttachmentPicker(this){vm}
+ @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
  override fun onCreate(state:android.os.Bundle?){
   super.onCreate(state)
   enableEdgeToEdge()
@@ -67,7 +68,7 @@ class MainActivity:androidx.activity.ComponentActivity(){
      }
     }
     LaunchedEffect(v.error){if(v.error.isNotEmpty()){val s=v.error;snack.showSnackbar(s);if(v.error==s)v.error=""}}
-    BackHandler(v.picture!=null||v.profile!=null||v.page!="home"||v.forward!=null||v.tab!=0){
+    BackHandler(v.peekId.isNotBlank()||v.picture!=null||v.profile!=null||v.page!="home"||v.forward!=null||v.tab!=0){
       v.goBack()
     }
     Box(Modifier.fillMaxSize().background(colors.surface).safeDrawingPadding().imePadding()){
@@ -109,7 +110,7 @@ class MainActivity:androidx.activity.ComponentActivity(){
           "channel"->NewChannel(v)
           "pins","saved"->Collection(v,route=="pins")
           "connections","jira","issue"->Services(v,route)
-          else->if(route=="chat"+v.key)Chat(v)
+          else->if(route=="chat"+v.key)ChatLayout(v)
          }
          }
         }
@@ -122,6 +123,8 @@ class MainActivity:androidx.activity.ComponentActivity(){
           else "Mattermost может убрать чат из прежней папки на других устройствах. Для закрепления только на телефоне выберите «Закрепить на телефоне».",
           {v.favoritePrompt=null}){v.applyFavorite(request)}
         }
+        if(v.page=="home"&&v.peekId.isNotBlank())PreviewOverlay(v)
+        if(v.page=="chat")v.meeting?.let{MeetingDialog(v,it)}
         v.tag?.let{MentionGroup(v,it)}
         v.profile?.let{Profile(v,it)}
         v.picture?.let{Viewer(v,it)}
@@ -150,7 +153,7 @@ class MainActivity:androidx.activity.ComponentActivity(){
  override fun onStart(){super.onStart();vm.active(true);runCatching{network.registerDefaultNetworkCallback(changes)}}
  override fun onStop(){runCatching{network.unregisterNetworkCallback(changes)};vm.active(false);super.onStop()}
  internal fun updateBlock()=vm.updateBlock()
- override fun onResume(){super.onResume();vm.checkPermission();vm.appUpdates.apk.resumed(this)}
+ override fun onResume(){super.onResume();vm.refreshTrustPolicy();vm.checkPermission();vm.appUpdates.apk.resumed(this)}
  override fun onPause(){vm.appUpdates.apk.paused(this);super.onPause()}
  override fun onNewIntent(intent:Intent){super.onNewIntent(intent);vm.notice(intent)}
 }
@@ -217,14 +220,14 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
  var url by remember{mutableStateOf(Lab.base)}
  var login by remember{mutableStateOf(if(Lab.testing)"demo" else "")};var pass by remember{mutableStateOf(if(Lab.testing)"demo" else "")}
  var otp by remember{mutableStateOf("")};var useToken by remember{mutableStateOf(false)}
- var embedded by remember(url){mutableStateOf(false)}
- val allowRoot=remember{!Lab.testing&&embeddedRootAllowed(v.app)}
+ var embedded by remember(url,v.embeddedAllowed){mutableStateOf(false)}
+ val allowRoot=v.embeddedAllowed
  val keyboard=LocalSoftwareKeyboardController.current
  val focus=LocalFocusManager.current
  val scroll=rememberScrollState()
  val visible=remember{androidx.compose.foundation.relocation.BringIntoViewRequester()}
  var probing by remember{mutableStateOf(false)}
- DisposableEffect(Unit){onDispose{v.cancelLogin()}}
+ DisposableEffect(Unit){onDispose{if((browser as? android.app.Activity)?.isChangingConfigurations!=true)v.cancelLogin()}}
  LaunchedEffect(v.loginNote){if(v.loginNote.isNotEmpty()){delay(120);visible.bringIntoView()}}
  fun submit(probe:Boolean){
   focus.clearFocus();keyboard?.hide()
@@ -240,13 +243,13 @@ fun copy(ctx:Context,text:String){ctx.getSystemService(android.content.Clipboard
   Line("MatterFlow",size=26,bold=true)
   Line(if(Lab.testing)"Локальный стенд" else "Вход в Mattermost",size=16,color=sub)
   Field(url,"Адрес сервера",enabled=!v.loading){v.cancelLogin();url=it}
-  if(allowRoot)Row(M.fillMaxWidth().clip(round).clickable(enabled=!v.loading){embedded=!embedded;v.loginNote=""}.padding(vertical=3.dp),
+  if(allowRoot)Row(M.fillMaxWidth().clip(round).clickable(enabled=!v.loading&&url.isNotBlank()){embedded=!embedded;v.loginNote=""}.padding(vertical=3.dp),
    verticalAlignment=Alignment.CenterVertically){
    Column(M.weight(1f).padding(end=8.dp)){
     Text("Сертификат Минцифры РФ",color=fg,fontSize=15.sp,fontWeight=FontWeight.Medium)
-    Text("Только для этого сервера и аккаунта",color=sub,fontSize=12.sp,lineHeight=16.sp)
+    Text(if(url.isBlank())"Сначала укажите адрес сервера" else "Только для этого сервера и аккаунта",color=sub,fontSize=12.sp,lineHeight=16.sp)
    }
-   Switch(embedded,{embedded=it;v.loginNote=""},enabled=!v.loading,colors=SwitchDefaults.colors(checkedTrackColor=blue,checkedThumbColor=Color.White,uncheckedTrackColor=colors.surfaceVariant,uncheckedThumbColor=sub,uncheckedBorderColor=Color.Transparent))
+   Switch(embedded,{embedded=it;v.loginNote=""},enabled=!v.loading&&url.isNotBlank(),colors=SwitchDefaults.colors(checkedTrackColor=blue,checkedThumbColor=Color.White,uncheckedTrackColor=colors.surfaceVariant,uncheckedThumbColor=sub,uncheckedBorderColor=Color.Transparent))
   }
   if(oauth){
    Field(clientId,"ID публичного OAuth-приложения",enabled=!v.loading){v.cancelLogin();clientId=it}
@@ -294,7 +297,8 @@ private val imageLimit=kotlinx.coroutines.sync.Semaphore(4)
     while(maxOf(opts.outWidth,opts.outHeight)/opts.inSampleSize>max)opts.inSampleSize*=2
     BitmapFactory.decodeByteArray(bytes,0,bytes.size,opts)
    }
-   if(a===v.api&&bitmap!=null){if(max<=900)v.images.put(cacheKey,bitmap);b=bitmap.asImageBitmap()}
+   if(bitmap==null)throw java.io.IOException()
+   if(a===v.api){v.unavailable.remove(cacheKey);if(max<=900)v.images.put(cacheKey,bitmap);b=bitmap.asImageBitmap()}
   }catch(e:CancellationException){throw e}catch(_:Exception){if(a===v.api)v.unavailable[cacheKey]=System.currentTimeMillis()+60000}finally{imageLimit.release()}
  }
  return b

@@ -8,6 +8,23 @@ import java.io.*
 
 internal data class SharedMaterial(val text:String,val items:List<Uri>)
 
+internal fun clipboardMaterial(data:android.content.ClipData,own:String):SharedMaterial{
+ require(data.itemCount in 1..100)
+ val texts=mutableListOf<String>()
+ val files=linkedSetOf<Uri>()
+ for(i in 0 until data.itemCount){
+  val item=data.getItemAt(i)
+  item.uri?.let{uri->
+   require(uri.scheme=="content"&&!uri.authority.isNullOrBlank()&&uri.authority?.substringAfterLast('@')!=own+".capture")
+   files.add(uri)
+  }
+  item.text?.toString()?.takeIf{it.isNotBlank()&&it!=item.uri?.toString()}?.let{texts.add(it)}
+ }
+ val text=texts.joinToString("\n")
+ require(text.length<=65536&&(files.isNotEmpty()||text.isNotEmpty()))
+ return SharedMaterial(text,files.toList())
+}
+
 internal fun Intent.shared(own:String):SharedMaterial {
  val text=getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString().orEmpty()
  require(text.length<=65536)

@@ -56,7 +56,7 @@ import org.json.*
 }
 @Composable fun RoomRow(v:Flow,r:Room,hold:(()->Unit)?=null,pinned:Boolean=false,open:()->Unit){
  val p=v.latest[r.id]?.takeUnless{it.hiddenEvent(v.eventMode)}
- if(v.page=="home"&&v.tab==0&&p!=null&&p.uid==v.me&&r.kind=="D")LaunchedEffect(v.api,r.id,p.id,v.live){v.watchPreview(r,p)}
+ if(v.foreground&&v.page=="home"&&v.tab==0&&v.peekId.isBlank()&&v.profile==null&&v.picture==null&&p!=null&&p.uid==v.me&&r.kind=="D")LaunchedEffect(v.api,r.id,p.id,v.live){v.watchPreview(r,p)}
  LaunchedEffect(r.id,r.time,v.flat(r),v.eventMode){v.loadPreview(r)}
  val unread=r.unread>0&&!r.muted
  val sender=when{p==null||p.deleted||p.event!=null->"";p.uid==v.me->"Вы";r.kind=="D"->"";else->v.author(p)}
@@ -64,7 +64,9 @@ import org.json.*
  val name=v.title(r)
  Row(M.fillMaxWidth().combinedClickable(onClick=open,onLongClick=hold).padding(start=14.dp,end=16.dp,top=if(v.compactRows)5.dp else 10.dp,bottom=if(v.compactRows)5.dp else 10.dp),verticalAlignment=Alignment.CenterVertically){
   if(v.showAvatars)Box{
-   Avatar(v,r.peer,name,if(v.compactRows)40 else 52,r.kind)
+   Box(if(hold==null)M else M.combinedClickable(onClick=open,onLongClick={v.peekId=r.id},onLongClickLabel="Предпросмотр")){
+    Avatar(v,r.peer,name,if(v.compactRows)40 else 52,r.kind)
+   }
    if(r.kind=="D")JiraBadge(v,r.peer)
   }
   Column(M.padding(start=12.dp).weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)){
@@ -105,6 +107,7 @@ import org.json.*
  val narrow=maxWidth.value<306f*LocalDensity.current.fontScale
  Column(M.fillMaxSize()){
   if(v.tab==0){
+   v.rooms.find{it.id==v.sideId}?.let{SideStrip(v,it,true)}
    Row(M.fillMaxWidth().padding(start=16.dp,end=4.dp).heightIn(min=56.dp),verticalAlignment=Alignment.CenterVertically){
     Row(M.weight(1f).clickable{teams=true;v.reloadTeams()}.heightIn(min=52.dp),verticalAlignment=Alignment.CenterVertically){
      Image(painterResource(R.drawable.mark),null,M.size(32.dp))
@@ -143,7 +146,7 @@ import org.json.*
    tabs.forEachIndexed{i,label->
     val selected=i==v.tab
     val c by animateColorAsState(if(selected)accent else sub,if(v.motion)tween(130)else snap(),label="tab")
-    Column(M.weight(if(narrow&&selected)2.5f else 1f).then(if(narrow&&!selected)M.semantics{contentDescription=label}else M)
+    Column(M.weight(1f).then(if(narrow)M.semantics{contentDescription=label}else M)
      .selectable(selected,role=androidx.compose.ui.semantics.Role.Tab,onClick={v.tab=i}).heightIn(min=48.dp).padding(vertical=8.dp),
      horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(3.dp)){
      val update=if(i==3)v.appUpdates.available else null
@@ -161,7 +164,7 @@ import org.json.*
       if(update!=null)Box(M.align(Alignment.TopEnd).offset(x=4.dp,y=(-3).dp).size(12.dp)
        .background(colors.surface,CircleShape).padding(2.dp).background(Color(0xFFFFBD28),CircleShape))
      }
-     if(!narrow||selected)Line(label,size=11,color=c,bold=selected)
+     if(!narrow)Line(label,size=11,color=c,bold=selected)
     }
    }
   }
@@ -170,6 +173,9 @@ import org.json.*
  menu?.let{r->ScrollingSheet({menu=null},containerColor=colors.surface){
   Line(v.title(r),M.padding(horizontal=18.dp),18,fg,true)
   RowItem(Icons.Outlined.DoneAll,if(r.unread>0)"Прочитал" else "Отметить непрочитанным"){menu=null;if(r.unread>0)v.read(r)else v.unread(r)}
+  RowItem(Icons.Outlined.Visibility,"Предпросмотр","Без отметки о прочтении"){menu=null;v.peekId=r.id}
+  SideAction(v,r){menu=null}
+  ChannelLink(v,r){menu=null}
   RoomOptions(v,r){menu=null}
   RowItem(Icons.Outlined.Info,"Информация"){menu=null;v.open(r);v.info()}
  }}
@@ -225,9 +231,14 @@ fun folderBadge(rows:List<Room>,messages:Boolean=false):Int{
  LaunchedEffect(list){
   val initial=list.indexOfFirst{it.first==v.folder}.coerceAtLeast(0)
   if(pager.currentPage!=initial)pager.scrollToPage(initial)
+  var move:Job?=null
   snapshotFlow{pager.settledPage}.collect{page->
    list.getOrNull(page)?.let{v.folder=it.first}
-   scroll.animateScrollToItem((page-1).coerceAtLeast(0))
+   move?.cancel()
+   move=launch{
+    val target=(page-1).coerceAtLeast(0)
+    if(v.motion)scroll.animateScrollToItem(target)else scroll.scrollToItem(target)
+   }
   }
  }
  Column{
@@ -372,7 +383,7 @@ fun replyLabel(n:Int):String{
     SearchBox(q,"Найти чат"){q=it}
     if(v.importing||v.loading)LinearProgressIndicator(M.fillMaxWidth())
     if(v.error.isNotEmpty())Line(v.error,M.padding(12.dp),14,colors.error,n=3)
-    val rows=v.rooms.filter{it.id !in v.hidden&&v.roomMatches(it,q)}.sortedByDescending{it.time}
+    val rows=v.rooms.filter{v.roomMatches(it,q)}.sortedByDescending{it.time}
     if(rows.isEmpty()&&!v.loading)Line("Нет доступных чатов",M.padding(16.dp),14,sub)
     LazyColumn{items(rows,key={it.id}){r->RoomRow(v,r){v.importShared(r,data)}}}
    }

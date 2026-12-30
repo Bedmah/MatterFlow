@@ -17,6 +17,7 @@ import androidx.compose.foundation.text.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
@@ -54,7 +55,7 @@ import org.json.*
  Column(M.padding(horizontal=12.dp).fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(colors.surface),content=content)
 }
 @Composable fun SwitchLine(icon:ImageVector,name:String,detail:String,checked:Boolean,update:(Boolean)->Unit){
- Row(M.fillMaxWidth().clickable{update(!checked)}.padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
+ Row(M.fillMaxWidth().toggleable(value=checked,role=androidx.compose.ui.semantics.Role.Switch,onValueChange=update).padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically){
   Icon(icon,null,tint=accent,modifier=M.size(22.dp))
   Column(M.weight(1f).padding(horizontal=12.dp)){
    Line(name,size=16,n=4)
@@ -164,7 +165,9 @@ import org.json.*
    RowItem(Icons.Outlined.Edit,"Черновики"){v.page="drafts"}
    RowItem(Icons.Outlined.ScheduleSend,"Запланированные сообщения"){v.page="planned"}
    if(!v.hideJira&&v.jiraHost.isNotBlank())RowItem(Icons.Outlined.Assignment,"Мои заявки Jira"){v.tickets()}
-   if(v.express.isNotBlank())RowItem(Icons.Outlined.OpenInBrowser,"Открыть eXpress","Вкладка браузера"){if(!secureTab(ctx,v.express))v.error="Не удалось открыть eXpress"}
+   v.webClients.forEach{site->
+    RowItem(Icons.Outlined.OpenInBrowser,"Открыть eXpress",site.removePrefix("https://")){if(!secureTab(ctx,site))v.error="Не удалось открыть eXpress"}
+   }
    RowItem(Icons.Outlined.Hub,"Подключения","Jira Data Center и eXpress"){v.page="connections"}
    HorizontalDivider(M.padding(horizontal=18.dp),color=colors.outline)
    BoxWithConstraints(M.fillMaxWidth().padding(10.dp)){
@@ -258,6 +261,7 @@ import org.json.*
   Spacer(M.height(12.dp))
   OptionGroup("Переписка"){
    RowItem(Icons.Outlined.FolderOpen,"Управление папками"){v.page="manageFolders"}
+   SwitchLine(Icons.Outlined.TextFields,"Заглавная буква","Предлагать заглавную букву после Enter и в начале предложения. Зависит от клавиатуры.",v.capitalizeMessages,v::setCapitalization)
    RowItem(Icons.Outlined.AddReaction,"Быстрые реакции"){v.page="quick"}
    if(v.checkWords)SwitchLine(Icons.Outlined.Code,"Игнорировать технические обозначения","Аббревиатуры и технические термины",v.technical,v::technicalOption)
    if(v.checkWords)RowItem(Icons.Outlined.MenuBook,"Личный словарь","Слов · "+v.personal.size){v.page="dictionary"}
@@ -349,6 +353,7 @@ import org.json.*
      if(value.isNotBlank()){Line(title,size=13,color=sub);Rich(v,value)}
     }
    }
+   ChannelLink(v,r){}
    if(r.kind in listOf("O","P"))RowItem(Icons.Outlined.PersonAdd,"Добавить людей"){v.page="invite"}
    RowItem(Icons.Outlined.PushPin,"Закреплённые сообщения"){v.collection(false)}
    HorizontalDivider(color=colors.outline)
@@ -393,7 +398,9 @@ import org.json.*
  var open by remember(v.account?.scope){mutableStateOf(false)}
  val modes=listOf("Как в Mattermost","Имя и фамилия","Никнейм или ФИО","Логин")
  RowItem(Icons.Outlined.Badge,"Отображение имён",if(book.locked)"Управляется сервером" else modes[choice.mode]){open=!open}
- AnimatedVisibility(open){
+ AnimatedVisibility(open,
+  enter=if(v.motion)expandVertically(tween(150))+fadeIn(tween(110))else EnterTransition.None,
+  exit=if(v.motion)shrinkVertically(tween(130))+fadeOut(tween(90))else ExitTransition.None){
   Column(M.padding(bottom=10.dp)){
    if(book.locked){
     Text("Настройки сервера ещё загружаются или администратор зафиксировал формат имён.",M.padding(horizontal=16.dp),color=sub)

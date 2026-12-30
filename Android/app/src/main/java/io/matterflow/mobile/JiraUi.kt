@@ -86,9 +86,24 @@ import androidx.compose.foundation.text.selection.SelectionContainer
  LaunchedEffect(v.live){b.sync()}
  LazyColumn(M.fillMaxSize()){
   item{Row(M.padding(horizontal=10.dp).fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-   Row(M.weight(1f).horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)){
-    Choice(b.byTicket,"По заявкам"){b.filters(groups=true)}
-    Choice(!b.byTicket,"По сотрудникам"){b.filters(groups=false)}
+   BoxWithConstraints(M.weight(1f)){
+    val scale=androidx.compose.ui.platform.LocalDensity.current.fontScale
+    if(maxWidth.value<54f+192f*scale){
+     var expanded by remember{mutableStateOf(false)}
+     Row(M.heightIn(min=48.dp).clickable{expanded=true},verticalAlignment=Alignment.CenterVertically){
+      Line(if(b.byTicket)"По заявкам" else "По сотрудникам",M.weight(1f,false),14,accent,true,n=2)
+      Icon(Icons.Outlined.ArrowDropDown,"Группировка",tint=accent)
+     }
+     DropdownMenu(expanded,{expanded=false}){
+      for(group in listOf(true,false))DropdownMenuItem(
+       text={Text(if(group)"По заявкам" else "По сотрудникам")},
+       leadingIcon={if(group==b.byTicket)Icon(Icons.Outlined.Check,null)},
+       onClick={expanded=false;b.filters(groups=group)})
+     }
+    }else Row(M.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)){
+     Choice(b.byTicket,"По заявкам"){b.filters(groups=true)}
+     Choice(!b.byTicket,"По сотрудникам"){b.filters(groups=false)}
+    }
    }
    Ico(Icons.Outlined.Launch,"Мои заявки"){v.tickets()}
   }}
@@ -164,8 +179,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
   }
   HorizontalDivider(color=colors.outline)
   Line("eXpress",bold=true)
-  Field(ex,"Адрес веб-клиента HTTPS"){ex=it}
-  Text("Веб-клиент откроется в браузере телефона.",color=sub,fontSize=13.sp)
+  OutlinedTextField(ex,{ex=it},M.fillMaxWidth(),label={Text("Адреса веб-клиентов HTTPS")},minLines=2,maxLines=5,shape=round)
+  Text("До 8 адресов, каждый с новой строки. Вход через браузер телефона. Для одного сайта используется его текущая сессия.",color=sub,fontSize=13.sp)
   Primary("Сохранить",!v.busyAction&&valid&&!Lab.testing){runCatching{v.integrations(url,token,ex,choice)}.onFailure{v.error="Проверьте адреса и токен Jira"}}
  }
 }
@@ -203,14 +218,27 @@ private fun filterKey(label:String)=java.security.MessageDigest.getInstance("SHA
   }
  }
 }
+private val wikiMention=Regex("""\[~([a-zA-Z0-9._-]+)]""")
+private val wikiLink=Regex("""\[([^|\]\n]{1,250})\|(https?://[^\s\]]+)]""")
+private val wikiAttachment=Regex("""\[\^([^]\n]+)]""")
+private val wikiMono=Regex("""\{\{([^}]+)\}\}""")
+private val wikiBold=Regex("""(?<!\*)\*([^*\n]+)\*(?!\*)""")
+private val wikiHeader=Regex("""^h[1-6]\. """)
+private val wikiBullet=Regex("""^\* """)
 internal fun wikiLine(line:String):String{
  if(line.length>4096)return line
- return line.replace(Regex("""\[~([a-zA-Z0-9._-]+)]"""),"@$1")
-  .replace(Regex("""\[([^|\]\n]{1,250})\|(https?://[^\s\]]+)]"""),"[$1]($2)")
-  .replace(Regex("""\[\^([^]\n]+)]"""),"📎 $1")
-  .replace(Regex("""\{\{([^}]+)}}"""),"\u0060$1\u0060")
-  .replace(Regex("""(?<!\*)\*([^*\n]+)\*(?!\*)"""),"**$1**")
-  .replace(Regex("""^h[1-6]\. """),"## ").replace(Regex("""^\* """),"- ")
+ val input=line.replace(wikiBullet,"- ").replace(wikiHeader,"## ")
+ fun markup(text:String)=text.replace(wikiMention,"@$1").replace(wikiLink,"[$1]($2)")
+  .replace(wikiAttachment,"📎 $1").replace(wikiBold,"**$1**").replace("||"," | ")
+ return buildString{
+  var offset=0
+  for(part in wikiMono.findAll(input)){
+   append(markup(input.substring(offset,part.range.first)))
+   append(96.toChar());append(part.groupValues[1]);append(96.toChar())
+   offset=part.range.last+1
+  }
+  append(markup(input.substring(offset)))
+ }
 }
 @Composable private fun Wiki(v:Flow,raw:String){
  val ctx=LocalContext.current
@@ -225,7 +253,7 @@ internal fun wikiLine(line:String):String{
     continue
    }
    if(quote)append("│ ")
-   val text=wikiLine(line).replace("||"," | ")
+   val text=wikiLine(line)
    val tokens=Regex("""\[([^]\n]{1,250})]\((https?://[^\s)]+)\)|https?://[^\s<>]+|\b[A-Z][A-Z0-9_]*-\d+\b|\*\*([^*\n]+)\*\*|@[\w.-]+|_([^_\n]+)_|\x60([^\x60]+)\x60""")
    var start=0
    for(m in tokens.findAll(text)){
@@ -268,10 +296,11 @@ internal fun wikiLine(line:String):String{
  val b=v.board;val ctx=LocalContext.current
  val ticket=v.issue
  val key=b.selectedKey
- var pick by remember(key){mutableStateOf<JSONObject?>(null)}
+ var pick by rememberSaveable(key,v.jira){mutableStateOf<String?>(null)}
  val j=v.jira?:return
  val destination=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")){uri->
-  val file=pick;pick=null
+  val file=ticket?.o("fields")?.a("attachment")?.rows()?.firstOrNull{it.s("id")==pick&&safeJiraFile(v.jiraHost,it)!=null};pick=null
+  if(file==null&&uri!=null)v.error="Вложение недоступно"
   if(file!=null&&uri!=null&&j===v.jira)v.runTask{
    v.saveAttachment{(ctx.contentResolver.openOutputStream(uri)?:throw java.io.IOException()).use{j.jiraDownload(file,it)}}
    v.error="Вложение сохранено"
@@ -290,8 +319,8 @@ internal fun wikiLine(line:String):String{
    Line(f.o("status").s("name")+" · "+f.o("priority").s("name"),color=accent)
    Line("Создана "+f.s("created").take(10)+" · Изменена "+f.s("updated").take(10),size=13,color=sub,n=2)
    JiraPerson(v,f.o("reporter"),"Автор")
-   val mapping=b.effective.mappings()
-   val field=mapping[key.substringBefore('-')]?:mapping[""]
+   val field=b.effective.fieldFor(key,f)
+   if(field==null&&b.effective.populated(f).size>1)Line("Несколько полей User. Уточните ID в настройках Jira.",size=13,color=sub,n=3)
    if(field!=null){
     f.optJSONObject(field)?.let{JiraPerson(v,it,"User")}
     f.a(field).rows().forEach{JiraPerson(v,it,"User")}
@@ -299,10 +328,10 @@ internal fun wikiLine(line:String):String{
   }
   if(f.s("description").isNotBlank())item{Wiki(v,f.s("description"))}
   val photos=f.a("attachment").rows().filter{it.s("mimeType").lowercase() in jiraFormats&&safeJiraFile(v.jiraHost,it)!=null}
-  if(photos.isNotEmpty())item{JiraPhotos(v,j,photos){photo->pick=photo;destination.launch(photo.s("filename"))}}
+  if(photos.isNotEmpty())item{JiraPhotos(v,j,photos){photo->pick=photo.s("id");destination.launch(photo.s("filename"))}}
   items(f.a("attachment").rows()){file->
    val name=file.s("filename")
-   if(safeJiraFile(v.jiraHost,file)!=null)RowItem(Icons.Outlined.FileDownload,name,bytes(file.optLong("size"))){pick=file;destination.launch(name)}
+   if(safeJiraFile(v.jiraHost,file)!=null)RowItem(Icons.Outlined.FileDownload,name,bytes(file.optLong("size"))){pick=file.s("id");destination.launch(name)}
    else Text(name+" · доступно в Jira",color=sub)
   }
   val comments=f.o("comment")

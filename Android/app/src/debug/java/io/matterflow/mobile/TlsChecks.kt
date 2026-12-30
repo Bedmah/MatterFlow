@@ -22,7 +22,7 @@ internal object TlsChecks {
     if(expired)builder.validityInterval(1000000000000L,1010000000000L)
     return builder.build()
    }
-   fun checkTls(label:String,cert:HeldCertificate,enable:Boolean=true,policy:Boolean=true,other:Boolean=false,expected:Boolean=false,wss:Boolean=false){
+   fun checkTls(label:String,cert:HeldCertificate,enable:Boolean=true,policy:Boolean=true,other:Boolean=false,expected:Boolean=false,wss:Boolean=false,issuers:List<java.security.cert.X509Certificate> = emptyList()){
     MockWebServer().use{server->
      val accepted=CountDownLatch(1)
      val keys=HandshakeCertificates.Builder().heldCertificate(cert).build()
@@ -31,7 +31,7 @@ internal object TlsChecks {
      server.start(InetAddress.getByName("127.0.0.1"),0)
      val base="https://127.0.0.1:"+server.port
      val client=OkHttpClient.Builder().callTimeout(4,TimeUnit.SECONDS).apply {
-      if(enable)withAnchor(base,if(other)embedded else ca.certificate){policy}
+      if(enable)withAnchor(base,if(other)embedded else ca.certificate,issuers){policy}
      }.build()
      val result=runCatching{
       val request=Request.Builder().url(base+"/test").build()
@@ -61,6 +61,12 @@ internal object TlsChecks {
      Log.i("MF_TLS_QA",label+" "+if(ok)"PASS" else "FAIL "+reason)
     }
    }
+   val issuer=HeldCertificate.Builder().certificateAuthority(0).signedBy(ca).commonName("Intermediate").build()
+   val chainLeaf=HeldCertificate.Builder().signedBy(issuer).commonName("127.0.0.1").addSubjectAlternativeName("127.0.0.1").build()
+   checkTls("incomplete",chainLeaf)
+   checkTls("completed",chainLeaf,issuers=listOf(issuer.certificate),expected=true)
+   checkTls("not-anchor",chainLeaf,issuers=listOf(issuer.certificate),other=true)
+   checkTls("disabled",chainLeaf,issuers=listOf(issuer.certificate),policy=false)
    val valid=leaf()
    checkTls("system-only",valid,enable=false)
    checkTls("trusted",valid,expected=true)

@@ -13,7 +13,8 @@ import java.io.*
 import java.util.UUID
 
 data class Draft(val text:String="",val files:List<Pick> = emptyList(),val reply:Post?=null,val edit:String="",val pending:String="",val missing:Boolean=false)
-data class Topic(val root:Post,val unread:Int,val replies:Int)
+internal fun Draft.simple()=files.isEmpty()&&reply==null&&edit.isEmpty()&&pending.isEmpty()&&!missing
+data class Topic(val root:Post,val unread:Int,val replies:Int,val lastReply:Long=0,val viewed:Long=0)
 data class ChatState(val room:Room,val root:String="",val focus:String=""){
  // A short-lived anchor belongs to this exact screen, never to a different account.
  var anchor:String?=null
@@ -21,12 +22,24 @@ data class ChatState(val room:Room,val root:String="",val focus:String=""){
  var unreadLine=""
  var hasNewer=false
  var hasOlder=false
+ var loaded=false
+ var fetchedAt=0L
+ var readThrough=0L
+ // Keep HTTP boundaries independent of late socket arrivals.
+ var previousCursor:String?=null
+ var nextCursor:String?=null
+ var openingWindow=false
+ val pendingLive=linkedMapOf<String,Post>()
+ // A bounded queue is not proof that we have every post since the last HTTP page.
+ var droppedLiveThrough=0L
+ internal var photoEditor by mutableStateOf<PhotoSession?>(null)
 }
 data class Found(val users:List<Person> = emptyList(),val posts:List<Post> = emptyList(),val channels:List<Room> = emptyList())
 fun merge(old:List<Post>, fresh:List<Post>)=(fresh+old).distinctBy{it.id}.sortedByDescending{it.time}
 private val previewWhitespace=Regex("""\s+""")
 fun preview(p:Post,people:Map<String,Person> = emptyMap())=when{
  p.deleted->"Сообщение удалено"
+ p.meeting!=null->"Встреча в Контур.Толке"
  p.event!=null->p.eventLabel(people).take(180).replace('\n',' ')
  p.text.isNotBlank()||p.cards.isNotEmpty()->p.summary(180).replace(previewWhitespace," ")
  p.files.firstOrNull()?.image==true->"Фото"
@@ -126,6 +139,12 @@ class Flow(val app:Application) {
   config.edit().putInt(key+".opacity",style.opacity).putInt(key+".scale",style.scale).apply()
  }
  internal val spelling=Spelling{app.assets.open("spell/"+it)}
+ var capitalizeMessages by mutableStateOf(config.getBoolean("messages.capitalize",true))
+  private set
+ fun setCapitalization(on:Boolean){
+  capitalizeMessages=on
+  config.edit().putBoolean("messages.capitalize",on).apply()
+ }
  var checkWords by mutableStateOf(config.getBoolean("spell",true))
   private set
  fun enableSpelling(on:Boolean){checkWords=on;config.edit().putBoolean("spell",on).apply()}
@@ -308,7 +327,7 @@ class Flow(val app:Application) {
  val people=names.entries
  val presence=mutableStateMapOf<String,String>()
  val latest=mutableStateMapOf<String,Post>()
- val unavailable=mutableMapOf<String,Long>()
+ val unavailable=mutableStateMapOf<String,Long>()
  val fileInfo=LruCache<String,FileRef>(128)
  val images=object:LruCache<String,android.graphics.Bitmap>(16384){override fun sizeOf(k:String,v:android.graphics.Bitmap)=v.byteCount/1024+1}
  var rooms by mutableStateOf(listOf<Room>())
@@ -395,6 +414,13 @@ class Flow(val app:Application) {
  var sending by mutableStateOf(false)
  var maxFile=100L*1024*1024
  var maxFiles=10
+ private var policyRevision=0L
+ private var mobileDownloadBlocked=false
+ internal fun canExportFile():Boolean{
+  if(!mobileDownloadBlocked)return true
+  error="Скачивание файлов запрещено настройками сервера"
+  return false
+ }
  private val draftMap=mutableStateMapOf<String,Draft>()
  val key get()=chat?.let{it.room.id+"."+it.root}.orEmpty()
  val draft get()=draftMap[key]?:Draft()
@@ -429,9 +455,24 @@ class Flow(val app:Application) {
  private val scope get()=CoroutineScope(processScope.coroutineContext+sessionJob)
  private var updates:Job?=null
  private var feed:Job?=null
+ private var requestSequence=0L
+ private var refreshAfterPage=false
+ var loadFailed by mutableStateOf(false)
+ var feedError by mutableStateOf("")
+ private var retryDirection=0
+ fun retryPage()=reload(older=retryDirection==-1,after=retryDirection==1,tail=retryDirection==2)
+ var mutedThreads by mutableStateOf(emptySet<String>())
+  private set
+ fun toggleThreadMute(root:String){
+  if(root.isBlank())return
+  mutedThreads=if(root in mutedThreads)mutedThreads-root else mutedThreads+root
+  config.edit().putStringSet(option("quietThreads"),mutedThreads).apply()
+  if(root in mutedThreads)cards.readThread(root)
+ }
  private var lookup:Job?=null
  private var typingTimer:Job?=null
  private var started by mutableStateOf(false)
+ val foreground get()=started
  private val receipts=ReadProgress()
  private var pluginMissing=false
  private val probeLock=kotlinx.coroutines.sync.Mutex()
@@ -620,6 +661,7 @@ class Flow(val app:Application) {
  internal var jira:Api?=null
  internal val board=JiraBoard(this)
  var express by mutableStateOf("")
+ val webClients get()=express.lines().filter{it.isNotBlank()}
  var hidden by mutableStateOf(setOf<String>())
  fun title(r:Room)=people[r.peer]?.name?:r.title.ifBlank{if(r.kind=="D")"Личный диалог" else r.name}
  fun author(p:Post)=if(p.event!=null)"Системное событие" else if(p.uid==me)"Вы" else people[p.uid]?.name?:"Пользователь"
@@ -643,6 +685,36 @@ class Flow(val app:Application) {
  var loginSuccess by mutableStateOf(false)
  private var loginTask:Job?=null
  private var interactive:AuthAttempt?=null
+ internal var embeddedAllowed by mutableStateOf(!Lab.testing&&embeddedRootAllowed(app))
+  private set
+ private val loginTransport=java.util.concurrent.atomic.AtomicReference<Api?>()
+ private var signingWithRoot=false
+ private val trustQueue=Dispatchers.IO.limitedParallelism(1)
+
+ // Observe managed configuration changes even while the notification service holds a socket.
+ internal fun refreshTrustPolicy(){
+  if(Lab.testing)return
+  val allowed=embeddedRootAllowed(app)
+  val changed=allowed!=embeddedAllowed
+  embeddedAllowed=allowed
+  if(!allowed&&(interactive?.embedded==true||signingWithRoot&&loginTask?.isActive==true)){
+   cancelLogin()
+   loginNote="Политика устройства изменилась. Повторите вход с системными сертификатами."
+  }
+  val a=api?:return
+  if(account?.embedded!=true)return
+  if(changed){rememberGap();disconnect()}
+  processScope.launch{
+   try{
+    val rotated=withContext(trustQueue){a.rotateTrust(allowed)}
+    if(api===a&&allowed==embeddedAllowed&&(rotated||changed)){
+     disconnect();retry=2;connect()
+     if(started){refresh();reload()}
+    }
+   }catch(e:CancellationException){throw e}
+   catch(_:Exception){if(api===a)error="Не удалось обновить настройки доверия. Проверьте подключение."}
+  }
+ }
  fun startSSO(ctx:Context,url:String,id:String,embedded:Boolean){
   if(loading||Lab.testing)return
   interactive=null;loginSuccess=false
@@ -655,11 +727,13 @@ class Flow(val app:Application) {
  fun cancelLogin(){
   interactive=null
   loginTask?.let{it.cancel();loading=false;loginTask=null}
+  loginTransport.getAndSet(null)?.let{processScope.releaseTransport(null,it)}
   loginNote=""
  }
  internal fun login(url:String,user:String,password:String,otp:String,token:String,embedded:Boolean,probe:Boolean=false,oauth:Pair<AuthAttempt,String>?=null){
   interactive=null
   if(loading)return
+  signingWithRoot=embedded
   loading=true;error="";loginNote="";loginSuccess=false
   loginTask=processScope.launch {
    try {
@@ -668,6 +742,11 @@ class Flow(val app:Application) {
      if(Lab.testing)require(base==Lab.base)
      val a=Api(base,if(probe)"" else token.trim(),trustContext=if(embedded)app else null)
      try{
+      currentCoroutineContext().ensureActive()
+      if(embedded){
+       loginTransport.set(a)
+       currentCoroutineContext().ensureActive()
+      }
       if(probe){
        val status=a.get("system/ping").s("status")
        if(!status.equals("ok",true))throw JSONException("ping")
@@ -678,7 +757,7 @@ class Flow(val app:Application) {
        val team=a.array("users/me/teams").firstOrNull()?.getString("id")?:throw Remote(403)
        Session(base,credential,u,team,embedded)
       }
-     }finally{a.close()}
+     }finally{loginTransport.compareAndSet(a,null);a.close()}
     }
     if(result==null){
      loginSuccess=true
@@ -749,6 +828,7 @@ class Flow(val app:Application) {
   nonce=s?.let{val name=it.scope+"notice";config.getString(name,null)?:UUID.randomUUID().toString().also{key->config.edit().putString(name,key).apply()}}.orEmpty()
   appUpdates.foreground(false)
   pendingUsers.clear();previewStamps.evictAll();expandPeople=null;morePeople=false
+  meeting=null;talkEnabled=false;talkBusy=false;sideId="";peekId="";sideRows=emptyList()
   previewChecks.clear();following.clear();receipts.clear();denied.clear();pluginMissing=false;nextProbe=0
   generation++;navId++;sessionJob.cancel();sessionJob=SupervisorJob()
   disconnect()
@@ -757,6 +837,7 @@ class Flow(val app:Application) {
   board.reset();names.reset(s,scope)
   externalLink=null;tag=null;allowVideoFrame=false;allowTransfer=false;api=null;jira=null;account=s;profile=null;picture=null;playback=null;forward=null;chat=null;busyAction=false;folderEditor=null;stack.clear()
   allowTyping=true;allowActivity=false;allowMood=false;limitedPreview=false;policyReady=false;userReady=false;userPush="";gap=null;needsRooms=false;recoveryRetries=0;syncing=null
+  mutedThreads=if(s==null)emptySet() else config.getStringSet(option("quietThreads"),null)?.toSet().orEmpty()
   smart=if(s==null)Smart()else runCatching{Smart.decode(config.getString(option("smart2"),"").orEmpty())}.getOrDefault(Smart())
   keepNew=null
   showBadges=config.getBoolean(option("folder.badge"),config.getBoolean("folder.badge",true))
@@ -773,7 +854,7 @@ class Flow(val app:Application) {
   posts=emptyList();rooms=emptyList();folders=emptyList();teams=knownTeams;members=emptyList();saved=emptySet()
   topicBusy=false;topicCursor="";collectionBusy=false;savedNext=0;collectionSeq++;topics=emptyList();pins=emptyList();if(!same){draftMap.clear();tombstones.clear()};results=Found();resetTyping();sending=false;feedBusy=false
   searching=false;listBusy=false;progress=-1;error="";jiraHost="";issues=emptyList();issue=null;express="";hidden=emptySet()
-  maxFiles=10;maxFile=100L*1024*1024
+  policyRevision++;mobileDownloadBlocked=false;maxFiles=10;maxFile=100L*1024*1024
   checkPermission()
   if(s==null)return
   sessions=listOf(s)+sessions.filterNot{it.base==s.base&&it.user.id==s.user.id}
@@ -803,6 +884,10 @@ class Flow(val app:Application) {
    personal=data[0].toSet();recentEmoji=data[1];favoriteEmoji=data[2]
   }
   appUpdates.foreground(started)
+  runTask(true){
+   val found=io{a.array("plugins/webapp").any{it.s("id")==TALK_PLUGIN}}
+   if(api===a)talkEnabled=found
+  }
   runTask(true){val raw=io{a.get("users/me")};val full=person(raw);if(full.id==me){names.accept(full);setPushPrefs(raw)}}
   runTask {
     val prefs=io {store.read(s.scope+"integrations").ifBlank{"{}"}.let(::JSONObject)}
@@ -816,15 +901,12 @@ class Flow(val app:Application) {
   }
   if(loaded==null)reloadTeams()
   runTask(true) {
-   val cfg=io{a.get("config/client?format=old")}
+   val cfg=refreshPolicy(a)?:return@runTask
    allowTyping=cfg.optBoolean("EnableUserTypingMessages",true)
    if(!allowTyping)resetTyping()
-   setPreviewPolicy(cfg)
    allowActivity=cfg.optBoolean("EnableLastActiveTime",false)
    allowMood=cfg.optBoolean("EnableCustomUserStatuses",false)
    if(allowActivity)chat?.let{watch(it.room.peer,true)}
-   maxFile=cfg.optLong("MaxFileSize",maxFile).coerceAtLeast(0)
-   maxFiles=if(cfg.optBoolean("EnableFileAttachments",true))cfg.optInt("MaxFileCount",10).coerceIn(0,100)else 0
   }
   loadPreferences(a)
   runTask(true){while(currentCoroutineContext().isActive){
@@ -915,6 +997,12 @@ class Flow(val app:Application) {
  private fun receive(e:JSONObject){
   val d=e.o("data");val ev=e.s("event")
   when(ev){
+   TALK_EVENT->{
+    val m=meeting?:return
+    val link=meetingLink(d.s("meeting_url"))?:return
+    if(m.state===chat&&m.state.room.id==e.o("broadcast").s("channel_id")&&m.state.root==d.s("root_id")&&m.url==null&&!m.failed)
+     meeting=when{m.pending->m.copy(candidate=link);m.done->m.copy(url=link);else->m}
+   }
    "post_acknowledgement_added","post_acknowledgement_removed","custom_io.github.686f6c61.read-receipts_read"->{
     val ch=e.o("broadcast").s("channel_id").ifEmpty{d.s("channel_id")}.ifEmpty{chat?.room?.id.orEmpty()}
     val dm=rooms.find{it.id==ch}?.let{Direct.of(it,me)}?:return
@@ -976,7 +1064,7 @@ class Flow(val app:Application) {
    "channel_member_updated","user_added","direct_added","group_added"->if(started)soon()else syncNotices(membership=true)
    "sidebar_category_updated","sidebar_category_created","sidebar_category_order_updated","sidebar_category_deleted"->soon()
    "preferences_changed","preferences_deleted"->{api?.let{loadPreferences(it)};soon()}
-   "config_changed"->{allowVideoFrame=false;allowTransfer=false;names.server(null);policyReady=false;api?.let{a->runTask(true){setPreviewPolicy(io{a.get("config/client?format=old")})}}}
+   "config_changed"->{policyRevision++;allowVideoFrame=false;allowTransfer=false;names.server(null);policyReady=false;api?.let{a->runTask(true){refreshPolicy(a)}}}
    "channel_deleted"->{val ch=d.s("channel_id").ifBlank{e.o("broadcast").s("channel_id")};if(ch.isNotBlank())revoke(ch);soon()}
    "thread_read_changed"->{val id=d.s("thread_id");if(id.isNotBlank())cards.readThread(id);soon()}
    "channel_updated","thread_updated","post_unread"->soon()
@@ -1009,7 +1097,7 @@ class Flow(val app:Application) {
     if(reply)post(JSONObject(a.raw("posts","POST",obj("channel_id" to id.seg(),"root_id" to root,"message" to text,"pending_post_id" to uid+":"+UUID.randomUUID()),5)))
     else{
      if(root.isBlank())a.raw("channels/members/me/view","POST",obj("channel_id" to id.seg()),5)
-     else a.raw("users/me/teams/"+t.seg()+"/threads/"+root.seg()+"/read/"+at,"PUT",deadline=5)
+     else a.raw("users/me/teams/"+t.seg()+"/threads/"+root.seg()+"/read/"+threadBoundary(at),"PUT",deadline=5)
      null
     }
    }
@@ -1043,6 +1131,7 @@ class Flow(val app:Application) {
   cards.clearAll();waiting.clear();app.getSystemService(android.app.NotificationManager::class.java).cancel(4)
  }
  private fun deliveryFor(r:Room,root:String,at:Boolean):Delivery{
+  if(root.isNotEmpty()&&root in mutedThreads&&!flat(r))return Delivery.OFF
   val relevant=mutableSetOf<String>()
   if(smart.notify.keys.any{it.startsWith("folder.")}){
    smart.project(folders).filterTo(mutableListOf()){it.editable&&r.id in it.ids}.forEach{relevant.add(it.id)}
@@ -1086,13 +1175,25 @@ class Flow(val app:Application) {
   if(userReady&&push=="none"&&userPush!=push)clearNotices()
   userPush=push;userReady=true
  }
- private fun setPreviewPolicy(cfg:JSONObject){
+ private fun applyFilePolicy(cfg:JSONObject){
+  val attachments=cfg.optBoolean("EnableFileAttachments",true)
+  val uploads=attachments&&cfg.optBoolean("EnableMobileFileUpload",true)
+  mobileDownloadBlocked=!attachments||!cfg.optBoolean("EnableMobileFileDownload",true)
+  allowVideoFrame=!mobileDownloadBlocked
+  allowTransfer=uploads&&!mobileDownloadBlocked
+  maxFile=cfg.optLong("MaxFileSize",100L*1024*1024).coerceAtLeast(0)
+  maxFiles=if(uploads)cfg.optInt("MaxFileCount",10).coerceIn(0,100)else 0
+ }
+ private suspend fun refreshPolicy(a:Api):JSONObject?{
+  val revision=policyRevision
+  val cfg=io{a.get("config/client?format=old")}
+  if(api!==a||revision!=policyRevision)return null
+  applyFilePolicy(cfg)
   names.server(cfg)
-  allowVideoFrame=cfg.optBoolean("EnableMobileFileDownload",true)&&cfg.optBoolean("EnableFileAttachments",true)
-  allowTransfer=cfg.optBoolean("EnableFileAttachments",true)&&cfg.optBoolean("EnableMobileFileDownload",true)&&cfg.optBoolean("EnableMobileFileUpload",true)
   val hidden=cfg.s("PushNotificationContents").lowercase() in setOf("generic","generic_no_channel")
   if(hidden&&!limitedPreview)cards.clearAll()
   limitedPreview=hidden;policyReady=true
+  return cfg
  }
  private fun drainWaiting(){
   for((p,mention) in waiting.values.toList()){
@@ -1114,7 +1215,7 @@ class Flow(val app:Application) {
    val fetch=previous!=null||needsRooms||waiting.values.any{w->rooms.none{it.id==w.first.ch}}
    needsRooms=false
    try{
-    if(!policyReady)setPreviewPolicy(io{a.get("config/client?format=old")})
+    if(!policyReady&&refreshPolicy(a)==null)throw IOException("Stale server settings")
     if(!userReady)setPushPrefs(io{a.get("users/me")})
     if(previous!=null||presence[me]==null){
      val version=versions[uid]
@@ -1208,6 +1309,8 @@ class Flow(val app:Application) {
   receipts.forget(id)
   clearNotice(id)
   if(id.isEmpty())return
+  if(peekId==id)peekId=""
+  if(sideId==id)setSide("")
   if(chat?.room?.id==id||stack.any{it.room.id==id}){stack.clear();backHome();picture=null;playback=null;profile=null}
   rooms=rooms.filterNot{it.id==id};latest.remove(id);history.evictAll()
   discardSources{it.channel==id}
@@ -1283,15 +1386,67 @@ class Flow(val app:Application) {
    }
   }catch(e:CancellationException){throw e}catch(_:Exception){}finally{permits.release()}
  }
+ var talkEnabled by mutableStateOf(false)
+ var talkBusy by mutableStateOf(false)
+ internal var meeting by mutableStateOf<Meeting?>(null)
+ fun canMeet(state:ChatState)=talkEnabled&&state===chat&&rooms.any{it.id==state.room.id}&&
+  (state.root.isEmpty()||posts.any{it.id==state.root&&it.root.isEmpty()&&!it.deleted})
+ fun startMeeting(sound:Boolean){
+  val request=meeting?:return
+  val a=api?:return
+  if(talkBusy||request.done||request.pending||!canMeet(request.state))return
+  val state=request.state
+  talkBusy=true;meeting=request.copy(pending=true)
+  runTask{
+   try{
+    val link=io{a.createMeeting(state.room.id,state.root,sound)}
+    val active=meeting
+    if(active?.state===state&&active.pending&&canMeet(state))
+     meeting=request.copy(done=true,url=link?:active.candidate)
+   }catch(e:CancellationException){throw e}
+   catch(e:Exception){if(meeting?.state===state)meeting=request.copy(done=true,failed=true)}
+   finally{if(a===api)talkBusy=false}
+  }
+ }
+ fun channelLink(r:Room):String?{
+  if(r.kind !in listOf("O","P")||!r.name.matches(Regex("[a-zA-Z0-9_-]+")))return null
+  val slug=teams.find{it.id==team}?.slug?.takeIf{it.matches(Regex("[a-zA-Z0-9_-]+"))}?:return null
+  return (account?.base?:return null)+"/"+slug+"/channels/"+r.name
+ }
+
+ var peekId by mutableStateOf("")
+ var sideId by mutableStateOf("")
+ var sideRows by mutableStateOf(emptyList<Post>())
+ fun setSide(id:String){
+  if(id.isNotEmpty()&&rooms.none{it.id==id})return
+  if(sideId.isNotBlank())persist(sideId+".")
+  sideId=id;sideRows=emptyList();peekId=""
+ }
+ internal fun acceptSide(room:Room,before:List<Post>,batch:List<Post>){
+  if(rooms.none{it.id==room.id})return
+  val fresh=reconcile(batch,before,sideRows.filter{it.ch==room.id},true)
+  sideRows=fresh.map{if(it.id in tombstones)it.tombstone()else it}.take(80)
+  users(sideRows.flatMap{it.participants()})
+ }
+ fun swapSide(){
+  val target=rooms.find{it.id==sideId}?:return
+  val old=chat?.room?:return
+  if(old.id==target.id)return
+  setSide(old.id)
+  open(target)
+ }
  fun open(r:Room,root:String="",target:String="",push:Boolean=false,restore:ChatState?=null){
   if(flat(r)&&root.isNotBlank()){open(r,target=target.ifBlank{root});return}
+  meeting=null;peekId=""
   val old=chat
+  old?.photoEditor=null
   if(folder=="new"&&r.unread>0)keepNew=r.id
   if(old!=null)history.put(key,posts)
   flushDraft()
   if(push&&old!=null){old.unreadLine=divider;old.hasNewer=newer;old.hasOlder=more;stack.add(old)} else if(!push)stack.clear()
   navId++;lookup?.cancel();feed?.cancel()
   followTail=true;chat=restore?:ChatState(r,root,target)
+  feedBusy=false;loadFailed=false;refreshAfterPage=false
   page="chat";profile=null;picture=null;resetTyping();jump=target;divider="";more=false;newer=false;searching=false
   if(tab!=2)results=Found();pins=emptyList();members=emptyList();admins=emptySet();memberCount=-1
   posts=history.get(key).orEmpty().filter{it.id !in tombstones||it.deleted}
@@ -1320,13 +1475,15 @@ class Flow(val app:Application) {
  fun previousRows(s:ChatState)=history.get(s.room.id+"."+s.root).orEmpty()
  fun previousText(s:ChatState)=draftMap[s.room.id+"."+s.root]?.text.orEmpty()
  fun backHome(){
+  meeting=null;peekId=""
   keepNew=null
   flushDraft();navId++;feed?.cancel();lookup?.cancel();resetTyping();searching=false;feedBusy=false
   if(chat!=null)history.put(key,posts)
   stack.clear();chat=null;page="home";posts=emptyList();jump="";divider=""
  }
  fun goBack(){
-  if(page=="home"&&profile==null&&picture==null&&forward==null)tab=0 else back()
+  if(peekId.isNotBlank()&&picture==null&&playback==null&&profile==null){peekId="";return}
+  if(page=="home"&&profile==null&&picture==null&&playback==null&&forward==null)tab=0 else back()
  }
  fun back(){
   when{
@@ -1343,73 +1500,159 @@ class Flow(val app:Application) {
  }
  fun reload(initial:Boolean=false,older:Boolean=false,after:Boolean=false,tail:Boolean=false){
   val a=api?:return;val state=chat?:return;val id=state.room.id;val tid=state.root;val epoch=navId
-  if((older||after)&&feedBusy)return
-  if(newer&&!older&&!after&&!tail&&!initial)return
+  val opening=initial||!state.loaded&&!tail&&!older&&!after
+  if(feedBusy&&!tail){
+   if(!older&&!after)refreshAfterPage=true
+   return
+  }
+  if(newer&&!older&&!after&&!tail&&!opening)return
+  val request=++requestSequence
   feed?.cancel()
-  val cursor=if(older)posts.lastOrNull()?.id else if(after)posts.firstOrNull()?.id else null
+  val before=posts
+  val oldPreview=latest[id]
+  val pendingAtStart=state.pendingLive.toMap()
+  val cursor=if(older)state.previousCursor?:before.lastOrNull()?.id else if(after)state.nextCursor?:before.firstOrNull()?.id else null
+  state.openingWindow=opening&&tid.isEmpty()&&(state.focus.isNotEmpty()||state.room.unread>=60)
   val inline=flat(state.room)
-  val around=initial&&tid.isEmpty()&&state.focus.isEmpty()&&state.room.unread>=60
-  var next=false;var previous=false
-  feedBusy=true
+  val snapshot=rooms.find{it.id==id}?:state.room
+  val around=opening&&tid.isEmpty()&&state.focus.isEmpty()&&state.room.unread>=60
+  feedBusy=true;loadFailed=false;feedError=""
+  retryDirection=when{older->-1;after->1;tail->2;else->0}
+  if(!older)state.fetchedAt=0
   feed=runTask{
    try{
-    val fetched=io{
-     if(tid.isNotBlank())page(a.get("posts/"+tid.seg()+"/thread"))
-     else {
-      val route="channels/"+id.seg()+"/posts?per_page=60&collapsedThreads="+!inline+"&skipFetchThreads=true"
-      val response=when{
-       around->try {a.get("users/me/channels/"+id.seg()+"/posts/unread?limit_after=40&limit_before=20&collapsedThreads="+!inline+"&skipFetchThreads=true")}
-        catch(e:Remote){if(e.status!=404)throw e;a.get(route)}
-       cursor!=null->a.get(route+(if(after)"&after=" else "&before=")+cursor.seg())
-       else->a.get(route)
-      }
-      val result=page(response)
-      previous=if(response.has("prev_post_id"))response.s("prev_post_id").isNotEmpty() else result.size>=60
-      next=(around||after)&&response.s("next_post_id").isNotEmpty()
-      if(initial&&state.focus.isNotBlank()&&result.none{it.id==state.focus}){
-       val target=post(a.get("posts/"+state.focus.seg()))
-       require(target.ch==id)
-       if(!inline&&target.root.isNotEmpty()) listOf(target) else {
-        val ahead=a.get(route+"&after="+target.id.seg())
-        val behind=a.get(route+"&before="+target.id.seg())
-        previous=behind.s("prev_post_id").isNotEmpty()||behind.a("order").length()>=60
-        next=ahead.s("next_post_id").isNotEmpty()||ahead.a("order").length()>=60
-        merge(page(ahead),listOf(target)+page(behind))
-       }
-      }else result
+    val page=io{loadWindow(id,tid,inline,if(opening)state.focus else "",around,cursor,after,a::get)}
+    if(epoch!=navId||request!=requestSequence)return@runTask
+    if(page.redirected.isNotEmpty()){
+     open(state.room,page.redirected,state.focus);return@runTask
+    }
+    val visible=page.rows.map{row->
+     val event=state.pendingLive[row.id]
+     when{
+      row.deleted||row.id in tombstones->row.tombstone()
+      event!=null&&(event!==pendingAtStart[row.id]||event.edited&&!row.edited)->event
+      else->row
      }
     }
-    if(epoch!=navId)return@runTask
-    if(!inline&&initial&&tid.isEmpty()&&state.focus.isNotBlank()&&fetched.singleOrNull()?.root?.isNotEmpty()==true){
-     open(state.room,fetched.first().root,state.focus);return@runTask
+    val seenIds=before.mapTo(HashSet()){it.id}
+    val seenPage=visible.mapTo(HashSet()){it.id}
+    page.rows.filter{it.deleted&&it.id !in tombstones}.forEach{removed->
+     tombstones.add(removed.id)
+     state.pendingLive.remove(removed.id)
+     purgeFeedPost(removed)
     }
-    val visible=fetched.filter{it.ch==id&& includesPost(inline,tid,it)}.map{if(it.id in tombstones)it.tombstone()else it}
-    val seenIds=posts.mapTo(HashSet()){it.id}
-    val changed=visible.any{it.id !in seenIds}
-    if(!after)more=previous&&visible.isNotEmpty()&&(!older||changed)
-    if(!older)newer=next&&visible.isNotEmpty()&&(!after||changed)
-    posts=if(initial||tail||tid.isNotEmpty())visible else merge(posts,visible)
-    if(tail){jump="";tailRequest++}
-    for(p in fetched)if(p.follows!=null)following[p.root.ifEmpty{p.id}]=p.follows
+    val gap=!opening&&!tail&&!after&&!older&&tid.isEmpty()&&before.isNotEmpty()&&page.older&&visible.none{it.id in seenIds}
+    if(gap&&!followTail){
+     // Do not join disconnected slices: keep the old cursor until the user scrolls.
+     newer=true;return@runTask
+    }
+    val replacing=opening||tail||tid.isNotEmpty()||gap
+    if(!after){
+     more=page.older
+     if(replacing||older||!page.older||before.isEmpty())state.previousCursor=page.before
+     else more=state.previousCursor!=null
+    }
+    if(!older){
+     // We may have received more socket events than the queue holds while
+     // the server was preparing a final page. Continue from its raw edge.
+     val lost=state.droppedLiveThrough
+     if(lost>0&&lost<=(visible.firstOrNull()?.time?:0))state.droppedLiveThrough=0
+     val refill=state.droppedLiveThrough>0
+     if(refill&&page.after==null)throw IOException("Unconfirmed live interval")
+     newer=page.newer||refill
+     state.nextCursor=page.after
+    }
+    // Only trim the span proved complete by a fresh tail page. Absence on a
+    // partial page is never a reason to purge older history or user data.
+    val refreshed=if(!older&&!after&&tid.isEmpty()&&page.verifiedTail&&!newer){
+     val floor=visible.lastOrNull()?.time?:Long.MAX_VALUE
+     fun omitted(p:Post)=!p.deleted&&p.ch==id&&includesPost(inline,"",p)&&p.id !in seenPage&&(!page.older||p.time>floor)
+     val stale=before.filter(::omitted)
+     val ids=stale.mapTo(hashSetOf()){it.id}
+     if(oldPreview!=null&&latest[id]===oldPreview&&omitted(oldPreview)){
+      latest.remove(id)
+      ids.add(oldPreview.id)
+     }
+     if(ids.isNotEmpty()){
+      // Absence is not a deletion event. Preserve draft body, files and
+      // reply ID for revalidation, without sending stale quoted text.
+      for(map in listOf(savedDraft,draftMap))for((k,d)in map.toMap()){
+       val quote=d.reply?:continue
+       if(quote.ch==id&&quote.id in ids)map[k]=d.copy(reply=null,pending=quote.id)
+      }
+      posts.filterNot{it.id in ids}
+     }else posts
+    }else posts
+    var merged=reconcile(visible,before,refreshed,replacing)
+    if(!older){
+     // HTTP confirmed these records. Keep only the live tail outside the page.
+     for(p in visible)state.pendingLive.remove(p.id)
+     if(!newer){
+      val arrivals=state.pendingLive.values.filter{it.id !in tombstones&&it.time>=(merged.firstOrNull()?.time?:0)}
+      if(arrivals.isNotEmpty())merged=merge(merged,arrivals)
+      state.pendingLive.clear()
+     }
+     state.loaded=true
+     if(!newer)state.fetchedAt=snapshot.time.coerceAtLeast(1L)
+    }
+    posts=merged
+    if(tail||gap){jump="";tailRequest++}
+    for(p in visible)if(p.follows!=null)following[p.root.ifEmpty{p.id}]=p.follows
     users(visible.flatMap{it.participants()})
-    if(initial&&tid.isEmpty()&&state.room.unread>0&&state.focus.isEmpty()){
+    if(opening&&tid.isEmpty()&&state.room.unread>0&&state.focus.isEmpty()){
      divider=posts.lastOrNull{it.time>state.room.seen&&it.uid!=me&&!it.deleted&&!it.hiddenEvent(eventMode)}?.id.orEmpty()
      if(divider.isNotBlank())jump=divider
     }
     if(tid.isEmpty()&&!older&&!newer)posts.firstOrNull{!it.hiddenEvent(eventMode)}?.let{if((latest[id]?.time?:0)<=it.time)latest[id]=it}
-   }catch(e:Remote){if(e.status==403)revoke(id);throw e}
-   finally{if(epoch==navId)feedBusy=false}
+   }catch(e:CancellationException){throw e}
+   catch(e:Exception){
+    if(epoch==navId&&request==requestSequence){
+     loadFailed=true
+     feedError=when((e as? Remote)?.status){401,403->"Нет доступа";404->"Не найдено";else->"Сбой загрузки"}
+     if(e is Remote&&e.status==403&&tid.isEmpty()&&state.focus.isEmpty()){revoke(id);error=problem(e)}
+    }
+   }finally{
+    if(epoch==navId&&request==requestSequence){
+     state.openingWindow=false
+     feedBusy=false
+     if(refreshAfterPage){
+      refreshAfterPage=false
+      if(!loadFailed&&!newer)scope.launch{if(epoch==navId&&request==requestSequence)reload()}
+     }
+    }
+   }
   }
  }
+ private val threadWrites=kotlinx.coroutines.sync.Mutex()
  fun read(r:Room,thread:String="",automatic:Boolean=false){
-  if(automatic&&(!started||newer||feedBusy||sharing!=null||jump.isNotBlank()))return
   val a=api?:return;val t=team;val stamp=rooms.find{it.id==r.id}?.time
+  val state=chat
+  val end=posts.firstOrNull()?.time?:0L
+  if(automatic){
+   if(!started||newer||feedBusy||sharing!=null||jump.isNotBlank()||page!="chat"||
+    state==null||state.root!=thread||state.room.id!=r.id||!state.loaded||state.fetchedAt<=0||end<=state.readThrough)return
+   if(thread.isBlank()&&!canConfirm(r,flat(r),end,state.fetchedAt))return
+   if(thread.isNotBlank()&&topics.any{it.root.id==thread&&(it.lastReply>end||it.viewed>end)})return
+   state.readThrough=end
+  }
   runTask{
-   io{if(thread.isNotBlank())a.raw("users/me/teams/"+t.seg()+"/threads/"+thread.seg()+"/read/"+System.currentTimeMillis(),"PUT")
-      else a.raw("channels/members/me/view","POST",obj("channel_id" to r.id))}
+   try{
+    if(thread.isNotBlank()){
+     threadWrites.lock()
+     try{
+      if(topics.any{it.root.id==thread&&it.viewed>end})return@runTask
+      io{a.raw("users/me/teams/"+t.seg()+"/threads/"+thread.seg()+"/read/"+threadBoundary(end),"PUT",deadline=8)}
+     }finally{threadWrites.unlock()}
+    }else io{a.raw("channels/members/me/view","POST",obj("channel_id" to r.id),8)}
+   }catch(e:Exception){
+    if(automatic&&state?.readThrough==end)state.readThrough=0
+    throw e
+   }
+   if(a!==api||t!=team)return@runTask
+   if(thread.isNotBlank()&&topics.any{it.root.id==thread&&it.lastReply>end})return@runTask
    if(rooms.find{it.id==r.id}?.time==stamp)clearNotice(r.id,if(flat(r))null else thread)
-   if(thread.isEmpty())rooms=rooms.map{if(it.id==r.id&&it.time==stamp)it.copy(unread=0,mentions=0,seen=System.currentTimeMillis())else it}
-   else topics=topics.map{if(it.root.id==thread)it.copy(unread=0)else it}
+   if(thread.isEmpty())rooms=rooms.map{if(it.id==r.id&&it.time==stamp)it.copy(unread=0,mentions=0,seen=maxOf(it.time,it.seen))else it}
+   else topics=topics.map{if(it.root.id==thread)it.copy(unread=0,viewed=maxOf(it.viewed,threadBoundary(end)))else it}
   }
  }
  fun unread(r:Room){
@@ -1434,7 +1677,7 @@ class Flow(val app:Application) {
      val cursor=if(before.isBlank())"" else "&before="+before.seg()
      a.get("users/me/teams/"+t.seg()+"/threads?per_page=60&extended=true"+cursor).a("threads").rows()
     }
-    val rows=items.mapNotNull{v->v.optJSONObject("post")?.let{Topic(post(it),v.optInt("unread_replies"),v.optInt("reply_count"))}}
+    val rows=items.mapNotNull{v->v.optJSONObject("post")?.let{Topic(post(it),maxOf(v.optInt("unread_replies"),v.optInt("unread_mentions")),v.optInt("reply_count"),v.optLong("last_reply_at"),v.optLong("last_viewed_at"))}}
     val last=items.lastOrNull()?.let{it.s("id").ifBlank{it.o("post").s("id")}}.orEmpty()
     val more=items.size>=60&&last!=before
     val preserve=!next&&topics.size>60&&more&&topics.any{it.root.id==last}
@@ -1496,6 +1739,7 @@ class Flow(val app:Application) {
   }
  }
  fun command(){
+  if(preparingAttachment||importing)return
   if(draft.missing){error="Проверьте недоступные вложения";return}
   val state=chat?:return;val a=api?:return;val old=draft;val k=key;val t=team
   val scopeId=account!!.scope+"draft."+k
@@ -1511,6 +1755,10 @@ class Flow(val app:Application) {
  }
  fun editDraft(d:Draft,typed:Boolean=false){
   val state=chat?:return
+  if(d.reply?.let{it.deleted||it.id in tombstones||it.ch!=state.room.id}==true||d.edit in tombstones){
+   editDraft(d.copy(reply=null,edit="",pending=""),typed)
+   return
+  }
   if(d.files!==draft.files)releaseCaptures(draft.files.filter{old->d.files.none{it.uri==old.uri&&it.copyBytes==null}})
   val updateFiles=d.files!==draft.files||d.missing!=draft.missing
   draftMap[key]=d
@@ -1522,7 +1770,7 @@ class Flow(val app:Application) {
   if(!updateFiles){writeJob?.cancel();writeJob=scope.launch{delay(500);flushDraft()}}
  }
  private suspend fun loadDraft(id:String)=withContext(disk){store.read(id).let{if(it.isEmpty())Draft()else it.decodeDraft(app.readGrants(),app.vault,id)}}
- private fun flushDraft()=persist(key)
+ private fun flushDraft(){persist(key);if(sideId.isNotEmpty()&&key!=sideId+".")persist(sideId+".")}
  private fun persist(k:String){
   val s=account?:return
   val d=savedDraft[k]?:draftMap[k]?:return
@@ -1585,7 +1833,8 @@ class Flow(val app:Application) {
   }
  }
  fun copyFits(pick:Pick,size:Int)=(draftMap.values+savedDraft.values).sumOf{d->d.files.sumOf{if(it===pick)0L else it.copyBytes?.size?.toLong()?:0L}}+size<=24L*1024*1024
- private var pendingAttachment:PendingAttachment?=null
+ private var pendingAttachment by mutableStateOf<PendingAttachment?>(null)
+ val preparingAttachment get()=pendingAttachment!=null
  private val captures=mutableMapOf<Uri,File>()
  private fun releaseCaptures(files:List<Pick>){
   if(files.any{it.source==null})cleanGrants()
@@ -1628,13 +1877,44 @@ class Flow(val app:Application) {
    }finally{if(req===pendingAttachment)cancelAttachment()}
   }
  }
+ private var sideWrite:Job?=null
+ internal fun sideDraft(room:Room)=draftMap[room.id+"."]
+ internal suspend fun prepareSide(room:Room){
+  val session=account?:return
+  val k=room.id+"."
+  if(k in draftMap)return
+  val value=loadDraft(session.scope+"draft."+k)
+  if(session===account&&room.id==sideId&&k !in draftMap&&rooms.any{it.id==sideId})draftMap[k]=value
+ }
+ private fun sideTarget(room:Room)=room.id==sideId&&room.id!=chat?.room?.id&&page=="chat"&&rooms.any{it.id==room.id}
+ internal fun writeSide(room:Room,text:String){
+  val d=sideDraft(room)?:return
+  if(!sideTarget(room)||sending||!d.simple()||text.length>16383)return
+  val k=room.id+"."
+  draftMap[k]=d.copy(text=text)
+  sideWrite?.cancel()
+  sideWrite=scope.launch{delay(450);persist(k)}
+ }
+ internal fun sendSide(room:Room){
+  val d=sideDraft(room)?:return
+  if(!sideTarget(room)||!d.simple()||d.text.startsWith('/'))return
+  sendFrom(ChatState(room),d,0)
+ }
  fun send(scheduled:Long=0){
-  if(draft.missing){error="Проверьте недоступные вложения";return}
-  val state=chat?:return;val a=api?:return;val d=draft;val k=key;val ch=state.room.id;val uid=me
+  sendFrom(chat?:return,draft,scheduled)
+ }
+ private fun sendFrom(state:ChatState,d:Draft,scheduled:Long){
+  if(preparingAttachment||importing){error="Дождитесь прикрепления файла";return}
+  if(d.missing){error="Проверьте недоступные вложения";return}
+  val a=api?:return;val k=state.room.id+"."+state.root;val ch=state.room.id;val uid=me
   if(d.pending.isNotBlank()){error="Откройте чат повторно или отмените ответ";return}
   if(sending||d.text.isBlank()&&d.files.isEmpty())return
   if(d.files.any{it.source!=null&&(!allowTransfer||it.source.post in tombstones||rooms.none{r->r.id==it.source.channel})}){error="Исходный файл недоступен";return}
-  val reply=d.reply
+  fun obsolete()=d.reply?.let{it.deleted||it.id in tombstones||it.ch!=ch}==true||d.edit in tombstones||
+   d.files.any{it.source?.post?.let{post->post in tombstones}==true}
+  if(obsolete()){error="Исходное сообщение удалено";return}
+  val reply=d.reply?.let{source->posts.firstOrNull{it.id==source.id&&it.ch==ch}?:source}
+  if(reply?.deleted==true){error="Исходное сообщение удалено";return}
   val link=if(reply!=null)permalink(reply) else ""
   val line=if(reply==null)"" else "> [Ответ "+(people[reply.uid]?.login?:"").replace("]","")+"]("+link+") "+preview(reply,people).take(100)+"\n\n"
   val txt=line+d.text
@@ -1643,13 +1923,21 @@ class Flow(val app:Application) {
   runTask {
    try{
     val limit=maxFile
-    val p=io{
-     val files=d.files.mapIndexed{i,f->
+    val files=io{d.files.mapIndexed{i,f->
       a.upload(app,ch,f,limit){done->
        val pct=(100*(i+(done.toDouble()/f.size.coerceAtLeast(1)).coerceAtMost(1.0))/d.files.size).toInt()
        if(a===api&&pct!=progress)progress=pct
       }
-     }
+    }}
+    if(d.files.size>maxFiles||d.files.any{it.size>maxFile||it.source!=null&&!allowTransfer}){
+     error="Изменились ограничения вложений. Проверьте черновик."
+     return@runTask
+    }
+    if(api!==a||rooms.none{it.id==ch}||obsolete()||draftMap[k]!=d){
+     error="Сообщение изменилось. Проверьте черновик перед отправкой."
+     return@runTask
+    }
+    val p=io{
      val data=obj("message" to txt,"channel_id" to ch,"root_id" to state.root,"file_ids" to JSONArray(files))
      when{
       d.edit.isNotEmpty()->post(JSONObject(a.raw("posts/"+d.edit.seg()+"/patch","PUT",obj("message" to d.text))))
@@ -1709,14 +1997,25 @@ class Flow(val app:Application) {
  }
  fun upsert(p:Post){
   if(p.id in tombstones)return
-  if(p.ch==chat?.room?.id&&(inCurrent(p.ch,p.root)||p.id==chat?.root)&&(!newer||posts.any{it.id==p.id})){
+  if(p.ch==peekId.ifBlank{sideId}&&rooms.any{it.id==p.ch&&includesPost(flat(it),"",p)}){
+   sideRows=merge(sideRows.filter{it.ch==p.ch},listOf(p)).take(80)
+  }
+  val active=chat
+  val relevant=active!=null&&p.ch==active.room.id&&(inCurrent(p.ch,p.root)||p.id==active.root)
+  if(active!=null&&relevant&&(newer||active.openingWindow)&&posts.none{it.id==p.id}){
+   active.pendingLive[p.id]=p
+   if(active.pendingLive.size>128){
+    val evicted=active.pendingLive.remove(active.pendingLive.keys.first())
+    if(evicted!=null)active.droppedLiveThrough=maxOf(active.droppedLiveThrough,evicted.time)
+   }
+  }else if(relevant){
    val advance=posts.none{it.id==p.id}&&(posts.firstOrNull()?.time?:0)<=p.time&&(followTail||(p.uid==me&&p.event==null))
    posts=merge(posts,listOf(p));if(advance)tailRequest++;users(p.participants())
   }else if(p.root.isNotEmpty()&&p.ch==chat?.room?.id&&chat?.root==""){reload()}
   val visible=p.root.isEmpty()||rooms.any{it.id==p.ch&&flat(it)}
   if(newer&&p.ch==chat?.room?.id&&p.uid==me&&p.event==null&&visible&&p.time>(posts.firstOrNull()?.time?:0))reload(tail=true)
   if(visible&&(latest[p.ch]?.time?:0)<=p.time)latest[p.ch]=p
-  if(visible)rooms=rooms.map{if(it.id==p.ch&&it.time<p.time)it.copy(time=p.time)else it}
+  if(visible)rooms=rooms.map{if(it.id==p.ch&&it.time<p.time)it.copy(time=p.time,rootTime=if(p.root.isEmpty())p.time else it.rootTime)else it}
  }
  private fun discardSources(match:(Original)->Boolean){
   for(map in listOf(draftMap,savedDraft)){
@@ -1726,7 +2025,12 @@ class Flow(val app:Application) {
    }
   }
  }
+ internal fun actionPost(id:String)=posts.firstOrNull{it.id==id&&it.ch==chat?.room?.id&&!it.deleted&&it.id !in tombstones}
+ private val purgeFeedPost:(Post)->Unit=::erase
  private fun erase(p:Post){
+  chat?.pendingLive?.remove(p.id)
+  for(s in stack)s.pendingLive.remove(p.id)
+  sideRows=sideRows.map{if(it.id==p.id)it.tombstone()else it}
   discardSources{it.post==p.id}
   if(posts.any{it.id==p.id&&it.files.any{file->file.id==playback?.id}})playback=null
   receipts.forget(p.ch,p.id);tombstones.add(p.id)
@@ -1739,7 +2043,7 @@ class Flow(val app:Application) {
   files.forEach{fileInfo.remove(it)}
   fun affected(k:String)=files.any{k=="video-poster/$it"||k.startsWith("files/$it/")||k.startsWith("files/${it}_")}
   images.snapshot().keys.filter(::affected).forEach{images.remove(it)}
-  unavailable.keys.removeAll(::affected)
+  unavailable.keys.filter(::affected).forEach{unavailable.remove(it)}
   if(playback?.id in files)playback=null
   if(picture?.first?.removePrefix("files/") in files)picture=null
   posts=posts.map{if(it.id==p.id)it.tombstone()else it}
@@ -1769,10 +2073,14 @@ class Flow(val app:Application) {
   if(!remove)updateEmoji(listOf(name)+recentEmoji,favoriteEmoji)
  }
  private fun reaction(id:String,uid:String,name:String,add:Boolean){
-  posts=posts.map{p->if(p.id!=id||p.deleted)p else{
+  fun update(p:Post):Post{
+   if(p.id!=id||p.deleted)return p
    val list=p.reacts[name].orEmpty()-uid
-   p.copy(reacts=if(add)p.reacts+(name to (list+uid))else if(list.isEmpty())p.reacts-name else p.reacts+(name to list))
-  }}
+   return p.copy(reacts=if(add)p.reacts+(name to (list+uid))else if(list.isEmpty())p.reacts-name else p.reacts+(name to list))
+  }
+  posts=posts.map(::update)
+  sideRows=sideRows.map(::update)
+  chat?.pendingLive?.let{q->q[id]?.let{q[id]=update(it)}}
  }
  var savedNext by mutableIntStateOf(0)
  var collectionBusy by mutableStateOf(false)
@@ -1837,7 +2145,7 @@ class Flow(val app:Application) {
   }
  }
  private val savedDraft=mutableMapOf<String,Draft>()
- fun beginEdit(p:Post){if(draft.edit.isEmpty()){flushDraft();savedDraft[key]=draft};draftMap[key]=Draft(text=p.text,edit=p.id)}
+ fun beginEdit(p:Post){if(p.deleted||p.id in tombstones||preparingAttachment)return;if(draft.edit.isEmpty()){flushDraft();savedDraft[key]=draft};draftMap[key]=Draft(text=p.text,edit=p.id)}
  fun cancelEdit(){draftMap[key]=savedDraft.remove(key)?:Draft()}
  fun navigateLink(ctx:Context,url:String){
   val dest=account?.let{destination(it.base,url)}
@@ -2071,7 +2379,7 @@ class Flow(val app:Application) {
   val a=api?:return
   val dm=Direct.of(r,me)?:return
   if(!dm.eligible(p)||p.root.isNotEmpty())return
-  fun active()=a===api&&started&&page=="home"&&tab==0&&latest[r.id]?.id==p.id&&receipt(p,r)==Receipt.Sent
+  fun active()=a===api&&started&&page=="home"&&tab==0&&peekId.isBlank()&&profile==null&&picture==null&&latest[r.id]?.id==p.id&&receipt(p,r)==Receipt.Sent
   while(active()){
    delay(700)
    if(!active()||dm in denied&&pluginMissing)return
@@ -2080,7 +2388,8 @@ class Flow(val app:Application) {
     val now=android.os.SystemClock.elapsedRealtime()
     if(active()&&now>=nextProbe&&now>=(previewChecks[dm]?:0L)){
      nextProbe=now+2500
-     previewChecks[dm]=now+60000
+     previewChecks.entries.removeAll{it.value<now-1800000}
+     previewChecks[dm]=now+10000
      val batch=dm.roots(listOf(p))
      if(dm !in denied)try{
       val path="channels/"+dm.channel.seg()
@@ -2099,9 +2408,13 @@ class Flow(val app:Application) {
      }
     }
    }catch(e:CancellationException){throw e}
-   catch(e:Exception){if(e is Remote&&e.status==429)nextProbe=android.os.SystemClock.elapsedRealtime()+60000;return}
+   catch(e:Exception){
+    val now=android.os.SystemClock.elapsedRealtime()
+    if(e is Remote&&e.status==429)nextProbe=now+60000
+    previewChecks[dm]=maxOf(now+30000,nextProbe)
+   }
    finally{probeLock.unlock()}
-   delay(((previewChecks[dm]?:nextProbe)-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(1500))
+   delay((maxOf(previewChecks[dm]?:0L,nextProbe)-android.os.SystemClock.elapsedRealtime()-700).coerceAtLeast(600))
   }
  }
  fun mute(r:Room)=runTask {
@@ -2129,6 +2442,7 @@ class Flow(val app:Application) {
   withContext(disk){Unit} // Drain queued draft writes before Android replaces the process.
  }
  fun download(f:FileRef,uri:Uri){
+  if(!canExportFile())return
   val a=api?:return
   runTask{
    saveAttachment{(app.contentResolver.openOutputStream(uri)?:throw IOException()).use{a.download(f.id,it)}}
@@ -2137,7 +2451,7 @@ class Flow(val app:Application) {
  }
  internal fun integrations(url:String,pat:String,web:String,options:JiraSettings){
   val host=if(url.isBlank())"" else origin(url)
-  val ex=if(web.isBlank())"" else origin(web)
+  val ex=webClientsInput(web).joinToString("\n")
   if(host.isNotBlank())require(pat.isNotBlank()||host==jira?.base)
   options.mappings()
   require(!Lab.testing)

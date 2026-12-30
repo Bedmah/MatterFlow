@@ -44,6 +44,11 @@ internal class AuthAttempt(val site:String,val clientId:String,val embedded:Bool
   }.getOrNull()
  }
 }
+internal fun webClientsInput(value:String):List<String>{
+ val clients=value.lines().filter{it.isNotBlank()}.map{origin(it)}.distinct()
+ require(clients.size<=8)
+ return clients
+}
 internal fun secureTab(ctx:Context,url:String):Boolean{
  val uri=Uri.parse(url)
  if(uri.scheme!="https"||uri.host.isNullOrBlank()||uri.userInfo!=null)return false

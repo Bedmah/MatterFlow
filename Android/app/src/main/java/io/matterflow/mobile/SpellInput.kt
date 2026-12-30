@@ -4,6 +4,8 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -19,6 +21,12 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.*
+
+// Let the IME handle paragraph starts, including Shift overrides and composing text.
+// Never rewrite TextFieldValue: pasted text, markup and selection must stay intact.
+private val sentenceKeys=KeyboardOptions(capitalization=KeyboardCapitalization.Sentences)
+private val plainKeys=KeyboardOptions(capitalization=KeyboardCapitalization.None)
+internal fun Flow.messageKeys()=if(capitalizeMessages)sentenceKeys else plainKeys
 
 @Composable internal fun SpellInput(v:Flow,input:TextFieldValue,lines:Int,focus:FocusRequester,change:(TextFieldValue)->Unit){
  val density=LocalDensity.current
@@ -116,7 +124,7 @@ import kotlinx.coroutines.*
      }
     }
     drawPath(path,color,style=androidx.compose.ui.graphics.drawscope.Stroke(1.15.dp.toPx(),cap=StrokeCap.Round))
-   },enabled=!v.sending,cursorBrush=SolidColor(accent),onTextLayout={layout=it},
+   },keyboardOptions=v.messageKeys(),enabled=!v.sending,cursorBrush=SolidColor(accent),onTextLayout={layout=it},
    textStyle=TextStyle(color=fg,fontSize=16.sp,lineHeight=21.sp))
   LaunchedEffect(input.selection,layout,scroll.viewportSize){
    if(scroll.isScrollInProgress&&layout?.layoutInput?.text?.text!=value)return@LaunchedEffect

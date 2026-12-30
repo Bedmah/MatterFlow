@@ -7,7 +7,18 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal val issuePattern=Regex("[A-Z][A-Z0-9_]*-[1-9][0-9]{0,15}")
 private val userField=Regex("customfield_[0-9]{1,10}")
-internal data class JiraSettings(val linkPeople:Boolean=false,val fields:String="",val reporter:Boolean=true,val users:Boolean=true){
+internal data class JiraSettings(val linkPeople:Boolean=false,val fields:String="",val reporter:Boolean=true,val users:Boolean=true,val candidates:List<String> = emptyList()){
+ fun populated(f:JSONObject)=candidates.filter{key->
+  when(val v=f.opt(key)){
+   is JSONObject->v.length()>0
+   is JSONArray->v.length()>0
+   else->!f.isNull(key)&&v.toString().isNotBlank()
+  }
+ }
+ fun fieldFor(key:String,f:JSONObject):String?{
+  val ids=mappings()
+  return ids[key.substringBefore('-')]?:ids[""]?:populated(f).singleOrNull()
+ }
  fun mappings():Map<String,String>{
   val out=mutableMapOf<String,String>()
   for(row in fields.split(',', ';','\n').filter{it.isNotBlank()}){
@@ -44,8 +55,7 @@ internal fun JSONObject.roles(settings:JiraSettings):Map<String,Set<String>>{
  }
  val f=o("fields")
  if(settings.reporter)add(f.o("reporter"),"Автор")
- val ids=settings.mappings()
- val field=ids[s("key").substringBefore('-')]?:ids[""]
+ val field=settings.fieldFor(s("key"),f)
  if(settings.users&&field!=null){
   f.optJSONObject(field)?.let{add(it,"User")}
   f.a(field).rows().forEach{add(it,"User")}
@@ -188,9 +198,11 @@ internal class JiraBoard(private val flow:Flow){
      var selection=mode
      if(mode.linkPeople&&mode.users&&mode.fields.isBlank()){
       val fields=try{pickerFields(j.array("field"))}catch(e:Remote){if(e.status==403)emptyList()else throw e}
-      fields.singleOrNull{it.name.equals("User",true)}?.let{selection=mode.copy(fields=it.id)}
+      val choices=fields.filter{it.name.trim().equals("User",true)}.map{it.id}.distinct()
+      // Never truncate candidates and mistake the first match for a unique field.
+      if(choices.size in 1..16)selection=mode.copy(candidates=choices)
      }
-     val fields=(listOf("summary","status","priority","updated","created","resolution","reporter","assignee")+selection.mappings().values).distinct().joinToString(",")
+     val fields=(listOf("summary","status","priority","updated","created","resolution","reporter","assignee")+selection.mappings().values+selection.candidates).distinct().joinToString(",")
      val all=jiraPages("issues"){offset->
       coroutineContext.ensureActive()
       j.get("search?jql=assignee%20%3D%20currentUser%28%29%20ORDER%20BY%20key%20ASC&startAt=$offset&maxResults=100&fields=$fields")
@@ -198,7 +210,11 @@ internal class JiraBoard(private val flow:Flow){
      all.sortedByDescending{it.o("fields").s("updated")} to selection
     }
     if(j!==flow.jira||stamp!=epoch)return@runTask
-    if(mode.linkPeople&&mode.users&&resolved.fields.isEmpty())message="Выберите поле User в подключениях. Сейчас доступны связи по автору."
+    if(mode.linkPeople&&mode.users&&resolved.fields.isBlank()){
+     if(resolved.candidates.isEmpty())message="Выберите поле User в подключениях. Сейчас доступны связи по автору."
+     else if(items.any{!it.done()&&resolved.populated(it.o("fields")).size>1})
+      message="В некоторых заявках заполнено несколько полей User. Для них учтён только автор. Уточните ID поля в подключениях."
+    }
     val required=if(!mode.linkPeople)emptySet() else items.filterNot{it.done()}.flatMap{it.roles(resolved).keys}.toSet()
     val reuse=!manual&&required==lookedUp&&mappedAt>0&&time-mappedAt<300000&&confirmed.all{(login,id)->flow.people[id]?.let{!it.inactive&&!it.bot&&it.login.lowercase()==login}==true}
     val persons=if(reuse)emptyList()else withContext(Dispatchers.IO){

@@ -33,6 +33,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
  }
  fun id(i:Int)=i.toString().padStart(26,'a')
  val now=System.currentTimeMillis()
+ @Volatile var clientConfig=obj("EnableCustomUserStatuses" to "true")
  @Volatile var parity=false
  @Volatile var mobile18=false
  @Volatile var sample=ByteArray(0)
@@ -130,6 +131,15 @@ class Fixture(context:android.content.Context):Dispatcher(){
   fav.put("channel_ids",JSONArray(fav.a("channel_ids").strings().reversed()))
   event("sidebar_category_updated","category",fav)
  }
+ @Volatile var meetingInput:JSONObject?=null
+ @Volatile var views=0
+ @Volatile var threadAt=0L
+ val commentOffsets=mutableListOf<Int>()
+ @Volatile var lag=false
+ @Volatile var inFlight=false
+ @Volatile var lastAfter=""
+ @Volatile var badPic=0
+ @Volatile var failFeed=false
  @Synchronized override fun dispatch(request:RecordedRequest):MockResponse{
   val url=request.requestUrl!!
   val path=url.encodedPath.removePrefix("/api/v4/")
@@ -139,6 +149,12 @@ class Fixture(context:android.content.Context):Dispatcher(){
   val raw=request.body.readUtf8()
   val b=runCatching{JSONObject(raw)}.getOrDefault(JSONObject())
   return when{
+   path=="plugins/webapp"->ok(JSONArray().put(obj("id" to TALK_PLUGIN)))
+   path=="/plugins/"+TALK_PLUGIN+"/api/v1/meetings"&&request.method=="POST"->{
+    meetingInput=b;ok(obj("meeting_url" to "https://talk.example.test/design"))
+   }
+   path.contains("/threads/")&&path.contains("/read/")&&request.method=="PUT"->{threadAt=path.substringAfterLast("/").toLong();ok()}
+   failFeed&&path.endsWith("/posts")&&url.queryParameter("per_page")=="60"->MockResponse().setResponseCode(503)
    mobile18&&path=="users/me/teams"->ok(JSONArray().put(obj("id" to team,"name" to "studio","display_name" to "Студия")).apply{
     for(i in 501..503)put(obj("id" to id(i),"name" to "project$i","display_name" to "Проект $i"))
    })
@@ -166,6 +182,19 @@ class Fixture(context:android.content.Context):Dispatcher(){
    parity&&path=="groups"->ok(obj("groups" to JSONArray().put(obj("id" to id(771),"allow_reference" to true,"name" to "lab_group","display_name" to "Проект","member_count" to 2))))
    parity&&path=="groups/"+id(771)+"/members"->ok(obj("members" to JSONArray(users.take(2))))
    parity&&path=="users/usernames"->ok(JSONArray().put(users[1]))
+   path=="files/"+id(9561)->{badPic++;MockResponse().setHeader("Content-Type","image/png").setBody("broken png")}
+   path=="files/"+id(9562)->MockResponse().setResponseCode(403)
+   parity&&path=="/rest/api/2/issue/LAB-1"->ok(obj("key" to "LAB-1","fields" to obj(
+    "summary" to "Длинная заявка для проверки адаптивной разметки и описания", "status" to obj("name" to "В работе"),"reporter" to obj("name" to "demo2","displayName" to "Тестовый автор"),
+    "description" to "Пример *выделения* и [ссылки|https://example.test/guide].\n* item *bold*\n{{x || y}}\n||Колонка||Значение||\n|Поле|Тест|",
+    "comment" to obj("total" to 3,"comments" to JSONArray()))))
+   parity&&path=="/rest/api/2/issue/LAB-1/comment"->{
+    val offset=url.queryParameter("startAt")?.toIntOrNull()?:0
+    commentOffsets.add(offset)
+    ok(obj("startAt" to offset,"total" to 3,"maxResults" to 2,"comments" to JSONArray((offset until minOf(3,offset+2)).map{
+     obj("id" to it.toString(),"body" to "Тестовый ответ № "+(it+1),"author" to obj("displayName" to "Демо"),"created" to "2026-01-03T11:24:00.000+0000")
+    })))
+   }
    parity&&path=="/rest/api/2/search"->ok(obj("startAt" to 0,"total" to 2,"issues" to JSONArray((1..2).map{
     obj("id" to it.toString(),"key" to "LAB-$it","fields" to obj("summary" to "Тестовая задача $it","reporter" to obj("name" to "demo2"),"status" to obj("name" to "В работе","statusCategory" to obj("key" to "indeterminate"))))
    })))
@@ -192,7 +221,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
    })
    path=="emoji"->ok(JSONArray().put(obj("id" to id(9600),"name" to "lab_logo")))
    path=="emoji/"+id(9600)+"/image"->MockResponse().setHeader("Content-Type","image/png").setBody(logo.clone())
-   path=="config/client"->ok(obj("EnableCustomUserStatuses" to "true"))
+   path=="config/client"->ok(clientConfig)
    path=="custom_profile_attributes/fields"->ok(JSONArray(listOf("Локация","Дивизион","Компания","Департамент","Должность").mapIndexed{i,n->obj("id" to "f$i","name" to n,"type" to "text","attrs" to obj("visibility" to "when_set"))}))
    path.endsWith("/custom_profile_attributes")->ok(obj("f0" to "Москва","f1" to "Продукты","f2" to "Студия","f3" to "Проектирование","f4" to "Дизайнер"))
    users.any{path=="users/"+it.s("id")}->ok(users.first{path=="users/"+it.s("id")})
@@ -234,7 +263,7 @@ class Fixture(context:android.content.Context):Dispatcher(){
    path.endsWith("/posts/search")->list(posts.filter{it.s("message").contains(b.s("terms"),true)})
    path.endsWith("/members/ids")->ok(JSONArray(JSONArray(raw).strings().mapIndexed{i,u->obj("user_id" to u,"channel_id" to r?.s("id"),"scheme_admin" to (i==0))}))
    path.endsWith("/stats")->ok(obj("member_count" to 6))
-   path=="channels/members/me/view"->{members.find{it.s("channel_id")==b.s("channel_id")}?.put("msg_count",rooms.find{it.s("id")==b.s("channel_id")}?.optInt("total_msg_count")?:100)?.put("mention_count",0);ok()}
+   path=="channels/members/me/view"->{views++;members.find{it.s("channel_id")==b.s("channel_id")}?.put("msg_count",rooms.find{it.s("id")==b.s("channel_id")}?.optInt("total_msg_count")?:100)?.put("mention_count",0);ok()}
    path.endsWith("/set_unread")->{members.find{it.s("channel_id")==posts.find{it.s("id")==parts[3]}?.s("channel_id")}?.put("msg_count",99);ok()}
    path.endsWith("/threads")->ok(obj("threads" to JSONArray().put(obj("post" to root,"reply_count" to 1,"unread_replies" to 1))))
    path.endsWith("/thread")->list(posts.filter{it.s("id")==parts[1]||it.s("root_id")==parts[1]})
@@ -245,16 +274,18 @@ class Fixture(context:android.content.Context):Dispatcher(){
    path.endsWith("/image")->MockResponse().setResponseCode(404)
    path.endsWith("/posts/unread")->{
     val items=posts.filter{it.s("channel_id")==parts[3]}
-    ok(obj("posts" to JSONObject(items.drop(60).associateBy{it.s("id")}),"next_post_id" to items[59].s("id")))
+    if(lag)inFlight=true
+    ok(obj("posts" to JSONObject(items.drop(60).associateBy{it.s("id")}),"next_post_id" to items[59].s("id"))).apply{if(lag)setBodyDelay(1350,java.util.concurrent.TimeUnit.MILLISECONDS)}
    }
    r!=null&&path.endsWith("/posts")->{
     val items=posts.filter{it.s("channel_id")==parts[1]&&(it.s("root_id").isBlank()||url.queryParameter("collapsedThreads")=="false")}
+    if(url.queryParameter("after")!=null)lastAfter=url.queryParameter("after").orEmpty()
     if(url.queryParameter("after")!=null)list(items.takeWhile{it.s("id")!=url.queryParameter("after")}.takeLast(60))else list(items.drop(items.indexOfFirst{it.s("id")==url.queryParameter("before")}+1).take(url.queryParameter("per_page")?.toInt()?:60))
    }
    path.startsWith("posts/scheduled/team/")->ok(obj(team to JSONArray(planned)))
    path=="posts/schedule"->{b.put("id",id(seq++));planned.add(b);ok(b)}
    path.startsWith("posts/schedule/")&&request.method=="DELETE"->{planned.removeAll{it.s("id")==parts.last()};ok()}
-   path=="posts"->{b.put("id",id(seq++)).put("user_id",me).put("create_at",System.currentTimeMillis());posts.add(0,b);event("posted","post",b);ok(b)}
+   path=="posts"->{if(b.s("message")=="test-slow-file")Thread.sleep(1300);b.put("id",id(seq++)).put("user_id",me).put("create_at",System.currentTimeMillis());posts.add(0,b);event("posted","post",b);ok(b)}
    p!=null&&request.method=="DELETE"->{p.put("delete_at",now).put("message","");event("post_deleted","post",p);ok()}
    p!=null&&path.endsWith("/patch")->{p.put("message",b.s("message")).put("edit_at",now);event("post_edited","post",p);ok(p)}
    p!=null&&path.endsWith("pin")->{p.put("is_pinned",path.endsWith("/pin"));ok()}
