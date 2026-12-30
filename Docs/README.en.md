@@ -8,15 +8,18 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.6 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
+<br>
+<strong>macOS</strong> · The ZIP includes the installer and a guide. <a href="#macos-12">Can’t open the installer?</a>
 </p>
+
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="../Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="../Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
+<br>
+<strong>Linux</strong> · DEB tested on Ubuntu 24.04. RPM adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a>
 </p>
-<p>The DEB package was tested on Ubuntu 24.04. The RPM package was adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a></p>
-<p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
 
 <p><strong>MatterFlow for Windows, macOS, Android and Linux includes the Russian Trusted Root CA certificate.</strong><br>
 You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>

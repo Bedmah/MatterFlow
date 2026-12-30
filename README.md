@@ -8,15 +8,18 @@
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.6 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.5 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
+<br>
+<strong>macOS</strong> · В ZIP-архиве есть установщик и инструкция. <a href="#macos-12">Не удаётся открыть установщик?</a>
 </p>
+
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · x86-64"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · x86-64"></a>
+<br>
+<strong>Linux</strong> · DEB проверен на Ubuntu 24.04, RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a>
 </p>
-<p>Пакет DEB проверен на Ubuntu 24.04, а RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a></p>
-<p>В ZIP для Mac лежат установщик и инструкция. <a href="#macos-12">Что делать, если файл не открывается?</a></p>
 
 <p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows, macOS, Android и Linux.</strong><br>
 Настройка доступна на экране входа в Mattermost. В Linux сначала проверяется системное хранилище. Устанавливать встроенный сертификат в систему не нужно.</p>
