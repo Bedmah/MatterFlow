@@ -21,7 +21,7 @@ enum Op {
     Redo,
     Copy,
     Cut,
-    Paste(bool),
+    Paste(paste::Kind),
     All,
 }
 fn range(start: usize, end: usize) -> CCursorRange {
@@ -330,19 +330,18 @@ pub(super) struct Outcome {
     pub image: bool,
     pub submit: bool,
 }
-#[cfg(windows)]
-fn clipboard_has(image: bool) -> bool {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-    }
-    // Query only the standard Unicode text and DIB formats on menu opening.
-    unsafe { IsClipboardFormatAvailable(13) != 0 || image && paste::binary() }
+fn paste_button(
+    ui: &mut Ui,
+    kind: paste::Kind,
+    sequence: u32,
+    enabled: bool,
+    button: Button<'_>,
+) -> Response {
+    // When clipboard formats change mid-click, the row under the pointer
+    // can become a different command. Do not reuse the previous press.
+    ui.push_id(("paste", kind, sequence), |ui| ui.add_enabled(enabled, button)).inner
 }
-#[cfg(not(windows))]
-fn clipboard_has(_: bool) -> bool {
-    true
-}
+
 fn menu(
     ui: &mut Ui,
     l: Lang,
@@ -355,23 +354,36 @@ fn menu(
     let t = |a, b| l.t(a, b);
     ui.set_width(218_f32.min((ui.ctx().content_rect().width() - 28.).max(152.)));
     ui.spacing_mut().item_spacing.y = 2.;
+    let sequence = paste::clipboard_sequence();
+    let text = paste::text_available();
+    let attachment = images && paste::binary();
+    let primary = paste::primary(text, attachment, false);
     for (label, enabled, event) in [
         (t("Отменить", "Undo"), undo, Op::Undo),
         (t("Повторить", "Redo"), redo, Op::Redo),
         (t("Вырезать", "Cut"), selected, Op::Cut),
         (t("Копировать", "Copy"), selected, Op::Copy),
         (
-            t("Вставить", "Paste"),
-            clipboard_has(images),
-            Op::Paste(false),
+            if attachment { t("Вставить как текст", "Paste as text") } else { t("Вставить", "Paste") },
+            text,
+            Op::Paste(paste::Kind::Text),
         ),
         (
-            t("Вставить как текст", "Paste as text"),
-            clipboard_has(false),
-            Op::Paste(true),
+            if attachment && paste::files_available() {
+                t("Вставить файлы", "Paste files")
+            } else {
+                t("Вставить изображение", "Paste image")
+            },
+            attachment,
+            Op::Paste(paste::Kind::Attachment),
         ),
         (t("Выделить всё", "Select all"), true, Op::All),
     ] {
+        if let Op::Paste(kind) = event
+            && !enabled && (primary.is_some() || kind == paste::Kind::Attachment)
+        {
+            continue;
+        }
         if matches!(event, Op::Cut) {
             ui.separator();
         }
@@ -380,19 +392,22 @@ fn menu(
             Op::Redo => desktop_text!("Ctrl+Y","⇧⌘Z"),
             Op::Cut => desktop_text!("Ctrl+X","⌘X"),
             Op::Copy => desktop_text!("Ctrl+C","⌘C"),
-            Op::Paste(false) => desktop_text!("Ctrl+V","⌘V"),
+            Op::Paste(kind) if primary == Some(kind) => desktop_text!("Ctrl+V","⌘V"),
             Op::All => desktop_text!("Ctrl+A","⌘A"),
             _ => "",
         };
-        if ui
-            .add_enabled(
-                enabled,
-                Button::new(label)
-                    .shortcut_text(key)
-                    .min_size(vec2(ui.available_width(), 30.)),
-            )
-            .clicked()
-        {
+        let button = Button::new(label)
+            .shortcut_text(key)
+            .min_size(vec2(ui.available_width(), 30.));
+        let response = match event {
+            Op::Paste(kind) => paste_button(ui, kind, sequence, enabled, button),
+            _ => ui.add_enabled(enabled, button),
+        };
+        if response.clicked() {
+            if matches!(event, Op::Paste(_)) && paste::clipboard_sequence() != sequence {
+                ui.close();
+                continue;
+            }
             *cmd = Some(event);
             ui.close()
         }
@@ -439,7 +454,8 @@ fn inline_icons(body: &str, list: &[Emoji]) -> Vec<Glyph> {
         return result;
     }
     let (mut byte, mut start, mut skip) = (0, 0, 0usize);
-    for (ev, r) in pulldown_cmark::Parser::new(body).into_offset_iter() {
+    let protected=rich::protect_names(body);
+    for (ev, r) in pulldown_cmark::Parser::new(&protected).into_offset_iter() {
         match ev {
             Md::Start(Tag::CodeBlock(_) | Tag::Image { .. } | Tag::Link { .. }) => skip += 1,
             Md::End(TagEnd::CodeBlock | TagEnd::Image | TagEnd::Link) => {
@@ -856,20 +872,21 @@ impl Field<'_> {
                         }
                     }
                     Op::Format(k) => after = Some(edit(body, a, b, k)),
-                    Op::Paste(plain) => {
-                        if images && !plain && paste::binary() {
-                            image = true;
-                        } else if let Ok(mut cb) = arboard::Clipboard::new() {
-                            if let Ok(text) = cb.get_text() {
-                                let text = text.replace("\r\n", "\n");
-                                let end = a + text.chars().count();
-                                after = Some((
-                                    format!("{}{}{}", chars(body, 0, a), text, chars(body, b, n)),
-                                    range(end, end),
-                                ))
-                            } else {
-                                image = images && !plain
-                            }
+                    Op::Paste(paste::Kind::Attachment) => {
+                        image = images && paste::binary();
+                    }
+                    Op::Paste(paste::Kind::Text) => {
+                        // Do not turn a failed text lookup into an unsolicited attachment.
+                        if let Ok(mut cb) = arboard::Clipboard::new()
+                            && let Ok(text) = cb.get_text()
+                            && !text.is_empty()
+                        {
+                            let text = text.replace("\r\n", "\n");
+                            let end = a + text.chars().count();
+                            after = Some((
+                                format!("{}{}{}", chars(body, 0, a), text, chars(body, b, n)),
+                                range(end, end),
+                            ));
                         }
                     }
                 }
@@ -953,6 +970,39 @@ impl Field<'_> {
         out.inner
     }
 }
+#[test]
+fn paste_click_is_bound_to_command_and_clipboard_sequence() {
+    use paste::Kind::{Attachment, Text};
+    for (before, after, sequence, expected) in [
+        (Text, Text, 31, true),
+        (Attachment, Attachment, 31, true),
+        (Text, Attachment, 31, false),
+        (Attachment, Text, 31, false),
+        (Text, Text, 32, false),
+        (Attachment, Attachment, 32, false),
+    ] {
+        let ctx = Context::default();
+        let draw = |kind, seq, events| {
+            let mut result = (Pos2::ZERO, false);
+            let input = RawInput { screen_rect: Some(place(0., 0., 400., 240.)), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let r = paste_button(ui, kind, seq, true, Button::new("Paste"));
+                    result = (r.rect.center(), r.clicked());
+                });
+            });
+            result
+        };
+        let pos = draw(before, 31, vec![]).0;
+        let click = |pressed| vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+        ];
+        assert!(!draw(before, 31, click(true)).1);
+        assert_eq!(draw(after, sequence, click(false)).1, expected, "{before:?} {after:?} {sequence}");
+    }
+}
+
 #[test]
 fn format_toggles_preserve_unicode() {
     for k in 0..10 {

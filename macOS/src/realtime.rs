@@ -19,6 +19,7 @@ use tokio_tungstenite::{
 };
 
 pub enum Event {
+    Meeting(String,String,String),
     Online,
     PersonalReminder(String, i64),
     Offline(Error, u64),
@@ -40,6 +41,7 @@ pub enum Event {
     Typing(String, String, String),
     Settings,
     Threads,
+    ThreadFollow(String, bool),
     Work(bool),
     Mention(String),
     Revoked,
@@ -56,6 +58,10 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
     };
     let kind = v["event"].as_str().unwrap_or_default();
     let result = match kind {
+        crate::api::ktalk::STARTED => {
+            let Some(url)=data["meeting_url"].as_str().filter(|v|v.len()<=4096) else{return Ok(None)};
+            Event::Meeting(ch(),data["root_id"].as_str().unwrap_or_default().into(),url.into())
+        }
         "ephemeral_message" => {
             let Some(p) = data["post"]
                 .as_str()
@@ -207,15 +213,19 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         "scheduled_post_created" | "scheduled_post_updated" | "scheduled_post_deleted" => {
             Event::Work(true)
         }
-        "thread_updated" | "thread_follow_changed" | "thread_read_changed" => Event::Threads,
+        "thread_follow_changed" => match (data["thread_id"].as_str(), data["state"].as_bool()) {
+            (Some(id), Some(on)) if !id.is_empty() => Event::ThreadFollow(id.into(), on),
+            _ => Event::Threads,
+        },
+        "thread_updated" | "thread_read_changed" => Event::Threads,
         _ => return Ok(None),
     };
     Ok(Some(result))
 }
 type Socket = WebSocketStream<reqwest::Upgraded>;
-async fn connect(api: &Api) -> Result<Socket> {
+async fn upgrade_socket(api: &Api) -> Result<Socket> {
     api.ready()?;
-    // Use the very same proxy, subpath and Schannel policy as REST.
+    // Use the very same proxy, subpath and TLS policy as REST.
     let key = generate_key();
     let r = api
         .http
@@ -249,7 +259,10 @@ async fn connect(api: &Api) -> Result<Socket> {
     let cfg = WebSocketConfig::default()
         .max_message_size(Some(4 * 1024 * 1024))
         .max_frame_size(Some(4 * 1024 * 1024));
-    let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, Some(cfg)).await;
+    Ok(WebSocketStream::from_raw_socket(stream, Role::Client, Some(cfg)).await)
+}
+async fn connect(api: &Api) -> Result<Socket> {
+    let mut ws = upgrade_socket(api).await?;
     let auth =
         json!({"seq":1,"action":"authentication_challenge","data":{"token":api.token.as_str()}});
     ws.send(Message::Text(auth.to_string().into()))
@@ -424,6 +437,20 @@ pub async fn listen_with_presence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    #[ignore = "requires MF_TLS_URL pointing at a Mattermost site using the bundled chain"]
+    async fn scoped_tls_rest_and_websocket() {
+        let base = std::env::var("MF_TLS_URL").unwrap();
+        let system = Api::new(&base).unwrap();
+        assert!(system.base.starts_with("https://"));
+        let (api, _) = system.with_system_first(false, Api::probe).await.unwrap();
+        assert!(api.embedded_root);
+        assert!(api.token.is_empty());
+        // Check the 101 response only. Never submit an authentication challenge.
+        let mut ws = upgrade_socket(&api).await.unwrap();
+        ws.close(None).await.unwrap();
+    }
+
     #[test]
     fn channel_notify_is_private_and_supports_nested_json() {
         let member = json!({"channel_id":"c","user_id":"me","notify_props":{"mark_unread":"mention"}});
@@ -434,6 +461,13 @@ mod tests {
             assert!(matches!(parse(&wire,"other"), Ok(None)));
         }
         assert!(matches!(parse(&json!({"event":"channel_member_updated"}),"me"), Ok(Some(Event::Reload))));
+}
+#[test]
+    fn ktalk_socket_parses_routing_and_ignores_missing_links(){
+        let mut v=serde_json::json!({"event":crate::api::ktalk::STARTED,"broadcast":{"channel_id":"channel"},"data":{"root_id":"root"}});
+        assert!(parse(&v,"me").unwrap().is_none());
+        v["data"]["meeting_url"]="https://talk.example/room".into();
+        assert!(matches!(parse(&v,"me").unwrap(),Some(Event::Meeting(c,r,url)) if c=="channel" && r=="root" && url=="https://talk.example/room"));
     }
     #[test]
     fn live23_channel_viewed_is_not_mark_unread(){

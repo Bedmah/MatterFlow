@@ -140,6 +140,7 @@ pub(super) struct Viewer {
     since: Instant,
     closing: Option<Instant>,
     jump: bool,
+    lane: Option<ViewerLane>,
 }
 impl Drop for Viewer {
     fn drop(&mut self) {
@@ -174,6 +175,20 @@ fn limited(pan: Vec2, size: Vec2, area: Vec2) -> Vec2 {
     let limit = ((size - area) * 0.5).max(Vec2::ZERO);
     pan.max(-limit).min(limit)
 }
+use crate::controller::ViewerLane;
+fn lane_posts(c:&crate::controller::Chat, lane:ViewerLane)->Option<(&str,&[Post])>{
+    match lane {
+        ViewerLane::Peek(token)=>{
+            let peek=c.peek.as_ref()?;
+            (peek.token==token && peek.session==c.drag_nonce && c.side_candidate(&peek.id)).then_some((&peek.id,&peek.posts))
+        }
+        ViewerLane::Pinned(token)=>{
+            let id=&c.split.id;
+            if c.split.token!=token || !c.pinned(id) {return None}
+            Some((id,&c.extra.cache.get(id)?.posts))
+        }
+    }
+}
 impl Viewer {
     fn open(s: &Controller, ctx: &Context) -> Option<Self> {
         let c = &s.chat;
@@ -187,6 +202,16 @@ impl Viewer {
             return Self::create(s,ctx,vec![photo],0,None,None,None)
         }
         let id = &files.get(*i)?.id;
+        if let Some(lane)=c.extra.viewer_lane {
+            let (channel,posts)=lane_posts(c,lane)?;
+            let (mut entries,_) = collect(posts,channel,None);
+            entries.retain(|v|!c.removals.contains(&v.post) && posts.iter().any(|p|p.id==v.post && !super::peek::private_post(p)));
+            let at=entries.iter().position(|v|v.file.id==*id)?;
+            let mut view=Self::create(s,ctx,entries,at,None,None,None)?;
+            view.lane=Some(lane);
+            view.more=false;
+            return Some(view)
+        }
         let root = match &c.panel {
             Panel::Thread(r) if c.extra.viewer_thread => Some(r.clone()),
             _ => None,
@@ -253,6 +278,7 @@ impl Viewer {
             since: now,
             closing: None,
             jump: false,
+            lane: None,
         };
         v.load(ctx, s);
         Some(v)
@@ -360,7 +386,7 @@ impl Viewer {
                         frames,
                         textures: vec![],
                     });
-                    if !self.failed && self.jira.is_none() {
+                    if !self.failed && self.jira.is_none() && self.lane.is_none() {
                         for index in [self.at.wrapping_sub(1), self.at + 1] {
                             let Some(f) = self.entries.get(index).map(|e| &e.file) else {
                                 continue;
@@ -386,6 +412,7 @@ impl Viewer {
                     self.page = None;
                     self.page_error = page.is_none();
                     if let Some((mut photos, cursor, more)) = page {
+                        photos.retain(|p| !s.chat.removals.contains(&p.post));
                         let active = self.entries[self.at].file.id.clone();
                         let mut ids = HashSet::new();
                         photos.append(&mut self.entries);
@@ -591,9 +618,24 @@ impl Viewer {
             );
             let center = canvas.center() + self.pan;
             let image = Rect::from_center_size(center, rotate(size, self.turn).abs() * scale);
-            if !portrait && self.jira.is_none() && !popup && self.zoom<=1. && super::transfer::begins(&r,image)
-                && ctx.input(|i|i.pointer.press_origin().is_some_and(|p|image.contains(p)&&canvas.contains(p))){
-                super::relay::begin(s,vec![f.clone()],&ctx);
+            if !portrait && self.jira.is_none() && !popup && self.zoom <= 1.
+                && super::transfer::begins(&r, image)
+                && ctx.input(|i| i.pointer.press_origin().is_some_and(|p| image.contains(p) && canvas.contains(p)))
+            {
+                if let Some(lane) = self.lane {
+                    // A preview or pinned gallery may belong to a different
+                    // channel than the current one. Never fall back to it.
+                    if let Some((source, _)) = lane_posts(&s.chat, lane) {
+                        let source = source.to_owned();
+                        let mut file = f.clone();
+                        if file.post_id.is_empty() {
+                            file.post_id = current.post.clone();
+                        }
+                        super::relay::begin_from(s, vec![file], &ctx, source);
+                    }
+                } else {
+                    super::relay::begin(s, vec![f.clone()], &ctx);
+                }
             }
             if !popup && r.clicked_by(PointerButton::Primary) && !image.contains(pointer) {
                 close = true;
@@ -658,7 +700,7 @@ impl Viewer {
                 ),
             ] {
                 if portrait && (item==t("К сообщению","Go to message") || item==t("Сохранить оригинал…","Save original…")){continue}
-                if jira && (item==t("К сообщению","Go to message")||item==t("Отдельное окно","Separate window")){continue}
+                if (jira || self.lane.is_some()) && (item==t("К сообщению","Go to message")||item==t("Отдельное окно","Separate window")){continue}
                 if ui.button(item).clicked() {
                     *action = true;
                     ui.close()
@@ -731,7 +773,7 @@ impl Viewer {
                     close |= tool(ui, "x", t("Закрыть · Esc", "Close · Esc"), 31.).clicked();
                     let more = tool(ui, "ellipsis", t("Действия", "Actions"), 29.);
                     Popup::menu(&more).show(|ui| {
-                        if !portrait && !jira && ui.button(t("К сообщению", "Go to message")).clicked() {
+                        if self.lane.is_none() && !portrait && !jira && ui.button(t("К сообщению", "Go to message")).clicked() {
                             self.jump = true;
                             ui.close()
                         }
@@ -739,7 +781,7 @@ impl Viewer {
                             rotate_it = true;
                             ui.close()
                         }
-                        if !jira && ui
+                        if self.lane.is_none() && !jira && ui
                             .button(t("Отделить / вернуть", "Detach / merge"))
                             .clicked()
                         {
@@ -867,7 +909,7 @@ impl Viewer {
                 let b = ui.interact(box_, ui.id().with(("thumb", k)), Sense::click());
                 ui.painter().rect_filled(box_, 6, Color32::from_gray(44));
                 if let Some((id, d)) =
-                    if let Some(j)=&self.jira{j.thumbs.get(&self.entries[k].file.id).map(|tex|(tex.id(),tex.size_vec2()))}else{m.texture(&ctx, MediaKey::Thumbnail(self.entries[k].file.id.clone()))}
+                    if let Some(j)=&self.jira{j.thumbs.get(&self.entries[k].file.id).map(|tex|(tex.id(),tex.size_vec2()))}else{m.picture(&ctx,&MediaKey::Thumbnail(self.entries[k].file.id.clone()),&self.entries[k].file)}
                 {
                     let part = d.min_elem();
                     let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(part / d.x, part / d.y));
@@ -981,7 +1023,7 @@ impl Viewer {
                 self.earlier(s, &ctx)
             }
         }
-        if portrait{self.jump=false;}
+        if portrait||self.lane.is_some(){self.jump=false;detach=false;}
         if close || self.jump || detach {
             if self.full {
                 fullscreen = true
@@ -1017,8 +1059,26 @@ impl App {
         };
         let m = &mut self.media;
         let lang = self.lang;
+        // A deletion invalidates cached media everywhere. Keep a still-authorized
+        // picture open, prune removed neighbours and track it by file identity.
+        if v.epoch.0 == s.serial_session && v.epoch.1 != s.chat.extra.generation {
+            let selected = &v.entries[v.at];
+            if selected.post.is_empty() || !s.chat.removals.contains(&selected.post) {
+                let active = selected.file.id.clone();
+                v.entries.retain(|p| p.post.is_empty() || !s.chat.removals.contains(&p.post));
+                v.at = v.entries.iter().position(|p| p.file.id == active).unwrap_or_default();
+                v.warm.clear();
+                v.epoch.1 = s.chat.extra.generation;
+            }
+        }
         if v.epoch != (s.serial_session, s.chat.extra.generation)
             || v.channel != s.chat.current
+            || v.lane.is_some_and(|lane|lane_posts(&s.chat,lane).is_none_or(|(_,posts)|{
+                let selected=&v.entries[v.at];
+                s.chat.removals.contains(&selected.post)||!posts.iter().any(|p|
+                    p.id==selected.post && p.delete_at==0 && !super::peek::private_post(p) &&
+                    p.files().iter().any(|f| f.id==selected.file.id))
+            }))
             || s.api.is_none()
         {
             if v.full && !v.detached {
@@ -1059,6 +1119,13 @@ impl App {
                     ui.set_min_size(area);
                     v.show(ui, s, m, lang, self.dock.cfg.wheel_zoom);
                 });
+        }
+        if let Some((files, index, _)) = &mut s.chat.extra.viewer
+            && let Some(file) = files.get_mut(*index)
+            && file.id != v.entries[v.at].file.id
+        {
+            *file = v.entries[v.at].file.clone();
+            file.post_id.clone_from(&v.entries[v.at].post);
         }
         if v.closing.is_some_and(|t| {
             ctx.style().animation_time <= 0. || t.elapsed() >= Duration::from_millis(120)

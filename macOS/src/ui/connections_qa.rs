@@ -1,5 +1,32 @@
 use super::*;
 #[test]
+fn system_trust_choice_survives_typing_standard_port_and_slash() {
+    let ctx = Context::default();
+    let mut a = App::new(&ctx, false);
+    a.state.isolated = true;
+    a.dock.welcome = false;
+    a.focus = true;
+    let host = "https://chat.example.invalid";
+    a.state.form.address = host.into();
+    a.state.form.system_only_for.insert(host.into());
+    let mut draw = |events| {
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(990., 710.))),
+            events, ..Default::default()
+        };
+        let _ = ctx.run(raw, |ctx| a.auth(ctx));
+    };
+    for _ in 0..5 { draw(vec![]); }
+    draw(vec![Event::Key {
+        key: Key::End, physical_key: None, pressed: true, repeat: false,
+        modifiers: Modifiers::default(),
+    }]);
+    for ch in ":443/ ".chars() { draw(vec![Event::Text(ch.to_string())]); }
+    assert_eq!(a.state.form.address, format!("{host}:443/ "));
+    assert!(a.state.form.system_only_for.contains(host));
+}
+
+#[test]
 fn update_button_behavior() {
     for (width, light, compact) in [(1060, false, false), (720, true, true)] {
         let ctx = Context::default();
@@ -575,7 +602,7 @@ fn motion22_preview(){
     });
 }
 #[test]
-#[ignore="uses an isolated Windows decoder, synthetic video and HTTP loopback"]
+#[ignore="uses AVFoundation with a main run loop, synthetic video and HTTP loopback"]
 fn cover22_card(){
     use std::{io::{Read,Write},net::TcpListener};
     let dir=std::env::var_os("MF_SHOT_DIR").unwrap();
@@ -606,7 +633,12 @@ fn cover22_card(){
             assert!(req.starts_with("GET /api/v4/files/ffff")&&!sent);
             assert!(start.elapsed()>=Duration::from_millis(200));
             write!(client,"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",data.len()).unwrap();
-            client.write_all(&data).unwrap();
+            // A server ignoring Range sends the full video. The poster reader
+            // closes the connection after its bounded prefix, by design.
+            if let Err(e) = client.write_all(&data) {
+                assert!(req.to_ascii_lowercase().contains("range: bytes=0-"), "{req}");
+                assert!(matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset), "{e}");
+            }
             sent=true;
         }
         assert!(sent);
@@ -1320,7 +1352,7 @@ fn capture(
     let retained=filename=="signals-7.png";
 let pins=filename=="signals-21.png";
     let alerts=match filename.as_str() {"signals-24.png"=>1,"signals-25.png"=>2,"signals-26.png"=>3,"signals-27.png"=>4,_=>0};
-let frames = if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if filename=="cover22.png"{54}else if motion {98} else if menu { 8 } else { 5 };
+let frames = if matches!(filename.as_str(),"ktalk-start.png"|"ktalk-call.png"){16}else if alerts==1{10}else if alerts>1{21}else if pins{12}else if retained{26}else if aa{91}else if loading{78}else if scroll{246}else if matches!(filename.as_str(),"cover22.png"|"media-video.png"){54}else if motion {98} else if menu { 8 } else { 5 };
     for i in 0..frames {
         let profile=filename.starts_with("profile-");
         let hover = filename.starts_with("ticks-") || profile;
@@ -1491,3 +1523,61 @@ fn auth_snapshot() {
         capture(&ctx, &folder, format!("auth-{stage}.png"), 525, light, |ctx| app.auth(ctx));
     }
 }
+
+#[test]
+fn web26_background_choice_survives_settings_detour() {
+    let ctx=Context::default();
+    let mut a=App::new(&ctx,false);
+    let d=&mut a.dock;
+    d.page=Page::Express;
+    d.webs.get_mut(&Page::Express).unwrap().phase=Phase::Unknown;
+    d.cfg.accounts[0].background=true;
+    d.cfg.accounts[0].consent=false;
+    d.select(&ctx,&mut a.state,Page::Settings);
+    assert_eq!(d.ask_background,None);
+    d.select(&ctx,&mut a.state,Page::Mattermost);
+    assert_eq!(d.ask_background,Some(Page::Express));
+    assert!(!d.cfg.accounts[0].consent);
+    assert_eq!(Account::fresh(false).url,express::HOME);
+}
+
+#[test]
+fn welcome_does_not_retarget_saved_account() {
+    let mut d = Services::new(Prefs::default(), false);
+    d.cfg.accounts[0].url = "https://first.example.invalid/".into();
+    d.cfg.accounts[0].trusted = "https://login.example.invalid".into();
+    let url = "https://second.example.invalid/";
+    let second = d.welcome_web(url.into()).unwrap();
+    assert_ne!(second, Page::Express);
+    assert_eq!(d.cfg.accounts[0].url, "https://first.example.invalid/");
+    assert_eq!(d.cfg.accounts[0].trusted, "https://login.example.invalid");
+    assert!(d.cfg.accounts[1].trusted.is_empty());
+    assert!(!d.cfg.accounts[1].consent);
+    assert_eq!(d.welcome_web(url.into()), Some(second));
+    assert_eq!(d.cfg.accounts.len(), 2);
+}
+
+#[test]
+fn profiles25_independent_signin_forms() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, false);
+    app.state.isolated = true;
+    app.state.slot = 0;
+    let host = "https://same.example.invalid";
+    app.state.form.address = host.into();
+    app.state.form.system_only_for.insert(host.into());
+    app.state.form.password.push_str("fixture");
+    let other = app.dock.add_native(&ctx, &app.state, 1).unwrap();
+    let state = app.dock.controller_mut(&mut app.state, other).unwrap();
+    assert_eq!(state.slot, 1);
+    state.form.address = host.into();
+    assert!(state.form.system_only_for.is_empty());
+    assert!(state.form.password.is_empty());
+    state.form.code.push_str("123456");
+    assert!(app.state.form.code.is_empty());
+    assert!(app.state.form.system_only_for.contains(host));
+    assert_eq!(app.state.form.password.as_str(), "fixture");
+}
+
+#[path = "ktalk_qa.rs"] mod ktalk_tests;
+#[path = "split_qa.rs"] mod split_tests;

@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     ffi::{CStr, CString, c_char, c_void},
     path::PathBuf,
-    time::Instant,
+    time::{Duration, Instant},
 };
 type Raw = *mut c_void;
 unsafe extern "C" {
@@ -35,7 +35,7 @@ unsafe extern "C" {
     fn mf_web_host(v: Raw) -> Raw;
     fn mf_web_focus(v: Raw);
     fn mf_web_permission(v: Raw, i: i32, answer: i32);
-    fn mf_web_click(v: Raw, id: i32);
+    fn mf_web_click(v: Raw, id: *const c_char);
 }
 pub(super) mod platform {
     use super::*;
@@ -65,7 +65,7 @@ pub struct Notice {
     pub text: String,
     pub silent: bool,
     pub tag: String,
-    id: i32,
+    pub(super) id: String,
     #[serde(skip)]
     owner: std::rc::Weak<Web>,
 }
@@ -74,8 +74,10 @@ impl Notice {
         self.owner.strong_count() == 0
     }
     pub fn click(&self) {
-        if let Some(v) = self.owner.upgrade() {
-            unsafe { mf_web_click(v.0, self.id) }
+        if let Some(v) = self.owner.upgrade()
+            && let Ok(id) = CString::new(self.id.as_str())
+        {
+            unsafe { mf_web_click(v.0, id.as_ptr()) }
         }
     }
 }
@@ -123,18 +125,17 @@ pub fn trusted_origins(s: &str) -> Option<Vec<String>> {
         })
         .collect()
 }
-fn is_login_path(uri: &str) -> bool {
-    let Ok(url) = url::Url::parse(uri) else {
-        return false;
-    };
-    [url.path(), url.fragment().unwrap_or("")]
-        .into_iter()
-        .any(|path| {
-            matches!(
-                path.split('?').next().unwrap_or("").trim_matches('/'),
-                "login" | "sign-in" | "signin" | "auth/login" | "logout" | "session-expired"
-            )
-        })
+fn account_route(uri: &str) -> Option<Phase> {
+    let url = url::Url::parse(uri).ok()?;
+    let mut route = None;
+    for part in [url.path(), url.fragment().unwrap_or("")] {
+        match part.split('?').next().unwrap_or("").trim_matches('/') {
+            "logout" | "session-expired" => return Some(Phase::Expired),
+            "login" | "sign-in" | "signin" | "auth/login" => route = Some(Phase::Login),
+            _ => {}
+        }
+    }
+    route
 }
 // Only the lifecycle signals published in ExpressApp/express-widget. No DOM,
 // storage, message body, cookie or network inspection. Nothing is sent back.
@@ -150,12 +151,27 @@ window.addEventListener('message', e=>{
             if(e.source!==window || e.origin!==location.origin || !e.data) return;
             const {type,payload}=e.data;
             if(type==='login'||(type==='appLoaded'&&payload===true)) window.webkit.messageHandlers.mf.postMessage('mf:login');
-            if(type==='logout'||(type==='appLoaded'&&payload===false)) window.webkit.messageHandlers.mf.postMessage('mf:logout');
+            if(type==='logout') window.webkit.messageHandlers.mf.postMessage('mf:logout');
+            if(type==='appLoaded'&&payload===false) window.webkit.messageHandlers.mf.postMessage('mf:login-required');
             if(type==='unreadChatsCounter'&&Number.isSafeInteger(payload?.counter)&&payload.counter>=0)
                 window.webkit.messageHandlers.mf.postMessage('mf:unread:'+payload.counter);
         });
     })();"#;
     js.replace("ORIGIN", &serde_json::to_string(origin).unwrap_or_default())
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AccessProblem { Certificate, Client, Denied, Proxy, SignIn }
+impl AccessProblem {
+    pub fn hint(self, en: bool) -> &'static str {
+        let (ru,eng) = match self {
+            Self::Certificate => ("Проверьте адрес сервера, дату и доверие к сертификату в macOS.", "Check the server address, date and certificate trust in macOS."),
+            Self::Client => ("Сервер требует клиентский сертификат. Проверьте Связку ключей.", "Check your client certificate in Keychain."),
+            Self::Denied => ("Сервер запретил доступ. Проверьте права и подключение к сети организации.", "Check your access and connection to the organization's network."),
+            Self::Proxy => ("Требуется авторизация на прокси. Проверьте сетевые настройки macOS.", "Proxy authentication required. Check network settings in macOS."),
+            Self::SignIn => ("Сервер отклонил вход. Проверьте адрес и настройки единого входа.", "Sign-in rejected. Check your server address and SSO settings."),
+        };
+        if en { eng } else { ru }
+    }
 }
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -166,6 +182,7 @@ pub enum Phase {
     Unknown,
     Login,
     Ready,
+    Access(AccessProblem),
     Offline,
     Expired,
     Unavailable,
@@ -186,6 +203,7 @@ impl Phase {
             ),
             Self::Login => ("Ожидается вход", "Sign in required"),
             Self::Ready => ("Авторизован", "Signed in"),
+            Self::Access(_) => ("Нет доступа", "Access unavailable"),
             Self::Offline => ("Нет соединения", "Connection lost"),
             Self::Expired => (
                 "Сессия истекла · войдите снова",
@@ -202,11 +220,15 @@ impl Phase {
 }
 #[derive(Default)]
 pub struct Express {
-    pending_permission: Option<usize>,
+    pending_permissions: VecDeque<usize>,
     run: Option<std::rc::Rc<Web>>,
 
     pub phase: Phase,
     pub signed: bool,
+    awaiting_login: bool,
+    hidden_login: Option<Instant>,
+    pub resume_visible: bool,
+    pub warning: Option<AccessProblem>,
 
     pub unread: Option<u32>,
     pub activity: bool,
@@ -226,6 +248,7 @@ pub struct Express {
     pub permission_checked: bool,
     pub detach_closed: bool,
     pub notices: VecDeque<Notice>,
+    pub(super) closed_notices: VecDeque<String>,
     pub revision: u64,
     pub shown: bool,
     pub lab: bool,
@@ -263,10 +286,17 @@ impl Express {
         (!v.is_null()).then_some(v)
     }
     pub fn permission(&self) -> Option<usize> {
-        self.pending_permission
+        self.pending_permissions.front().copied()
+    }
+    fn queue_permission(&mut self, index: usize) {
+        if matches!(self.decisions.get(index), Some(None))
+            && !self.pending_permissions.contains(&index)
+        {
+            self.pending_permissions.push_back(index);
+        }
     }
     pub fn answer(&mut self, choice: Option<bool>) {
-        if let Some(i) = self.pending_permission.take() {
+        if let Some(i) = self.permission() {
             self.change_permission(i, choice)
         }
     }
@@ -274,6 +304,7 @@ impl Express {
         if let Some(v) = &self.run
             && index < 5
         {
+            self.pending_permissions.retain(|i| *i != index);
             self.decisions[index] = choice;
             unsafe { mf_web_permission(v.0, index as i32, choice.map_or(-1, i32::from)) }
         }
@@ -282,6 +313,12 @@ impl Express {
         format!("WebKit · {:?} · {}%", self.phase, self.zoom)
     }
     pub fn stop(&mut self, phase: Phase) {
+        self.hidden_login = None;
+        self.resume_visible = false;
+        self.awaiting_login = false;
+        self.login_route = false;
+        self.last_notice = None;
+        self.warning = if let Phase::Access(cause) = phase { Some(cause) } else { None };
         self.run = None;
         self.phase = phase;
         self.signed = false;
@@ -291,10 +328,103 @@ impl Express {
         self.activity = false;
         self.next_retry = None;
         self.notices.clear();
-        self.pending_permission = None;
+        self.closed_notices.clear();
+        self.pending_permissions.clear();
         self.revision += 1;
         self.decisions = [None; 5];
         self.site_visible = None;
+    }
+    pub fn keep_login(&mut self, ctx: &Context, visible: bool, permitted: bool) -> bool {
+        if visible
+            || !permitted
+            || !self.active()
+            || self.phase == Phase::Clearing
+            || !(matches!(
+                self.phase,
+                Phase::Login | Phase::Starting | Phase::Restoring
+            ) || self.windows() > 1)
+        {
+            self.hidden_login = None;
+            return false;
+        }
+        let deadline = *self
+            .hidden_login
+            .get_or_insert_with(|| Instant::now() + Duration::from_secs(300));
+        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+            ctx.request_repaint_after(wait);
+            true
+        } else {
+            false
+        }
+    }
+    fn require_login(&mut self, logout: bool) {
+        self.phase = if logout || self.signed || self.phase == Phase::Expired {
+            Phase::Expired
+        } else {
+            Phase::Login
+        };
+        self.signed = false;
+        self.awaiting_login = true;
+        self.login_route = !logout;
+        self.unread = None;
+        self.activity = false;
+        self.last_notice = None;
+        self.new_document();
+    }
+    fn new_document(&mut self) {
+        // An old banner cannot click through to a different document.
+        self.revision = self.revision.wrapping_add(1);
+        self.notices.clear();
+        self.closed_notices.clear();
+        self.pending_permissions.clear();
+    }
+    fn page_loaded(&mut self, url: &str) {
+        self.next_retry = None;
+        self.loaded = true;
+        let route = account_route(url);
+        self.login_route = route == Some(Phase::Login);
+        if self.login_route || route == Some(Phase::Expired) {
+            // Both routes can replace the session without a widget event.
+            self.require_login(!self.login_route);
+            return;
+        }
+        self.phase = if self.awaiting_login && self.phase == Phase::Expired {
+            Phase::Expired
+        } else if self.awaiting_login {
+            Phase::Login
+        } else if self.signed {
+            Phase::Ready
+        } else {
+            Phase::Unknown
+        };
+    }
+    fn logged_in(&mut self) {
+        self.awaiting_login = false;
+        self.login_route = false;
+        self.signed = true;
+        self.warning = None;
+        self.phase = Phase::Ready;
+    }
+    fn count(&mut self, n: u32) {
+        if !self.awaiting_login {
+            self.unread = Some(n);
+            self.activity = n > 0;
+        }
+    }
+    fn enqueue(&mut self, notice: Notice) {
+        if self.awaiting_login || !self.allow_notifications || self.decisions[0] != Some(true) {
+            return;
+        }
+        if !self.shown {
+            self.activity = true;
+        }
+        if !notice.tag.is_empty() {
+            self.notices.retain(|other| other.tag != notice.tag);
+        }
+        if self.notices.len() >= 12 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(notice);
     }
     pub fn start(&mut self, ctx: &Context, url: &str, trusted: &str, clear: bool, restore: bool) {
         self.stop(Phase::Unavailable);
@@ -369,7 +499,9 @@ impl Express {
                     return;
                 }
                 "closed" => self.detach_closed = true,
+                "document" => self.new_document(),
                 "terminated" => {
+                    self.new_document();
                     self.phase=Phase::Failed;
                     self.next_retry=Some(Instant::now()+std::time::Duration::from_secs(5));
                 }
@@ -380,52 +512,51 @@ impl Express {
                 "blocked" => self.phase = Phase::Blocked,
                 "mf:visible" => self.site_visible = Some(true),
                 "mf:hidden" => self.site_visible = Some(false),
-                "mf:login" => {
-                    self.signed = true;
-                    self.phase = Phase::Ready;
-                }
-                "mf:logout" => {
-                    self.phase = if self.signed {
-                        Phase::Expired
-                    } else {
-                        Phase::Login
+                "mf:login" => self.logged_in(),
+                "mf:logout" | "mf:login-required" => self.require_login(s == "mf:logout"),
+                code if code.starts_with("access:") => {
+                    let cause = match code {
+                        "access:client" => AccessProblem::Client,
+                        "access:403" => AccessProblem::Denied,
+                        "access:407" => AccessProblem::Proxy,
+                        "access:401" => AccessProblem::SignIn,
+                        _ => AccessProblem::Certificate,
                     };
-                    self.signed = false;
+                    self.stop(Phase::Access(cause));
+                    ctx.request_repaint();
+                    return;
                 }
                 _ => {
                     if let Some(url) = s.strip_prefix("loaded:") {
-                        self.next_retry=None;
-                        self.loaded = true;
-                        self.login_route = is_login_path(url);
-                        self.phase = if self.login_route {
-                            Phase::Login
-                        } else if self.signed {
-                            Phase::Ready
-                        } else {
-                            Phase::Unknown
-                        };
+                        self.page_loaded(url);
                     }
                     if let Some(n) = s
                         .strip_prefix("mf:unread:")
                         .and_then(|v| v.parse::<u32>().ok())
                     {
-                        self.unread = Some(n);
-                        self.activity = n > 0;
+                        self.count(n);
                     }
                     if let Some(i) = s
                         .strip_prefix("ask:")
                         .and_then(|v| v.parse::<usize>().ok())
                         .filter(|v| *v < 5)
                     {
-                        self.pending_permission = Some(i);
+                        self.queue_permission(i);
                     }
-                    if let Some(json) = s.strip_prefix("notice:")
+                    if let Some(id) = s.strip_prefix("mf:close:")
+                        && !id.is_empty() && id.len() <= 128
+                    {
+                        self.notices.retain(|n| n.id != id);
+                        if self.closed_notices.len() >= 256 { self.closed_notices.pop_front(); }
+                        self.closed_notices.push_back(id.to_owned());
+                    }
+                    if !self.awaiting_login && let Some(json) = s.strip_prefix("notice:")
                         && self.decisions[0] == Some(true)
                         && let Ok(mut n) = serde_json::from_str::<Notice>(json)
                     {
                         n.owner = std::rc::Rc::downgrade(&v);
                         self.received += 1;
-                        self.notices.push_back(n);
+                        self.enqueue(n);
                     }
                 }
             }
@@ -471,3 +602,84 @@ pub const HOME: &str = "https://corp.express/";
 pub const LAB: &str = HOME;
 #[cfg(any(test, feature = "lab"))]
 pub const LAB: &str = "http://127.0.0.1:18073/";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn macos_queued_permissions_and_page_reload() {
+        let mut web = Express::default();
+        for index in [0, 1, 0, 2, 1, 8] {
+            web.queue_permission(index);
+        }
+        assert_eq!(web.permission(), Some(0));
+        assert_eq!(web.pending_permissions, [0, 1, 2]);
+        web.notices.push_back(Notice::default());
+        let revision = web.revision;
+        web.new_document();
+        assert_ne!(web.revision, revision);
+        assert!(web.notices.is_empty() && web.permission().is_none());
+        for choice in [false, true] {
+            web.decisions[0] = Some(choice);
+            web.queue_permission(0);
+            assert!(web.permission().is_none());
+        }
+    }
+    #[test]
+    fn macos_logout_redirect_ignores_late_counts() {
+        for url in [
+            "https://local.invalid/logout",
+            "https://local.invalid/login",
+            "https://local.invalid/sign-in",
+            "https://local.invalid/auth/login",
+            "https://local.invalid/#/login",
+            "https://local.invalid/#/logout?reason=expired",
+            "https://local.invalid/session-expired",
+        ] {
+            let mut web = Express::default();
+            web.logged_in();
+            web.count(7);
+            web.page_loaded("https://local.invalid/chats?next=/logout");
+            assert!(web.signed);
+            web.page_loaded(url);
+            web.count(8);
+            assert_eq!(web.phase, Phase::Expired);
+            assert!(!web.signed && web.unread.is_none());
+            web.logged_in();
+            web.count(2);
+            assert_eq!(web.unread, Some(2));
+        }
+    }
+    #[test]
+    fn late_web_activity_cannot_revive_logged_out_session() {
+        let mut web = Express::default();
+        web.allow_notifications = true;
+        web.decisions[0] = Some(true);
+        web.require_login(false);
+        assert_eq!(web.phase, Phase::Login);
+        for explicit in [false, true] {
+            web.logged_in();
+            web.count(4);
+            assert_eq!(web.unread, Some(4));
+            for i in 0..15 {
+                web.enqueue(Notice { tag: i.to_string(), ..Default::default() });
+            }
+            web.enqueue(Notice { tag: "14".into(), ..Default::default() });
+            assert_eq!(web.notices.len(), 12);
+            assert_eq!(web.notices.iter().filter(|n| n.tag == "14").count(), 1);
+            let revision = web.revision;
+            web.queue_permission(1);
+            web.require_login(explicit);
+            assert!(web.permission().is_none());
+            web.count(8);
+            web.enqueue(Notice::default());
+            assert_eq!(web.phase, Phase::Expired);
+            assert!(web.revision > revision && web.unread.is_none());
+            assert!(!web.activity && web.notices.is_empty());
+        }
+        web.logged_in();
+        web.count(2);
+        web.count(0);
+        assert!(!web.activity && web.unread == Some(0));
+    }
+}

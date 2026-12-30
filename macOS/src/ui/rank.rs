@@ -74,6 +74,41 @@ fn distance(a: &[char], b: &[char]) -> f32 {
 pub(super) fn choices(word: &str, mut list: Vec<String>, ok: impl Fn(&str) -> bool) -> Vec<String> {
     let freq = counts(word.is_ascii());
     let a: Vec<char> = word.to_lowercase().chars().collect();
+    // Hunspell has a time budget. If it returns no suggestions under load,
+    // verify common adjacent-letter transpositions against both dictionaries.
+    if list.is_empty() && (3..=24).contains(&a.len()) {
+        let mut candidate = a.clone();
+        for i in 1..a.len() {
+            if a[i] == a[i - 1] { continue; }
+            candidate.swap(i - 1, i);
+            let text: String = candidate.iter().collect();
+            candidate.swap(i - 1, i);
+            if freq.contains_key(text.as_str()) && ok(&text) {
+                list.push(text);
+            }
+        }
+    }
+    // Bound the fallback to one vowel substitution or a missing double.
+    // Avoid a dictionary scan when Hunspell exhausts its time budget.
+    if list.is_empty() && (4..=20).contains(&a.len()) {
+        let vowels = if word.is_ascii() { "aeiouy" } else { "аеёиоуыэюя" };
+        for (i, &ch) in a.iter().enumerate() {
+            if vowels.contains(ch) {
+                for v in vowels.chars().filter(|v| *v != ch) {
+                    let mut candidate = a.clone();
+                    candidate[i] = v;
+                    let text: String = candidate.into_iter().collect();
+                    if freq.contains_key(text.as_str()) && ok(&text) { list.push(text); }
+                }
+            } else if ch.is_alphabetic() {
+                let mut candidate = a.clone();
+                candidate.insert(i, ch);
+                let text: String = candidate.into_iter().collect();
+                if freq.contains_key(text.as_str()) && ok(&text) { list.push(text); }
+            }
+        }
+        list.sort_by_key(|s| std::cmp::Reverse(freq.get(s.as_str()).copied().unwrap_or(0)));
+    }
     // Hunspell can omit a candidate with two missing doubled consonants.
     // Probe at most 66 local hash keys, then verify matches with the dictionary.
     if word.is_ascii() && (4..=12).contains(&a.len()) {
@@ -122,4 +157,12 @@ pub(super) fn choices(word: &str, mut list: Vec<String>, ok: impl Fn(&str) -> bo
         }
     }
     best
+}
+
+#[test]
+fn empty_suggestions_only_use_verified_edits() {
+    assert_eq!(choices("Превет", vec![], |w| w == "привет"), ["Привет"]);
+    assert_eq!(choices("Mesage", vec![], |w| w == "message"), ["Message"]);
+    assert_eq!(choices("RECIEVE", vec![], |w| w == "receive"), ["RECEIVE"]);
+    assert!(choices("RECIEVE", vec![], |_| false).is_empty());
 }

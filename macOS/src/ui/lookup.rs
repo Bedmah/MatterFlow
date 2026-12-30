@@ -76,7 +76,7 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
             let ch = c
                 .channels
                 .iter()
-                .find(|ch| ch.id == c.current)
+                .find(|ch| Some(&ch.id) == v.scope.as_ref())
                 .map(|ch| ch.title(&c.me.id, &c.users))
                 .unwrap_or_default();
             ui.add(Label::new(small(format!("{} · {ch}", t("В чате", "In chat")))).truncate());
@@ -348,8 +348,8 @@ pub(super) fn results(ui: &mut Ui, s: &mut Controller, l: Lang, m: &mut media::M
                     txt_color(),
                     width,
                 );
-                truncated(
-                    ui,
+                nav::preview_line(
+                    ui,m,c,
                     r.left_center() + vec2(49., 10.),
                     &hint,
                     font(12.5),

@@ -76,6 +76,8 @@ type NativeView = *mut std::ffi::c_void;
 use std::ffi::{CString, c_char};
 unsafe extern "C" {
     fn mf_attach(v: NativeView);
+    fn mf_restore_window(v: NativeView, saved: *const i32, legacy: *const f32);
+    fn mf_window_frame(v: NativeView, out: *mut i32) -> bool;
     fn mf_waker(wake: extern "C" fn());
     fn mf_can_autorun() -> bool;
     fn mf_poll() -> i32;
@@ -249,6 +251,14 @@ struct Options {
     native_rect: Option<[i32; 4]>,
     maximized: bool,
 }
+impl Options {
+    fn legacy_geometry(&self) -> [f32; 4] {
+        let scale = self.services.interface_zoom.clamp(60, 200) as f32 / 100.;
+        let [x, y] = self.position.unwrap_or([f32::NAN; 2]);
+        let [w, h] = self.size.unwrap_or_default();
+        [x * scale, y * scale, w.clamp(0., 12000.) * scale, h.clamp(0., 12000.) * scale]
+    }
+}
 fn path() -> Option<PathBuf> {
     Some(matterflow::updates::local().ok()?.join("window.json"))
 }
@@ -295,7 +305,7 @@ fn read_options(path: &std::path::Path) -> std::io::Result<(Options, bool)> {
         }
         Err(e) => return Err(e),
     };
-    let backup = path.with_extension("before-0.0.4.json");
+    let backup = path.with_extension("before-0.0.5.json");
     if let Ok(opts) = decode_options(&data) {
         if !backup.exists() {
             preserve(path, &backup, &data)?;
@@ -720,28 +730,19 @@ impl Desktop {
         dock: &mut Services,
         updates: &mut upgrade::Manager,
     ) {
-        if !self.ready {
+        let restoring = !self.ready;
+        if restoring {
             if self.enabled {
                 *light = self.opts.light;
                 lang.0 = self.opts.en;
-                if let Some([w, h]) = self.opts.size {
-                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(
-                        w.clamp(700., 5000.),
-                        h.clamp(510., 3000.),
-                    )))
+                if !self.hwnd.is_null() {
+                    let saved = self.opts.native_rect.as_ref()
+                        .map_or(std::ptr::null(), |r| r.as_ptr());
+                    let legacy = self.opts.legacy_geometry();
+                    unsafe { mf_restore_window(self.hwnd, saved, legacy.as_ptr()) };
                 }
                 if self.opts.maximized {
                     ctx.send_viewport_cmd(ViewportCommand::Maximized(true))
-                }
-                if self.opts.native_rect.is_none()
-                    && let Some([x, y]) = self.opts.position
-                    && let Some(screen) = ctx.input(|i| i.viewport().monitor_size)
-                    && x >= 0.
-                    && y >= 0.
-                    && x < screen.x - 90.
-                    && y < screen.y - 60.
-                {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(x, y)))
                 }
             }
             self.ready = true;
@@ -756,10 +757,16 @@ impl Desktop {
         };
         self.queue.retain(|t| !revoked(t));
         self.dismiss_if(revoked);
-        if !self.hidden && v.minimized != Some(true) && !self.hwnd.is_null() {
+        if !restoring && !self.hidden && v.minimized != Some(true) && !self.hwnd.is_null() {
             self.opts.maximized = v.maximized == Some(true);
         }
-        if !self.hidden && v.minimized != Some(true) && v.maximized != Some(true) {
+        if !restoring && !self.hidden && v.minimized != Some(true) && v.maximized != Some(true) {
+            let mut frame = [0; 4];
+            if !self.hwnd.is_null() && unsafe { mf_window_frame(self.hwnd, frame.as_mut_ptr()) } {
+                self.opts.native_rect = Some(frame);
+            }
+            // Keep the old fields for a downgrade, but never restore from
+            // them again once we have measured a native frame.
             if let Some(r) = v.inner_rect {
                 self.opts.size = Some([r.width(), r.height()])
             }
@@ -775,6 +782,7 @@ impl Desktop {
             !dock.notify(*p)
                 || dock.controller(s, *p).is_none_or(|v| {
                     v.paused
+                        || dock.cfg.signals.thread_quiet(&v.chat.dm_scope, &a.root)
                         || v.serial_session != *rev
                         || v.api.is_none()
                         || v.chat.retired_alerts.iter().any(|(channel, post)| {
@@ -906,8 +914,8 @@ impl Desktop {
                 )
             } else {
                 t(
-                    "Проверьте настройки и резервную копию window.before-0.0.4.json в Application Support/MatterFlow.",
-                    "Check settings and window.before-0.0.4.json in Application Support/MatterFlow.",
+                    "Проверьте настройки и резервную копию window.before-0.0.5.json в Application Support/MatterFlow.",
+                    "Check settings and window.before-0.0.5.json in Application Support/MatterFlow.",
                 )
             };
             Window::new(t("Настройки MatterFlow", "MatterFlow settings"))
@@ -1002,7 +1010,7 @@ impl Desktop {
             n if n <= -100 => self.switch = dock.cfg.order.get((-100 - n) as usize).copied(),
             -5 => {
                 dock.welcome = true;
-                dock.setup_url = None;
+                dock.setup_web = false;
             }
             _ => {}
         }
@@ -1150,6 +1158,7 @@ impl Desktop {
             if let Some(v) = dock.controller_mut(s, p) {
                 let rules = &v.chat.signals;
                 for (_, id, mut payload) in v.chat.extra.alerts.drain(..) {
+                    if rules.thread_quiet(&v.chat.dm_scope, &payload.root) { continue; }
                     let local = rules.get(&v.chat.dm_scope, &payload.channel);
                     let delivery = rules.delivery(
                         payload.event,
@@ -1176,6 +1185,13 @@ impl Desktop {
             let Some(w) = dock.webs.get_mut(p) else {
                 continue;
             };
+            if !w.closed_notices.is_empty() {
+                let cancelled = |t: &Target| matches!(t, Target::Web(k, revision, n)
+                    if k == p && *revision == w.revision && w.closed_notices.contains(&n.id));
+                self.queue.retain(|t| !cancelled(t));
+                self.dismiss_if(cancelled);
+                w.closed_notices.clear();
+            }
             for n in w.notices.drain(..) {
                 if quiet || scheduled || level >= 3 || !w.allow_notifications {
                     continue;
@@ -1206,6 +1222,7 @@ impl Desktop {
                     Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
                         v.serial_session == *rev
                             && dock.notify(*p)
+                            && !v.chat.signals.thread_quiet(&v.chat.dm_scope, &a.root)
                             && v.chat.signals.delivery(
                                 a.event,
                                 a.explicit,
@@ -1213,11 +1230,7 @@ impl Desktop {
                                 scheduled,
                                 alerts::now(),
                             ) > 0
-                            && (v.chat.signals.active
-                                || !v.foreground
-                                || v.chat.current != a.channel
-                                || v.chat.parked_chat
-                                || a.reply)
+                            && !v.open_chat_suppresses(&a.channel, if a.reply { &a.root } else { "" })
                             && v.chat
                                 .extra
                                 .presence
@@ -1594,7 +1607,7 @@ impl Prefs {
             .unwrap_or(if self.private { 2 } else { 0 })
             .min(3);
         if locked {
-            level.max(self.locked_mode.min(3))
+            level.max(self.locked_mode.clamp(2, 3))
         } else {
             level
         }
@@ -1854,15 +1867,15 @@ impl Desktop {
         ];
         if privacy {
             kit::section(ui, t("На заблокированном экране", "On the lock screen"));
-            for (i, label) in labels.iter().enumerate().skip(level as usize) {
+            for (i, label) in labels.iter().enumerate().skip(level.max(2) as usize) {
                 let locked = cfg.level(true);
                 if kit::choice(ui, locked == i as u8, label).clicked() {
                     cfg.locked_mode = i as u8
                 }
             }
             ui.label(small(t(
-                "Показ на экране блокировки также зависит от параметров macOS.",
-                "macOS also controls lock-screen visibility.",
+                "При блокировке MatterFlow скрывает имя, текст и фото. Показ уведомлений зависит от настроек macOS.",
+                "MatterFlow hides names, text and photos when locked. macOS controls notification visibility.",
             )));
         } else {
             let current = labels[level.min(3) as usize];
@@ -1999,7 +2012,7 @@ mod notification_tests {
         let mut settings = Options::default().migrate();
         settings.quiet = true;
         settings.services.mm_notify = false;
-        settings.services.setup_stamp = "mac-0.0.3".into();
+        settings.services.setup_stamp = "mac-0.0.4".into();
         settings
             .folders
             .entry("fixture".into())
@@ -2015,11 +2028,27 @@ mod notification_tests {
         let (second, warning) = read_options(&path).unwrap();
         assert!(warning && second.quiet && !second.services.mm_notify);
         assert_eq!(
-            std::fs::read(path.with_extension("before-0.0.4.json")).unwrap(),
+            std::fs::read(path.with_extension("before-0.0.5.json")).unwrap(),
             data
         );
         assert_eq!(std::fs::read(path).unwrap(), b"{");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+    #[test]
+    fn macos_saved_window_survives_zoom_changes() {
+        let mut opts = Options::default();
+        opts.services.interface_zoom = 200;
+        opts.position = Some([40., 20.]);
+        opts.size = Some([520., 355.]);
+        assert_eq!(opts.legacy_geometry(), [80., 40., 1040., 710.]);
+        opts.native_rect = Some([-1200, 40, 1040, 742]);
+        for zoom in [60, 100, 150, 200] {
+            opts.services.interface_zoom = zoom;
+            let data = serde_json::to_vec(&opts).unwrap();
+            let saved = decode_options(&data).unwrap();
+            assert_eq!(saved.native_rect, opts.native_rect);
+            assert_eq!(saved.services.interface_zoom, zoom);
+        }
     }
     #[test]
     fn preserves_legacy_names_and_privacy() {
@@ -2166,6 +2195,7 @@ mod notification_tests {
             1,
             "post".into(),
             crate::controller::Alert {
+                root: String::new(),
                 event: 0,
                 explicit: false,
                 audible: true,
@@ -2180,6 +2210,11 @@ mod notification_tests {
         );
         let mut cfg = Prefs::default();
         cfg.preview_mode = Some(0);
+        for saved in [0, 1, 2, 3] {
+            cfg.locked_mode = saved;
+            assert_eq!(cfg.level(true), saved.max(2));
+            assert_eq!(cfg.locked_mode, saved);
+        }
         cfg.locked_mode = 2;
         let render = |level, visible| {
             matterflow::model::with_name_rules((1, true, visible), Default::default(), || {

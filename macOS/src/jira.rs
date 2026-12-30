@@ -179,10 +179,19 @@ pub struct Person {
     pub login: String,
     pub display: String,
 }
+// Only explicit account logins are eligible. Never infer them from
+// displayName, email, an opaque accountId or the Jira user key.
+fn user_login(v: &Value) -> String {
+    let name = text(&v["name"]);
+    if name.is_empty() { text(&v["username"]) } else { name }
+}
+fn empty_picker(v: &Value) -> bool {
+    v.is_null() || v.as_array().is_some_and(Vec::is_empty)
+}
 impl Person {
     fn read(v: &Value) -> Self {
         Self {
-            login: text(&v["name"]),
+            login: user_login(v),
             display: text(&v["displayName"]),
         }
     }
@@ -218,6 +227,8 @@ fn fields(v: &Value) -> R<Vec<Field>> {
         .map(|f| {
             let s = &f["schema"];
             let kind = match s["type"].as_str() {
+                _ if s["custom"] == "com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker" => "array<user>".into(),
+                _ if s["custom"] == "com.atlassian.jira.plugin.system.customfieldtypes:userpicker" => "user".into(),
                 Some("array") => format!("array<{}>", s["items"].as_str().unwrap_or("?")),
                 Some(t) => t.into(),
                 None => "?".into(),
@@ -299,11 +310,16 @@ fn resolve<'a>(key: &str, f: &Value, c: &'a Config, fs: &'a [Field]) -> (Option<
         return (None, Match::Off);
     }
     let id = if field.is_empty() {
-        let mut found = candidates(fs).filter(|x| f.get(&x.id).is_some());
-        let Some(id) = found.next() else {
+        // Project contexts may return null for all other "User" fields.
+        let mut present = candidates(fs).filter(|x| f.get(&x.id).is_some()).peekable();
+        if present.peek().is_none() {
             return (None, Match::Missing);
+        }
+        let mut filled = present.filter(|x| !empty_picker(&f[&x.id]));
+        let Some(id) = filled.next() else {
+            return (chosen(c, fs), Match::Empty);
         };
-        if found.next().is_some() {
+        if filled.next().is_some() {
             return (None, Match::Ambiguous);
         }
         id.id.as_str()
@@ -321,7 +337,7 @@ fn resolve<'a>(key: &str, f: &Value, c: &'a Config, fs: &'a [Field]) -> (Option<
         return (None, Match::Invalid);
     }
     let user = |u: &Value| {
-        login_ok(&text(&u["name"]))
+        login_ok(&user_login(u))
             && (typed.is_some_and(|x| x.kind == "user" || x.kind == "array<user>")
                 || u["displayName"].is_string()
                 || u["self"].as_str().is_some_and(|s| s.contains("/user?")))
@@ -331,7 +347,7 @@ fn resolve<'a>(key: &str, f: &Value, c: &'a Config, fs: &'a [Field]) -> (Option<
         .map_or_else(|| user(val), |v| v.iter().all(user))
     {
         (Some(id), Match::Found)
-    } else if typed.is_some_and(|x| x.kind == "array<user>")
+    } else if typed.is_some_and(|x| x.kind == "array<user>" || x.kind == "user")
         && val.as_array().is_some_and(|v| v.iter().any(user))
     {
         (Some(id), Match::Invalid)
@@ -1203,6 +1219,38 @@ mod tests {
                 .is_some_and(|v| v.matches(&c) && v.pat == sec.pat)
         );
         assert!(vault::read::<Secret>(&key).unwrap().is_none());
+    }
+    #[test]
+    fn beta25_user_with_empty_sibling_field() {
+        let fs=fields(&json!([
+                {"id":"customfield_2","name":"User","schema":{"type":"user"}},
+                {"id":"customfield_3","name":"User","schema":{"type":"any","custom":"com.atlassian.jira.plugin.system.customfieldtypes:multiuserpicker"}}
+            ])).unwrap();
+        let mut cfg = Config::default();
+        let mut row = json!({"key":"QA-10","fields":{"reporter":{"name":"owner"},"customfield_2":null,
+                "customfield_3":[{"username":"Tester"},{"name":"helper"},{"name":"tester"}]}});
+        let (field, status) = resolve("QA-10", &row["fields"], &cfg, &fs);
+        assert!(status == Match::Found);
+        let mut board = Board::default();
+        board.items.push(Issue::parse(&row, field).unwrap());
+        board.reindex(&cfg);
+        for id in ["owner", "helper", "tester"] {
+            assert_eq!(board.index[id], [0]);
+        }
+        cfg.links = LinkMode::Users;
+        board.reindex(&cfg);
+        assert!(!board.index.contains_key("owner"));
+        assert_eq!(board.index["tester"], [0]);
+        row["fields"]["customfield_2"] = json!({"name":"other"});
+        assert!(resolve("QA-10", &row["fields"], &cfg, &fs).1 == Match::Ambiguous);
+        cfg.projects.insert("QA".into(), "customfield_3".into());
+        assert_eq!(
+            resolve("QA-10", &row["fields"], &cfg, &fs).0,
+            Some("customfield_3")
+        );
+        assert!(
+            user_login(&json!({"key":"other","displayName":"other","accountId":"other"})).is_empty()
+        );
     }
     #[test]
     fn jira_source_modes_cover_reporter_users_custom_and_empty() {

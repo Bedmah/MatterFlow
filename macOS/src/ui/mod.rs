@@ -4,13 +4,14 @@ macro_rules! desktop_text {
 thread_local! {static IS_LIGHT:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 use crate::controller::{Controller, Delivery, Panel};
 use eframe::egui::{self, *};
-use matterflow::{api::Error, model::*, timeline::LIMIT};
+use matterflow::{api::Error, model::*};
 use std::time::Duration;
 mod spell;
 mod auth;
 mod icons;
 mod inbox;
 mod kit;
+mod ktalk;
 #[cfg_attr(target_os="macos",path="mac/protocol.rs")]
 pub mod protocol;
 mod settings;
@@ -39,6 +40,8 @@ mod editor;
 #[cfg_attr(target_os="macos",path="mac/express.rs")]
 pub mod express;
 mod feed;
+mod split;
+mod peek;
 mod forward;
 mod invite;
 mod lookup;
@@ -177,6 +180,26 @@ impl Lang {
             Error::Protocol => t(
                 "Неожиданный ответ. Проверьте адрес Mattermost.",
                 "Unexpected response. Check your Mattermost URL.",
+            ),
+            Error::LoginSso => t(
+                "Сервер отклонил вход по паролю. Проверьте данные или используйте вход через SSO, если он предусмотрен.",
+                "Password sign-in was rejected. Check your credentials or use SSO if available.",
+            ),
+            Error::LoginLocked => t(
+                "Слишком много попыток входа. Подождите или обратитесь к администратору.",
+                "Too many sign-in attempts. Wait or contact your administrator.",
+            ),
+            Error::ClientCertificate => t(
+                "Сервер требует клиентский сертификат. Уточните способ входа у администратора.",
+                "A client certificate is required. Ask your administrator how to sign in.",
+            ),
+            Error::AccountInactive => t(
+                "Учётная запись неактивна или не подтверждена. Обратитесь к администратору.",
+                "Account inactive or unverified. Contact your administrator.",
+            ),
+            Error::ProxyAuth => t(
+                "Прокси требует входа. Проверьте настройки прокси macOS или обратитесь к администратору.",
+                "Proxy sign-in required. Check macOS proxy settings or contact your administrator.",
             ),
             Error::Login => t(
                 "Проверьте логин, пароль и разрешённый способ входа.",
@@ -409,6 +432,8 @@ pub struct App {
     viewer: Option<viewer::Viewer>,
     logo: TextureHandle,
     brand: Option<TextureHandle>,
+    side_layout: feed::LayoutCache,
+    side_pending: Option<(u64,feed::Action)>,
     layout: feed::LayoutCache,
     thread_layout: feed::LayoutCache,
     nav: nav::State,
@@ -458,6 +483,8 @@ impl App {
             lang: Lang(false),
             logo,
             brand: ctx.data(|d| d.get_temp::<TextureHandle>(Id::new("mm_brand"))),
+            side_layout: Default::default(),
+            side_pending: None,
             layout: Default::default(),
             thread_layout: Default::default(),
             nav: Default::default(),

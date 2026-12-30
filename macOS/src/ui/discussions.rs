@@ -21,7 +21,7 @@ impl App {
                         sub.request_repaint_of(ViewportId::ROOT);
                         return;
                     }
-                    if self.state.chat.desk.queue_view.is_none()
+                    if self.state.chat.extra.meeting.is_none() && self.state.chat.desk.queue_view.is_none()
                         && self.state.chat.desk.dialog.is_none()
                         && !self.state.chat.extra.thread_picker
                         && !self.uploads.editing()
@@ -39,6 +39,7 @@ impl App {
                     CentralPanel::default()
                         .frame(Frame::NONE.fill(bg_color()))
                         .show(sub, |ui| self.thread_content(ui, false));
+                    ktalk::dialog(sub,&mut self.state,self.lang,true);
                     self.uploads.dialog(sub, &mut self.state, self.lang);
                     self.scheduled_dialogs(sub, true);
                     if opening && self.state.chat.extra.picker.is_some() {
@@ -89,48 +90,62 @@ impl App {
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
-        let following = s.chat.extra.tracked.iter().any(|v| v.id == id)
+        let quiet = self.dock.cfg.signals.thread_quiet(&s.chat.dm_scope, &id);
+        let mut toggle_quiet = false;
+        let can_follow = !s.running("command");
+        let following = s.chat.extra.topic(&id).is_some()
             || s.chat
                 .results
                 .iter()
                 .any(|p| p.id == id && p.is_following == Some(true));
-        let name = s
-            .chat
-            .active()
+        let name = s.chat.results.iter().find(|p|p.id==id)
+            .and_then(|root|s.chat.channels.iter().find(|ch|ch.id==root.channel_id))
+            .or_else(||s.chat.active())
             .map(|ch| ch.title(&s.chat.me.id, &s.chat.users))
             .unwrap_or_default();
         let mut jump = false;
         let mut close = false;
         let mut follow = false;
+        // A detached discussion can be as short as 410 points.
+        let short_search = s.chat.thread_ui.search && ui.available_height() < 444.;
         Frame::NONE
             .fill(surface_color())
-            .inner_margin(7)
+            .inner_margin(if short_search { 4 } else { 7 })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = vec2(2., 2.);
                 ui.horizontal(|ui| {
-                    let w = (ui.available_width() - if s.chat.extra.crt { 158. } else { 127. })
-                        .max(72.);
-                    let (r, b) = ui.allocate_exact_size(vec2(w, 51.), Sense::click());
+                    let can_meet=s.meeting_target(true).is_some();
+                    let w = (ui.available_width() - if s.chat.extra.crt { 158. } else { 127. } - if can_meet {31.} else {0.})
+                        .max(12.);
+                    let h = if short_search { 29. } else { 51. };
+                    let (r, b) = ui.allocate_exact_size(vec2(w, h), Sense::click());
                     truncated(
                         ui,
-                        r.min + vec2(6., 11.),
-                        t("Обсуждение", "Thread"),
+                        r.min + vec2(6., if short_search { h * 0.5 } else { 11. }),
+                        if short_search && !name.is_empty() { &name } else { t("Обсуждение", "Thread") },
                         semibold(16.),
                         txt_color(),
                         w - 8.,
                     );
-                    truncated(
-                        ui,
-                        r.min + vec2(6., 31.),
-                        &name,
-                        font(13.),
-                        dim_color(),
-                        w - 8.,
-                    );
+                    if !short_search {
+                        truncated(
+                            ui,
+                            r.min + vec2(6., 31.),
+                            &name,
+                            font(13.),
+                            dim_color(),
+                            w - 8.,
+                        );
+                    }
                     jump = b
                         .on_hover_text(t("К исходному сообщению", "Go to original"))
                         .clicked();
+                    if can_meet {
+                        let b=tool(ui,"ktalk",t("Встреча в Толке · Обсуждение","Kontur Talk meeting in thread"),29.);
+                        qa_rect(ui,s,"qa_ktalk_thread",b.rect);
+                        if b.clicked(){s.ask_meeting(true);}
+                    }
                     let q = tool(
                         ui,
                         "search",
@@ -149,17 +164,24 @@ impl App {
                         u.focus = u.search;
                     }
                     if s.chat.extra.crt {
-                        follow = tool(
-                            ui,
-                            if following { "bell" } else { "bell-off" },
-                            if following {
-                                t("Отписаться", "Unfollow")
-                            } else {
-                                t("Подписаться", "Follow")
-                            },
-                            29.,
-                        )
-                        .clicked();
+                        let bell = tool(ui, if quiet || !following { "bell-off" } else { "bell" },
+                            if quiet { t("Обсуждение заглушено на этом устройстве", "Muted on this device") }
+                            else { t("Уведомления обсуждения", "Thread notifications") }, 29.);
+                        Popup::menu(&bell).width(258.).show(|ui| {
+                            if ui.button(if quiet { t("Включить уведомления здесь", "Unmute on this device") }
+                                else { t("Заглушить на этом устройстве", "Mute on this device") }).clicked() {
+                                toggle_quiet = true;
+                                ui.close();
+                            }
+                            ui.label(small(t("Баннеры и звук, включая @. Счётчики остаются.", "Banners and sound, including @. Badges stay visible.")));
+                            ui.separator();
+                            if ui.add_enabled(can_follow, Button::new(if following {
+                                t("Отписаться в Mattermost", "Unfollow in Mattermost")
+                            } else { t("Подписаться в Mattermost", "Follow in Mattermost") })).clicked() {
+                                follow = true;
+                                ui.close();
+                            }
+                        });
                     }
                     jump |= tool(
                         ui,
@@ -221,14 +243,20 @@ impl App {
             }
             return;
         }
+        if toggle_quiet {
+            self.dock.cfg.signals.toggle_thread(&s.chat.dm_scope, &id);
+            s.chat.signals.clone_from(&self.dock.cfg.signals);
+        }
         if follow {
             s.command(Command::Follow(id.clone(), !following))
         }
-        self.compose(&ctx, Some(ui), &id);
-        let s = &mut self.state;
         if s.chat.thread_ui.search {
             thread_search(ui, s, l);
         }
+        // Let the composer measure the space left by the actual search controls,
+        // including wrapped messages and the search result counter.
+        self.compose(&ctx, Some(ui), &id);
+        let s = &mut self.state;
         let mut action = None;
         let mut toggle = false;
         let root_jump = s.chat.thread_ui.jump.as_deref() == Some(id.as_str());
@@ -280,8 +308,11 @@ impl App {
                 surface_color()
             };
             let open = if compact {
+                let single_line = room < 106.;
+                let height = if single_line { 28. } else { 48. };
                 let (bounds, b) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+                    ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
+                qa_rect(ui, s, "qa_thread_root", bounds);
                 let r = bounds.shrink2(vec2(8., 1.));
                 ui.painter().rect_filled(
                     r,
@@ -323,15 +354,16 @@ impl App {
                     16.,
                     dim_color(),
                 );
-                let preview = post_snippet(s, p, l, self.dock.cfg.link_cards);
-                truncated(
-                    ui,
-                    at + vec2(0., 19.),
-                    &preview,
-                    font(14.),
-                    txt_color(),
-                    r.width() - 48.,
-                );
+                if !single_line {
+                    let preview = post_snippet(s, p, l, self.dock.cfg.link_cards);
+                    nav::preview_line(ui,&mut self.media,c,
+                        at + vec2(0., 19.),
+                        &preview,
+                        font(14.),
+                        txt_color(),
+                        r.width() - 48.,
+                    );
+                }
                 Popup::context_menu(&b)
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
@@ -416,7 +448,7 @@ impl App {
                         let mut content=|ui:&mut Ui| {
                                 let limit=ui.cursor().top()+cap;
                                 let mut body = feed::detail_body(
-                                    ui,
+                                    ui, &mut self.media,
                                     c,
                                     base,
                                     p,
@@ -631,6 +663,7 @@ impl App {
         let confirm = Id::new(("read-all-topics", &s.chat.dm_scope, &s.chat.team));
         let mut leave = false;
         let mut more = false;
+        let mut mute = None;
         let mut un = None;
         let mut read = None;
         let filter = &mut self.nav.discussion_filter;
@@ -857,8 +890,7 @@ impl App {
                                 } else {
                                     format!("{who} · {snippet}")
                                 };
-                                truncated(
-                                    ui,
+                                nav::preview_line(ui,&mut self.media,c,
                                     pos2(x, y + 20.),
                                     &root,
                                     semibold(13.),
@@ -876,8 +908,7 @@ impl App {
                                 } else {
                                     t("Нет ответов", "No replies").to_owned()
                                 };
-                                truncated(
-                                    ui,
+                                nav::preview_line(ui,&mut self.media,c,
                                     pos2(x, y + 39.),
                                     &line,
                                     font(13.),
@@ -933,7 +964,7 @@ impl App {
                                             .clicked()
                                     {
                                         read =
-                                            Some((v.id.clone(), v.last_reply_at.max(p.create_at)));
+                                            Some((v.id.clone(), v.last_reply_at.max(p.create_at), false));
                                         ui.close()
                                     }
                                     if !unread
@@ -943,7 +974,7 @@ impl App {
                                             .clicked()
                                     {
                                         read =
-                                            Some((v.id.clone(), v.last_reply_at.saturating_sub(1)));
+                                            Some((v.id.clone(), v.last_reply_at, true));
                                         ui.close()
                                     }
                                     let saved = c.extra.pref("flagged_post", &v.id).is_some();
@@ -970,7 +1001,13 @@ impl App {
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button(t("Отписаться", "Unfollow")).clicked() {
+                                    let quiet = c.signals.thread_quiet(&c.dm_scope, &v.id);
+                                    if ui.button(if quiet { t("Включить уведомления здесь", "Unmute on this device") }
+                                        else { t("Заглушить на этом устройстве", "Mute on this device") }).clicked() {
+                                        mute = Some(v.id.clone());
+                                        ui.close()
+                                    }
+                                    if ui.add_enabled(!s.running("command"), Button::new(t("Отписаться в Mattermost", "Unfollow in Mattermost"))).clicked() {
                                         un = Some(v.id.clone());
                                         ui.close()
                                     }
@@ -1005,8 +1042,12 @@ impl App {
             s.jump(id);
             return;
         }
-        if let Some((id, at)) = read {
-            s.read_discussion(id, at)
+        if let Some(id) = mute {
+            self.dock.cfg.signals.toggle_thread(&s.chat.dm_scope, &id);
+            s.chat.signals.clone_from(&self.dock.cfg.signals);
+        }
+        if let Some((id, at, unread)) = read {
+            s.read_discussion(id, at, unread)
         }
         if let Some(id) = un {
             s.command(Command::Follow(id, false))
@@ -1123,23 +1164,18 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                     u.jump = u.selected.clone();
                 }
             }
+            let no_matches = u.hits.is_empty()
+                && (!u.query.trim().is_empty() || !u.author.trim().is_empty());
             if !loading && u.failed {
                 ui.colored_label(
                     bad_color(),
                     t("Не удалось загрузить страницу", "Page loading failed"),
                 );
-            } else if !loading
-                && u.hits.is_empty()
-                && (!u.query.trim().is_empty() || !u.author.trim().is_empty())
-            {
-                ui.label(small(if c.extra.more_thread || u.limited {
-                    t(
-                        "В загруженных сообщениях совпадений нет",
-                        "No matches in loaded messages",
-                    )
-                } else {
-                    t("Совпадений нет", "No matches")
-                }));
+            } else if !loading && no_matches && (c.extra.more_thread || u.limited) {
+                ui.label(small(t(
+                    "В загруженных сообщениях совпадений нет",
+                    "No matches in loaded messages",
+                )));
             }
 
             ui.horizontal(|ui| {
@@ -1173,6 +1209,8 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                         "Достигнут предел истории",
                         "History limit reached",
                     )));
+                } else if no_matches && !u.failed {
+                    ui.label(small(t("Совпадений нет", "No matches")));
                 } else {
                     ui.label(small(t("Вся ветка", "All replies")));
                 }

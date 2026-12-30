@@ -216,7 +216,7 @@ impl Progress {
             self.again
                 .take()
                 .filter(|&t| t > now)
-                .unwrap_or(now + Duration::from_secs(45))
+                .unwrap_or(now + Duration::from_secs(10))
         });
         probe
     }
@@ -387,7 +387,7 @@ pub struct Book {
     opened: String,
     viewed: Option<(String, i64)>,
     reported: Option<(String, i64)>,
-    thread: Option<(String, i64)>,
+    pub(super) thread: Option<(String, i64)>,
     visibility: [HashMap<String, Instant>; 2],
 }
 #[derive(PartialEq, Eq, Debug)]
@@ -869,12 +869,14 @@ impl Controller {
             return;
         };
         let ch = first.channel_id.clone();
-        let current = ch == c.current && !c.parked_chat && !c.extra.context && !c.guard_read;
+        // The main channel can be parked or showing search context while the
+        // independently focused replies viewport is at its real tail.
+        let current = ch == c.current && (thread || !c.parked_chat && !c.extra.context && !c.guard_read);
         let active = focused
             && self.foreground
             && current
             && !self.paused
-            && !c.loading
+            && (thread || !c.loading)
             && c.extra.viewer.is_none()
             && !c.lookup.active
             && matches!(c.panel, Panel::Closed | Panel::Thread(_))
@@ -998,12 +1000,19 @@ impl Controller {
             && ready
             && c.extra.crt
             && let Panel::Thread(id) = &c.panel
+            && !c.thread_ui.fetching_tail && !c.thread_ui.failed && !c.thread_ui.check.blocked()
+            && posts.last().is_some_and(|p| p.root_id == *id && p.channel_id == ch)
+            && c.extra.read_backoff.get(id).is_none_or(|t| *t <= now)
+            && c.extra.topic(id).map_or_else(
+                || posts.iter().any(|p| p.id==*id && p.is_following==Some(true)),
+                |t| t.last_viewed_at <= tail && (t.unread_replies>0 || t.unread_mentions>0 || t.last_reply_at<tail)
+            )
             && b.thread
                 .as_ref()
                 .is_none_or(|(last, at)| last != id || *at < tail)
         {
             b.thread = Some((id.clone(), tail));
-            Some((c.team.clone(), id.clone()))
+            Some(id.clone())
         } else {
             None
         };
@@ -1032,22 +1041,8 @@ impl Controller {
         if view {
             self.mark_read(ready)
         }
-        if let Some((team, id)) = read_thread {
-            let a = api.clone();
-            self.run("readthread", async move {
-                // The read cursor is idempotent. A transient failure must not
-                // leave the thread badge stuck until the next incoming post.
-                let mut result = a.read_thread(&team, &id, tail).await;
-                for delay in [1, 4, 15] {
-                    if !matches!(result,Err(e) if e.uncertain()) {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_secs(delay)).await;
-                    result = a.read_thread(&team, &id, tail).await;
-                }
-                result?;
-                Ok(Reply::Work(WorkReply::ReadAll(team)))
-            });
+        if let Some(id) = read_thread {
+            self.read_discussion(id, tail, false);
         }
         if send {
             let a = api.clone();
@@ -1092,6 +1087,126 @@ mod contract {
             user_id: ident('a'),
             create_at: at,
             ..Default::default()
+        }
+    }
+    #[test]
+    fn beta25_visible_read_queue_and_mention_boundary() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut s = setup();
+        s.isolated = true;
+        s.foreground = true;
+        s.chat.team = ident('t');
+        s.chat.extra.crt = true;
+        s.chat.extra.context = true;
+        s.chat.desk.page = Shelf::Discussion;
+        s.api = Some(Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+        for (root, reply, at) in [('r', 'p', 100), ('s', 'q', 200)] {
+            let mut p = post(reply, at);
+            p.root_id = ident(root);
+            p.user_id = ident('b');
+            p.message = "@test".into();
+            s.chat.results = vec![post(root, 1), p];
+            s.chat.panel = Panel::Thread(ident(root));
+            s.receipts.visibility[1].insert(ident(reply), Instant::now() - Duration::from_secs(2));
+            if root == 'r' {
+                s.visible_posts(true, &[1], true, true, Some(1));
+                assert!(
+                    !s.running("readthread"),
+                    "mere preview is not a subscription"
+                );
+            }
+            s.chat.extra.older_unread.push(
+                serde_json::from_value(serde_json::json!({
+                    "id":ident(root),"last_reply_at":at,"unread_replies":0,"unread_mentions":1
+                }))
+                .unwrap(),
+            );
+            s.chat.extra.unread_threads += 1;
+            s.visible_posts(true, &[1], true, false, Some(1));
+            if root == 'r' {
+                assert!(!s.running("readthread"));
+            }
+            s.visible_posts(true, &[1], true, true, Some(1));
+            assert!(s.running("readthread"));
+        }
+        let start = Instant::now();
+        let mut paths = Vec::new();
+        while s.running("readthread") {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0; 4096];
+                let len = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..len]);
+                let first = req.lines().next().unwrap();
+                assert!(!first.contains("following"));
+                if first.starts_with("PUT ") {
+                    paths.push(first.split_whitespace().nth(1).unwrap().to_string());
+                }
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+            }
+            if let Ok((key, _, reply)) = s.rx.try_recv() {
+                if key == "readthread" {
+                    s.jobs.remove(key);
+                    s.apply(reply.unwrap());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(
+            paths,
+            [
+                format!(
+                    "/api/v4/users/me/teams/{}/threads/{}/read/101",
+                    ident('t'),
+                    ident('r')
+                ),
+                format!(
+                    "/api/v4/users/me/teams/{}/threads/{}/read/201",
+                    ident('t'),
+                    ident('s')
+                )
+            ]
+        );
+        assert_eq!(s.chat.extra.unread_threads, 0);
+        assert_eq!(s.chat.extra.unread_topics().count(), 0);
+    }
+    #[test]
+    fn beta25_unconfirmed_sidebar_only_after_ten_seconds() {
+        let mut s = setup();
+        s.isolated = true;
+        s.foreground = true;
+        s.chat.online = true;
+        s.api = Some(Api::new("http://127.0.0.1:1").unwrap());
+        let ch = s.chat.current.clone();
+        s.chat.members.insert(
+            ch.clone(),
+            Membership {
+                channel_id: ch.clone(),
+                ..Default::default()
+            },
+        );
+        let p = post('p', 100);
+        s.remember_preview(&p);
+        s.chat.current = ident('x');
+        for elapsed in [9, 11] {
+            s.receipts.sidebar.next = None;
+            s.receipts.sidebar.checked.insert(
+                ch.clone(),
+                (p.id.clone(), Instant::now() - Duration::from_secs(elapsed)),
+            );
+            s.sidebar_receipts(&[]);
+            assert!(!s.running("receipt-sidebar"));
+            s.sidebar_receipts(&[0]);
+            assert_eq!(s.running("receipt-sidebar"), elapsed >= 10);
         }
     }
     #[test]

@@ -61,7 +61,7 @@ impl Dict {
             let mut list = std::ptr::null_mut();
             let n = Hunspell_suggest(self.0, &mut list, raw.as_ptr());
             if n <= 0 || list.is_null() {
-                return vec![];
+                return rank::choices(w, Vec::new(), |s| self.ok(s));
             }
             let v = (0..n.min(32))
                 .map(|i| {

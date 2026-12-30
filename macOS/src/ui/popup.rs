@@ -1,5 +1,13 @@
 use super::*;
 use crate::controller::Chat;
+
+fn owns_reaction(chat: &Chat, target: &str, name: &str) -> bool {
+    chat.feed.posts.iter()
+        .chain(chat.extra.cache.get(&chat.split.id).into_iter().flat_map(|t| &t.posts))
+        .chain(&chat.results)
+        .find(|p| p.id == target)
+        .is_some_and(|p| p.reactions().iter().any(|r| r.user_id == chat.me.id && r.emoji_name == name))
+}
 pub(super) fn pin_menu(b: &Response, c: &Chat, name: &str, l: Lang) -> bool {
     let pinned = c.quick.favorite(name);
     let full = !pinned && c.quick.favorites.len() >= 6;
@@ -81,6 +89,7 @@ pub(super) fn paint_emoji(
     } else {
         MediaKey::Named(name.into())
     };
+    let unavailable=m.failed(&key);
     if let Some((id, dims)) = m.texture(ui.ctx(), key) {
         let rect = Rect::from_center_size(at, dims * (size / dims.max_elem().max(1.)));
         let clip = ui
@@ -113,30 +122,13 @@ pub(super) fn paint_emoji(
             ui.painter().add(mesh);
             return;
         }
-        if neutral && symbol.starts_with(':') {
-            mark(ui, at, "message-circle", size, dim_color());
+        // Do not show three arbitrary characters while server emoji load.
+        if symbol.starts_with(':') || !ui.fonts_mut(|f| f.has_glyphs(&font(size * 0.8), symbol.trim_end_matches('\u{fe0f}'))) {
+            let placeholder=if neutral{"message-circle"}else if unavailable{"circle-help"}else{"smile"};
+            mark(ui,at,placeholder,size,dim_color());
             return;
         }
-        let short = if symbol.starts_with(':') {
-            name.chars().take(3).collect::<String>()
-        } else if symbol.chars().count() > 2
-            || !ui
-                .fonts_mut(|f| f.has_glyphs(&font(size * 0.8), symbol.trim_end_matches('\u{fe0f}')))
-        {
-            emojis::get(&symbol)
-                .and_then(|e| e.shortcode())
-                .unwrap_or("…")
-                .chars()
-                .take(3)
-                .collect()
-        } else {
-            String::new()
-        };
-        let (label, scale) = if short.is_empty() {
-            (symbol, 0.8)
-        } else {
-            (short, 0.48)
-        };
+        let (label,scale)=(symbol,0.8);
         ui.painter().text(
             at,
             Align2::CENTER_CENTER,
@@ -341,7 +333,7 @@ impl App {
                             t("Избранные реакции", "Favorite reactions")
                         } else if status {
                             t("Эмодзи статуса", "Status emoji")
-                        } else if target.is_empty() {
+                        } else if target.is_empty() || target.starts_with("draft/") {
                             t("Эмодзи", "Emoji")
                         } else {
                             t("Реакция", "Reaction")
@@ -546,18 +538,7 @@ impl App {
                                             .data_mut(|d| d.insert_temp(Id::new("qa_emoji"), rect));
                                     }
                                     let pinned = s.chat.quick.favorite(name);
-                                    let own = s
-                                        .chat
-                                        .feed
-                                        .posts
-                                        .iter()
-                                        .chain(&s.chat.results)
-                                        .find(|p| p.id == target)
-                                        .is_some_and(|p| {
-                                            p.reactions().iter().any(|r| {
-                                                r.user_id == s.chat.me.id && r.emoji_name == *name
-                                            })
-                                        });
+                                    let own = owns_reaction(&s.chat, &target, name);
                                     if pinned {
                                         mark(
                                             ui,
@@ -626,25 +607,20 @@ impl App {
                         }
                         let id = Id::new(("compose", &s.chat.dm_scope, key));
                         editor::insert(ctx, id, s.chat.drafts.text(key), &format!(":{name}:"));
+                        self.focus = key == s.chat.current;
                         if key.contains(':') {
-                            s.chat.thread_ui.editor_focus = true
-                        } else {
-                            self.focus = true
+                            s.chat.thread_ui.editor_focus = true;
+                        } else if !self.focus && !split::focus_pinned(ctx, s, key)
+                            && s.chat.pinned(key) && !s.chat.split.closing && !s.chat.split.reconnecting
+                        {
+                            s.open(key.to_owned());
+                            self.focus = true;
                         }
+                        // Finish closing the modal before the next keyboard event.
+                        ctx.request_discard("Restore the emoji editor focus");
                     }
                 } else {
-                    let own = s
-                        .chat
-                        .feed
-                        .posts
-                        .iter()
-                        .chain(&s.chat.results)
-                        .find(|p| p.id == target)
-                        .is_some_and(|p| {
-                            p.reactions()
-                                .iter()
-                                .any(|r| r.user_id == s.chat.me.id && r.emoji_name == name)
-                        });
+                    let own = owns_reaction(&s.chat, &target, &name);
                     s.react(target, name, own)
                 }
             }

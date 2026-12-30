@@ -63,6 +63,10 @@ impl Api {
         self.get(&format!("emoji?page={page}&per_page=200&sort=name"))
             .await
     }
+    pub async fn small_picture(&self, file:&str)->Result<Vec<u8>> {
+        let path=format!("files/{}",id(file)?);
+        bytes(self.request(self.http.get(self.url(&path))).await?,3<<20).await
+    }
     pub async fn media(&self, m: &MediaKey) -> Result<Vec<u8>> {
         let path = match m {
             MediaKey::Standard(name) => {
@@ -501,7 +505,7 @@ impl Api {
         Ok(())
     }
     pub async fn thread_page(&self, p: &str, cursor: Option<(&str, i64)>) -> Result<Vec<Post>> {
-        let mut path = format!("posts/{}/thread?perPage=60&direction=up", id(p)?);
+        let mut path = format!("posts/{}/thread?perPage=60&direction=up&collapsedThreads=true", id(p)?);
         if let Some((before, ts)) = cursor {
             path.push_str(&format!("&fromPost={}&fromCreateAt={ts}", id(before)?))
         }
@@ -607,7 +611,7 @@ impl Api {
         Ok(WindowPage{before:posts.first().map(|p|p.id.clone()),after:posts.last().map(|p|p.id.clone()),posts})
     }
     pub async fn thread_since(&self,root:&str,ts:i64,cursor:Option<&str>)->Result<Vec<Post>>{
-        let mut path=format!("posts/{}/thread?perPage=60&direction=down&fromCreateAt={ts}",id(root)?);
+        let mut path=format!("posts/{}/thread?perPage=60&direction=down&fromCreateAt={ts}&collapsedThreads=true",id(root)?);
         if let Some(pid)=cursor{path.push_str("&fromPost=");path.push_str(id(pid)?);}
         let result:PostList=self.get(&path).await?;
         let mut posts:Vec<_>=result.posts.into_values().filter(|p|p.id==root||p.root_id==root).collect();

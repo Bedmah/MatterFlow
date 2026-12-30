@@ -235,10 +235,23 @@ pub struct Account {
     rect: Option<[i32; 4]>,
     max: bool,
 }
+// Labels also appear in window titles and the menu bar. Keep addresses,
+// control characters and bidi overrides out of these surfaces. The tray
+// already escapes ampersands for native menu items.
+fn valid_tab_name(label: &str) -> bool {
+    label.chars().count() <= 64
+        && label.chars().all(|c| c.is_alphanumeric() || " -_()·&#+[],!–—№".contains(c))
+}
 impl Account {
     fn problem(&self, lab:bool, new:bool, l:Lang)->Option<&'static str>{
         if !new && self.name.trim().is_empty(){
             return Some(l.t("Введите название вкладки.","Enter a tab name."));
+        }
+        if !valid_tab_name(self.name.trim()) {
+            return Some(l.t(
+                "Укажите короткое название вкладки без адреса, например «Работа #2».",
+                "Use a short tab name without an address, for example Work #2.",
+            ));
         }
         let url = express::canonical(&self.url,lab);
         if url.is_none() || lab && url.as_deref()!=Some(express::LAB){
@@ -280,7 +293,7 @@ pub struct Services {
     pub(super) mm_settings: Page,
     focus_account: Option<Page>,
     pub(crate) welcome: bool,
-    pub(super) setup_url: Option<String>,
+    pub(super) setup_web: bool,
     pub(super) setup_error: bool,
     pub cfg: Prefs,
     pub webs: HashMap<Page, Express>,
@@ -423,7 +436,7 @@ impl Services {
             page,
             detached,
             welcome,
-            setup_url: None,
+            setup_web: false,
             setup_error: false,
             quit: false,
             mm_started,
@@ -482,6 +495,19 @@ impl Services {
             n+=1;
         }
     }
+    // Never replace another account's endpoint or inherit its SSO allow-list
+    // when the welcome screen is shown after all services were disabled.
+    pub(super) fn welcome_web(&mut self, url: String) -> Option<Page> {
+        if let Some(a) = self.cfg.accounts.iter().find(|a| a.url == url) {
+            return Some(a.id);
+        }
+        // A macOS WebKit store may persist even when this account is disabled.
+        let mut a = Account::fresh(self.lab);
+        a.url = url;
+        a.consent = false;
+        a.enabled = false;
+        self.add(a)
+    }
     pub fn add(&mut self, mut a: Account) -> Option<Page> {
         let url = express::canonical(a.url.trim(), self.lab)?;
         if self.lab && url != express::LAB {
@@ -490,7 +516,7 @@ impl Services {
         express::trusted_origins(&a.trusted)?;
         a.url = url;
         a.name = if a.name.trim().is_empty(){self.next_express_name()}else{a.name.trim().into()};
-        a.consent = a.background;
+        a.consent &= a.background;
         while !matches!(a.id, Page::Instance(1..)) || self.webs.contains_key(&a.id) {
             a.id = Account::fresh(self.lab).id
         }
@@ -505,6 +531,16 @@ impl Services {
         self.cfg.accounts.push(a);
         self.cfg.order.push(p);
         Some(p)
+    }
+    // Only on explicit opt-in, never as a per-frame retry or a way to
+    // restart a disabled profile, a blocked site or a signed-out session.
+    fn resume_background(&mut self, ctx: &Context, p: Page) {
+        if self.cfg.accounts.iter().any(|a| a.id == p && a.enabled && a.background && a.consent)
+            && self.webs.get(&p).is_some_and(|w| !w.active() && w.phase == Phase::Off)
+        {
+            self.open_web(ctx, p, true);
+            ctx.request_repaint();
+        }
     }
     fn open_web(&mut self, ctx: &Context, p: Page, restore: bool) {
         if let Some(a) = self.cfg.accounts.iter().find(|a| a.id == p)
@@ -538,23 +574,25 @@ impl Services {
             return;
         }
         self.welcome = false;
-        self.setup_url = None;
+        self.setup_web = false;
         self.confirm = None;
         self.error = None;
         let old = self.page;
+        let previous_web = if old == Page::Settings { self.return_to } else { old };
         let floating = self.detached.contains(&p);
         if old != p
             && !floating
-            && old.web()
+            && (old.web() || old == Page::Settings && self.return_to.web())
             && p != Page::Settings
-            && self.webs.get(&old).is_some_and(|w|w.phase == Phase::Unknown)
+            && p != previous_web
+            && self.webs.get(&previous_web).is_some_and(|w|w.phase == Phase::Unknown)
             && self
                 .cfg
                 .accounts
                 .iter()
-                .any(|a| a.id == old && a.background && !a.consent)
+                .any(|a| a.id == previous_web && a.background && !a.consent)
         {
-            self.ask_background = Some(old);
+            self.ask_background = Some(previous_web);
         }
         match p {
             Page::Native(i) => {
@@ -599,7 +637,12 @@ impl Services {
             _ => {
                 let Some(web) = self.webs.get(&p) else { return };
                 if !web.active() { self.open_web(ctx, p, false); }
-                if let Some(web) = self.webs.get_mut(&p) { web.focus(); }
+                if let Some(web) = self.webs.get_mut(&p) {
+                    if floating && let Some(host) = web.host() {
+                        express::platform::activate(host);
+                    }
+                    web.focus();
+                }
             }
         }
         if !floating {
@@ -680,15 +723,17 @@ impl Services {
             let p = a.id;
             let Some(w) = self.webs.get_mut(&p) else { continue };
             if !self.initialized
+                && !w.active()
                 && a.enabled
                 && a.auto
                 && (a.background || self.page == p || self.detached.contains(&p))
             {
                 w.start(ctx, &a.url, &a.trusted, false, true)
             }
-            w.allow_notifications = a.notify;
+            w.allow_notifications = a.notify && w.decisions[0] != Some(false);
             w.zoom = a.zoom;
             w.pump(ctx, desktop.hwnd, keys);
+            w.allow_notifications = a.notify && w.decisions[0] != Some(false);
             a.zoom = w.zoom;
             if w.signed && w.phase != Phase::Login {
                 a.enabled = true;
@@ -705,7 +750,11 @@ impl Services {
             {
                 self.ask_background = None
             }
-            if std::mem::take(&mut w.detach_closed) {
+            // Programmatically closing NSWindow on access failure does not
+            // call windowShouldClose. Return the error and retry UI to its tab.
+            if std::mem::take(&mut w.detach_closed)
+                || matches!(w.phase, Phase::Access(_)) && !w.active() && self.detached.contains(&p)
+            {
                 closed.push(p)
             }
             if w.next_retry.is_some_and(|t| t <= Instant::now())
@@ -717,10 +766,12 @@ impl Services {
         }
         self.initialized = true;
         for p in closed {
-            if self.detached.contains(&p) {
-                self.detach(ctx, s, p)
-            } else {
-                self.page = Page::Settings
+            if self.detached.remove(&p) {
+                // A failed detached browser is already stopped. Re-selecting it
+                // would immediately restart it, losing the error and retry UI.
+                self.page=p;
+                if let Some(web)=self.webs.get_mut(&p) {web.focus();}
+                ctx.request_repaint();
             }
         }
         let key = key.or_else(|| shortcut(ctx, keys));
@@ -768,12 +819,18 @@ impl Services {
             let Some(w) = self.webs.get_mut(&p) else { continue };
             let detached = self.detached.contains(&p);
             let show = detached || self.page == p && front;
+            if show && w.resume_visible && !w.active() {
+                w.start(ctx,&a.url,&a.trusted,false,false);
+            }
+            let login=w.keep_login(ctx,show,a.background && a.consent);
             let keep = a.background
                 && (w.signed || a.enabled && a.consent)
+                && (w.signed || w.windows() <= 1)
                 && !matches!(w.phase, Phase::Expired | Phase::Cleared | Phase::Login);
             if w.active()
                 && !show
                 && !keep
+                && !login
                 && self.ask_background != Some(p)
                 && w.phase != Phase::Clearing
                 && !(self.page == Page::Settings && front && w.phase != Phase::Expired)
@@ -782,6 +839,7 @@ impl Services {
                     Phase::Expired | Phase::Offline => w.phase,
                     _ => Phase::Off,
                 });
+                w.resume_visible = self.page == p && w.phase==Phase::Off;
             }
             w.place(
                 desktop.hwnd,
@@ -1488,6 +1546,23 @@ impl App {
             }
             d.select(ctx, s, p)
         }
+        // Native browser controls cover the center panel. Reserve space above
+        // the WebView for failures that happen inside a popup or an SSO frame.
+        let current=d.page;
+        if let Some(w)=d.webs.get(&current) && w.active() && !d.detached.contains(&current)
+            && let Some(problem)=w.warning {
+            TopBottomPanel::top(Id::new(("web-sign-in-warning",current)))
+                .frame(Frame::NONE.fill(surface_color()).inner_margin(9)).show(ctx,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.link(t("Настройки подключения","Connection settings")).clicked(){
+                            d.select(ctx,s,Page::Settings);
+                            d.settings_section=1;d.settings=current;d.details=true;
+                        }
+                        if ui.button(t("Скрыть","Dismiss")).clicked() && let Some(w)=d.webs.get_mut(&current){ w.warning=None; }
+                    });
+                    ui.label(small(problem.hint(lang.0)));
+                });
+        }
         d.apply_visibility(ctx, s, &mut self.desktop);
         match d.page {
             p @ (Page::Mattermost | Page::Native(_)) => self.render_account(ctx, p, false),
@@ -1713,7 +1788,13 @@ impl App {
                     ui.add_space((ui.available_height() * 0.32).max(15.));
                     ui.label(title(d.name(d.page), 28.));
                     ui.label(d.webs[&d.page].phase.label(self.lang.0));
- if !d.webs[&d.page].active()&&ui.button(self.lang.t("Изменить адрес","Change address")).clicked(){d.select(ctx,&mut self.state,Page::Settings);return}
+                    if let Phase::Access(cause)=d.webs[&d.page].phase {
+                        ui.label(small(cause.hint(self.lang.0)));
+                        if ui.add(primary(self.lang.t("Повторить подключение","Reconnect"))).clicked(){d.open_web(ctx,d.page,false);}
+                        if ui.link(self.lang.t("Настройки подключения","Connection settings")).clicked(){d.select(ctx,&mut self.state,Page::Settings);}
+                        return;
+                    }
+ if !d.webs[&d.page].active()&&ui.button(self.lang.t("Настройки подключения","Connection settings")).clicked(){d.select(ctx,&mut self.state,Page::Settings);return}
                     if matches!(
                         d.webs[&d.page].phase,
                         Phase::Blocked | Phase::Failed | Phase::Offline
@@ -1990,6 +2071,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
             } else if tab == 1 {
                 let mut save = false;
                 let mut connect = false;
+                let mut resume_background = false;
                 let mut stop = false;
                 if !d.adding && d.edit.is_none() {
                     d.edit = d
@@ -2024,24 +2106,28 @@ ui.horizontal_wrapped(|ui|{
     });
  }
 });
-ui.separator();
-kit::section(ui,t("Подключение","Connection"));
-if new{ui.label(small(t("У нового подключения свои данные и сеанс.","Each connection has its own data and session.")));}
-else{ui.label(small(t("Для имени и адресов нажмите «Сохранить». Остальные настройки применяются сразу.","Save name and URL changes. Other settings apply immediately.")));}
+if !new {
+    ui.separator();
+    kit::section(ui,t("Подключение","Connection"));
+}
+if !new && let Some(problem)=d.webs.get(&p).and_then(|w|w.warning) {
+    ui.colored_label(bad_color(),problem.hint(language.0));
+    if ui.button(t("Повторить подключение","Reconnect")).clicked(){connect=true;}
+}
+if new{ui.label(small(t("Откроется веб-клиент eXpress. Сервер организации, логин и пароль укажите на странице входа.","Enter your organization’s server and credentials on the eXpress sign-in page.")));}
+else{ui.label(small(t("Для изменения названия или доверенных сайтов нажмите «Сохранить».","Save changes to the name or trusted sites.")));}
 ui.label(small(t("Название вкладки","Tab name")));
  let name=ui.add(TextEdit::singleline(&mut edit.name).id_salt(("web_name",p)).hint_text(if new{t("Автоматически","Automatic")}else{"eXpress"}).char_limit(32).desired_width(f32::INFINITY).margin(8));
  qa_rect(ui,s,"qa_instance_name",name.rect);
- ui.label(small(t("Адрес веб-клиента","Web app URL")));
- ui.add_enabled(!s.isolated,TextEdit::singleline(&mut edit.url).id_salt(("web_address",p)).desired_width(f32::INFINITY).char_limit(2048).margin(8));
  ui.collapsing(t("Доверенные сайты SSO и SmartApps","Trusted SSO and SmartApps sites"),|ui|{
  ui.label(small(t(desktop_text!("Доверие к сертификатам eXpress задают Windows и политика браузера.","Доверие к сертификатам eXpress задают macOS и политика браузера."),desktop_text!("eXpress uses Windows and browser trust.","eXpress uses macOS and browser trust."))));
 ui.label(small(t("Точные HTTPS-адреса через пробел. Добавляйте только проверенные сайты.","Enter trusted HTTPS origins separated by spaces.")));
  ui.add(TextEdit::multiline(&mut edit.trusted).id_salt(("web_trusted",p)).hint_text("https://sso.example.org").desired_width(f32::INFINITY).desired_rows(2).char_limit(2048));});
- if let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p)&&edit.url!=a.url{ui.label(small(t("При смене адреса используется отдельный профиль. Прежние данные сохранятся.","Changing the URL selects a separate profile. Previous data is retained.")));}
+ if !new && !d.lab && edit.url!=express::HOME { ui.label(small(t("Используется ранее настроенный веб-клиент.","Using the previously configured web client."))); }
  let problem=edit.problem(d.lab,new,language);
 if let Some(reason)=problem{ui.colored_label(bad_color(),reason);}
 ui.horizontal_wrapped(|ui|{
-let b=ui.add_enabled(problem.is_none(),primary(if new{t("Добавить","Add")}else{t("Сохранить","Save")}));qa_rect(ui,s,"qa_save_instance",b.rect);save=b.clicked();
+let b=ui.add_enabled(problem.is_none(),primary(if new{t("Добавить и открыть","Add and open")}else{t("Сохранить","Save")}));qa_rect(ui,s,"qa_save_instance",b.rect);save=b.clicked();
 if new&&ui.add(button(t("Отмена","Cancel"))).clicked(){stop=true}
 if !new && ui.link(t("Сбросить поля","Reset fields")).clicked()&&let Some(a)=d.cfg.accounts.iter().find(|a|a.id==p){*edit=a.clone()}
  });
@@ -2050,12 +2136,41 @@ if !new && ui.link(t("Сбросить поля","Reset fields")).clicked()&&let
 kit::section(ui,t("Запуск и фон","Startup and background"));
  kit::toggle(ui,&mut a.auto,t("Запускать с MatterFlow","Start with MatterFlow"));
  let mut consent=a.consent&&a.background;
- if kit::toggle(ui,&mut consent,t("Получать уведомления в фоне","Receive notifications in background")).changed(){a.background=consent;a.consent=consent;if consent&&d.webs.get(&p).is_some_and(|w|w.active()){a.enabled=true}}
+ if kit::toggle(ui,&mut consent,t("Получать уведомления в фоне","Receive notifications in background")).changed(){a.background=consent;a.consent=consent;resume_background=consent && !new;if consent&&d.webs.get(&p).is_some_and(|w|w.active()){a.enabled=true}}
 kit::section(ui,t("Уведомления","Notifications"));
  kit::toggle(ui,&mut a.notify,t(desktop_text!("Уведомления Windows","Уведомления macOS"),desktop_text!("Windows notifications","macOS notifications")));
  if new{return}
  let Some(w)=d.webs.get_mut(&p)else{return};
- if !a.notify||w.decisions[0]==Some(false){ui.colored_label(bad_color(),t("Уведомления отключены","Notifications disabled"));}
+ if a.notify {
+    let hint = if !w.active() {
+        t("Откройте вкладку eXpress, чтобы проверить вход и разрешения.","Open the eXpress tab to check sign-in and permissions.")
+    } else if matches!(w.phase, Phase::Expired | Phase::Login) {
+        t("Завершите вход в eXpress.","Finish signing in to eXpress.")
+    } else if w.loaded && !w.hosted_notifications {
+        t("В этой сессии WebKit уведомления недоступны.","Notifications are unavailable in this WebKit session.")
+    } else if w.permission_error {
+        t("Не удалось проверить разрешения сайта.","Could not verify site permissions.")
+    } else if !w.permission_checked {
+        t("Проверяем разрешения сайта…","Checking site permissions…")
+    } else if w.decisions[0] != Some(true) {
+        if w.decisions[0]==Some(false) {
+            t("Сайту запрещено показывать уведомления.","Site notifications are blocked.")
+        } else {
+            t("Для баннеров нужно разрешение сайта.","Site permission is required for banners.")
+        }
+    } else if !consent {
+        t("Фоновый режим выключен. Для уведомлений держите вкладку открытой.","Background mode is off. Keep the tab open to receive notifications.")
+    } else if !a.auto {
+        t("После запуска MatterFlow один раз откройте эту вкладку.","Open this tab once after starting MatterFlow.")
+    } else {
+        t("Баннеры разрешены и в фоне. Включите их также в самом eXpress.","Background banners are allowed. Enable them in eXpress too.")
+    };
+    ui.label(small(hint));
+    if w.loaded && w.hosted_notifications && w.permission_checked && w.decisions[0]!=Some(true)
+        && w.permission().is_none() && ui.add(button(t("Разрешить уведомления сайта","Allow site notifications"))).clicked() {
+        w.change_permission(0,Some(true));
+    }
+}
  ui.label(small(t("Системный звук","System sound")));
  ui.horizontal_wrapped(|ui|{for(i,label)in [t("Обычный","Default"),t("Сигнал","Chime"),t("Без звука","Silent")].into_iter().enumerate(){ui.selectable_value(&mut a.sound,i,label);}});
  ui.label(small(t("Звуки сайта и звонки настраиваются в eXpress.","Manage call and site audio in eXpress.")));
@@ -2104,6 +2219,7 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
  });
 });
  });
+                    if resume_background && !stop && !connect { d.resume_background(ctx,p); }
                     if save || connect {
                         let mut input = d.edit.clone().unwrap();
                         let url = express::canonical(input.url.trim(), d.lab);
@@ -2374,6 +2490,24 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macos_detached_access_failure_returns_to_tab() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, false);
+        let d = &mut app.dock;
+        let p = Page::Express;
+        d.initialized = true;
+        d.page = Page::Mattermost;
+        d.detached.insert(p);
+        d.webs.get_mut(&p).unwrap().stop(Phase::Access(express::AccessProblem::Certificate));
+        d.update(&ctx, &mut app.state, &mut app.desktop);
+        let _ = ctx.run(Default::default(), |ctx| {
+            d.apply_visibility(ctx, &mut app.state, &mut app.desktop)
+        });
+        assert_eq!(d.page, p);
+        assert!(matches!(d.webs[&p].phase, Phase::Access(_)));
+        assert!(!d.detached.contains(&p) && !d.cfg.floats.contains(&p));
+    }
     #[test]
     fn native_relaunch_retains_geometry_order_and_scoped_reactions() {
         let normalize = matterflow::api::normalize;

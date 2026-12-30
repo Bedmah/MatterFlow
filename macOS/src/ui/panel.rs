@@ -337,11 +337,16 @@ impl App {
                         }
                     }
                 });
-                let r = kit::search(
-                    ui,
-                    &mut s.chat.query,
-                    t("Чаты, люди и сообщения", "Chats, people and posts"),
-                );
+                let hint = t("Чаты, люди и сообщения", "Chats, people and posts");
+                let font = TextStyle::Body.resolve(ui.style());
+                let label = ui.painter().layout_no_wrap(hint.into(), font, dim_color());
+                // Leave room for the search icon, clear button and caret.
+                let hint = if label.size().x + 70. <= ui.available_width() {
+                    hint
+                } else {
+                    t("Поиск", "Search")
+                };
+                let r = kit::search(ui, &mut s.chat.query, hint);
                 if ctx.data_mut(|d| d.remove_temp::<bool>(Id::new("search_focus"))) == Some(true) {
                     r.request_focus()
                 }
@@ -410,6 +415,15 @@ impl App {
             };
             let checking_call = s.running("callstate");
             let busy = s.running("panel") || tracked && s.running("tracked");
+            let retry_members = matches!(panel, Panel::Info) && s.chat.extra.panel_error.is_some();
+            if retry_members && !busy {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(small(t("Не удалось загрузить участников", "Couldn’t load members")));
+                    if ui.button(t("Повторить", "Retry")).clicked() {
+                        s.members(s.chat.extra.members_more);
+                    }
+                });
+            }
             let same_query = s
                 .chat
                 .extra
@@ -994,7 +1008,11 @@ impl App {
                         let info = matches!(panel, Panel::Info);
                         if info && let Some(ch) = c.active() {
                             ui.label(title(ch.title(&c.me.id, &c.users), 17.));
-                            for (label,value) in [
+                            if let Some(link)=chats::channel_url(c,ch,base){
+                                    let b=kit::row(ui,"link",t("Скопировать ссылку на канал","Copy channel link"),"");
+                                    copy_value(b,&link,l);
+                                }
+                                for (label,value) in [
                                 (t("Назначение канала","Channel purpose"),&ch.purpose),
                                 (t("Заголовок канала","Channel header"),&ch.header),
                             ] {
@@ -1259,7 +1277,7 @@ impl App {
                             });
                         }
                         if info
-                            && c.extra.members_more && !busy
+                            && c.extra.members_more && !retry_members && !busy
                             && ui.button(t("Ещё", "More")).clicked()
                         {
                             action = Some(Action::Members)
@@ -1469,7 +1487,7 @@ impl App {
                                         });
                                     }
                                     let b = feed::detail_body(
-                                        ui,
+                                        ui, &mut self.media,
                                         c,
                                         base,
                                         p,
@@ -1623,6 +1641,7 @@ impl App {
         }
     }
     pub(super) fn dialogs(&mut self, ctx: &Context) {
+        ktalk::dialog(ctx,&mut self.state,self.lang,false);
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
         let s = &mut self.state;
@@ -1685,7 +1704,7 @@ impl App {
                 {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::hover());
-                    let clear = feed::quote_card(ui, &s.chat, base, target, lang, r, true).1;
+                    let clear = feed::quote_card(ui,&mut self.media, &s.chat, base, target, lang, r, true).1;
                     (
                         if clear {
                             ""

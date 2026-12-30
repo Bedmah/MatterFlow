@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 mod oauth;
 #[path = "service.rs"]
 mod service;
+#[path = "ktalk.rs"]
+pub mod ktalk;
 
 #[derive(Default)]
 pub struct ChannelRoster {
@@ -51,6 +53,11 @@ pub enum Error {
     Timeout,
     Protocol,
     Login,
+    LoginSso,
+    LoginLocked,
+    ClientCertificate,
+    AccountInactive,
+    ProxyAuth,
     Mfa,
     Expired,
     Unauthorized,
@@ -80,10 +87,20 @@ impl Error {
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
         if e.is_timeout() {
-            Self::Timeout
-        } else {
-            Self::Network
+            return Self::Timeout;
         }
+        // CONNECT fails before reqwest has an HTTP response. hyper-util
+        // exposes this private tunnel error only through its source chain.
+        if e.is_connect() {
+            let mut source = std::error::Error::source(&e);
+            while let Some(cause) = source {
+                if cause.to_string() == "tunnel error: proxy authorization required" {
+                    return Self::ProxyAuth;
+                }
+                source = cause.source();
+            }
+        }
+        Self::Network
     }
 }
 pub fn normalize(address: &str) -> Result<String> {
@@ -267,6 +284,10 @@ async fn decode<T: DeserializeOwned>(r: Response) -> Result<T> {
     let data = bytes(r, 16 * 1024 * 1024).await?;
     serde_json::from_slice(&data).map_err(|_| Error::Protocol)
 }
+fn login_locked(id: &str) -> bool {
+    matches!(id, "api.user.check_user_login_attempts.too_many.app_error"
+        | "api.user.check_user_login_attempts.too_many_ldap.app_error")
+}
 impl Api {
     // Bind old notification actions to this exact account and login.
     pub fn notice_scope(&self, account: &str) -> Option<String> {
@@ -292,7 +313,7 @@ impl Api {
             && base.starts_with("https://")
             && crate::policy::Policy::read().embedded_root
             && tls_root::usable();
-        let mut builder = Client::builder()
+        let mut builder = Client::builder().use_native_tls()
             .retry(reqwest::retry::never())
             .user_agent(concat!("MatterFlow/", env!("MF_VERSION")))
             .redirect(redirect::Policy::none())
@@ -319,10 +340,11 @@ impl Api {
         })
     }
     pub async fn diagnose_tls(&self) -> Option<CertificateIssue> {
-        if self.embedded_root {
-            return *self.tls_report.lock().unwrap();
+        let issue = *self.tls_report.lock().unwrap();
+        if self.embedded_root || issue != Some(CertificateIssue::Untrusted) {
+            return issue;
         }
-        tls_root::diagnose_failure(self.base.clone()).await
+        tls_root::diagnose_failure(self.base.clone()).await.or(issue)
     }
     pub async fn with_system_first<T>(
         mut self,
@@ -334,24 +356,28 @@ impl Api {
         }
         self.system_only = system_only;
         self.connect_failed = Default::default();
+        self.tls_report = Default::default();
         match request(&self).await {
             Ok(t) => Ok((self, t)),
             Err(Error::Network) if self.connect_failed.load(std::sync::atomic::Ordering::Relaxed) => {
+                let issue = *self.tls_report.lock().unwrap();
+                if issue != Some(CertificateIssue::Untrusted) {
+                    return Err((Error::Network, issue));
+                }
                 if system_only {
+                    // TLS-only explanation on direct routes. No HTTP or credentials.
                     return Err((Error::Network, self.diagnose_tls().await));
                 }
-                // Retry only connection establishment. Validation happens on the
-                // real connection, including HTTP CONNECT, before any HTTP data.
-                let candidate = self.change_trust(true).map_err(|_| (Error::Network, None))?;
+                let candidate = self.change_trust(true).map_err(|_| (Error::Network, issue))?;
                 if !candidate.embedded_root {
-                    return Err((Error::Network, None));
+                    return Err((Error::Network, issue));
                 }
                 match request(&candidate).await {
                     Ok(t) => Ok((candidate, t)),
                     Err(e) => Err((e, *candidate.tls_report.lock().unwrap())),
                 }
             }
-            Err(e) => Err((e, None)),
+            Err(e)=>Err((e,None)),
         }
     }
     pub fn system_client(&self) -> Result<Self> {
@@ -386,7 +412,7 @@ impl Api {
     pub(crate) fn url(&self, path: &str) -> String {
         format!("{}/api/v4/{}", self.base, path)
     }
-    pub(crate) fn ready(&self) -> Result<()> {
+    pub fn ready(&self) -> Result<()> {
         if self.base != self.bound_base.as_ref() {
             return Err(Error::Address);
         }
@@ -409,6 +435,7 @@ impl Api {
         if r.status().is_success() {
             return Ok(r);
         }
+        let login = r.url().path().ends_with("/api/v4/users/login");
         if code == 429 {
             let secs = r
                 .headers()
@@ -417,11 +444,21 @@ impl Api {
                 .unwrap_or(30)
                 .clamp(1, 86400);
             *self.cooldown.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs));
+            if login && let Ok(obj) = decode::<Value>(r).await
+                && login_locked(obj["id"].as_str().unwrap_or_default())
+            {
+                return Err(Error::LoginLocked);
+            }
             return Err(Error::Rate(secs));
         }
         let obj = decode::<Value>(r).await.unwrap_or_default();
         let kind = obj["id"].as_str().unwrap_or("");
         Err(match kind {
+            "api.user.login.client_side_cert.certificate.app_error" if login => Error::ClientCertificate,
+            "api.user.login.invalid_credentials_sso" if login => Error::LoginSso,
+            id if login && login_locked(id) => Error::LoginLocked,
+            "api.user.login.inactive.app_error" | "api.user.login.not_verified.app_error"
+                if login => Error::AccountInactive,
             "mfa.validate_token.authenticate.app_error"
             | "api.user.check_user_mfa.bad_code.app_error" => Error::Mfa,
             "api.context.session_expired.app_error" if code == 401 => Error::Expired,
@@ -429,6 +466,7 @@ impl Api {
             _ => match code {
                 401 => Error::Unauthorized,
                 403 => Error::Forbidden,
+                407 => Error::ProxyAuth,
                 404 => Error::Missing,
                 500..=599 => Error::Server(code),
                 _ => Error::Rejected(code),
@@ -447,8 +485,13 @@ impl Api {
             return Err(Error::Address);
         }
         let read_only = request.method() == reqwest::Method::GET;
+        self.connect_failed.store(false, std::sync::atomic::Ordering::Relaxed);
         let response = self.http.execute(request).await.inspect_err(|err| {
-            self.connect_failed.store(read_only && err.is_connect(), std::sync::atomic::Ordering::Relaxed);
+            if !self.embedded_root && err.is_connect() && !err.is_timeout() {
+                *self.tls_report.lock().unwrap() = tls_root::native_issue(err);
+                // Record the TLS cause of a failed login, but never replay a POST.
+                self.connect_failed.store(read_only, std::sync::atomic::Ordering::Relaxed);
+            }
         })?;
         self.check(response).await
     }
@@ -578,7 +621,7 @@ impl Api {
             .request(self.http.post(self.url("users/login")).json(&Credentials {
                 login_id: name,
                 password,
-                token: mfa,
+                token: mfa.trim(),
             }))
             .await
             .map_err(|e| {
@@ -700,7 +743,7 @@ impl Api {
     }
     pub async fn own_membership(&self, channel:&str, user:&str)->Result<Membership>{
         let row:Membership=self.get(&format!("channels/{}/members/{}",id(channel)?,id(user)?)).await?;
-        if row.channel_id!=channel{return Err(Error::Protocol)}
+        if row.channel_id != channel || (!row.user_id.is_empty() && row.user_id != user) { return Err(Error::Protocol) }
         Ok(row)
     }
     pub async fn members(&self, team: &str) -> Result<Vec<Membership>> {

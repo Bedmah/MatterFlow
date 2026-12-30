@@ -18,6 +18,9 @@ fn trust_option(
         ui.set_width(ui.available_width());
         if let Some(issue)=issue {
             let (head,description)=match issue {
+                EmbeddedRoot if available && !value=>(
+                    t("macOS не доверяет корню","Root not trusted by macOS"),
+                    t("Встроенный корень подошёл. Если вы ему доверяете, включите переключатель ниже и повторите вход.","The embedded root verified the chain. If you trust it, turn on the switch below and retry.")),
                 EmbeddedRoot if available=>(
                     t("Не хватает корневого сертификата","Missing root certificate"),
                     t("Сертификат сервера проверен с помощью встроенного корня Минцифры РФ.","The server certificate was verified with the embedded Russian root.")),
@@ -116,34 +119,17 @@ impl App {
                         ui.add_space(10.);
                         ui.label(title("MatterFlow", 28.));
                         let d = &mut self.dock;
-                        if let Some(address) = &mut d.setup_url {
-                            ui.label(small(t(
-                                "Вставьте адрес веб-клиента eXpress вашей организации",
-                                "Paste the web address of your eXpress site",
-                            )));
+                        if d.setup_web {
+                            ui.label(title("eXpress",20.));
+                            ui.add_space(8.);
+                            ui.label(small(t("Сервер организации, логин и пароль укажите на странице входа в eXpress.","Enter your organization’s server and credentials on the eXpress sign-in page.")));
                             ui.add_space(18.);
-                            let edit = ui.add_sized(
-                                [382., 44.],
-                                TextEdit::singleline(address)
-                                    .hint_text(RichText::new("https://chat.example.org").color(dim_color()))
-                                    .margin(11)
-                                    .char_limit(2048),
-                            );
-                            if self.focus {
-                                edit.request_focus();
-                                self.focus = false
-                            }
-                            let accept =
-                                edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            if edit.changed() {
-                                d.setup_error = false
-                            }
                             if d.setup_error {
                                 ui.colored_label(
                                     bad_color(),
                                     t(
-                                        "Проверьте HTTPS-адрес и разрешения организации",
-                                        "Check the HTTPS address and organization policy",
+                                        "Не удалось открыть eXpress. Проверьте разрешения организации",
+                                        "Cannot open eXpress. Check your organization’s policy",
                                     ),
                                 );
                             }
@@ -152,20 +138,12 @@ impl App {
                                     [382., 44.],
                                     primary(t("Подключить eXpress", "Connect eXpress")),
                                 )
-                                .clicked()
-                                || accept
+                                .clicked() || ui.input(|i| i.key_pressed(Key::Enter))
                             {
-                                if let Some(url) = express::canonical(address, d.lab)
+                                if let Some(url) = express::canonical(if d.lab { express::LAB } else { express::HOME }, d.lab)
                                     && (d.lab || matterflow::policy::Policy::read().allows(&url))
                                 {
-                                    let page = if let Some(a) = d.cfg.accounts.first_mut() {
-                                        a.url = url;
-                                        Some(a.id)
-                                    } else {
-                                        let mut a = services::Account::fresh(d.lab);
-                                        a.url = url;
-                                        d.add(a)
-                                    };
+                                    let page = d.welcome_web(url);
                                     if let Some(p) = page {
                                         if self.state.api.is_none() && !self.state.form.saved {
                                             d.cfg.mm = false;
@@ -183,7 +161,7 @@ impl App {
                                 .clicked()
                                 || ui.input(|i| i.key_pressed(Key::Escape))
                             {
-                                d.setup_url = None;
+                                d.setup_web = false;
                                 d.setup_error = false;
                             }
                         } else {
@@ -261,10 +239,7 @@ impl App {
                                 if b.clicked() {
                                     self.focus = true;
                                     if web {
-                                        d.setup_url = Some(d.cfg.accounts.first().map_or_else(
-                                            || express::HOME.into(),
-                                            |a| a.url.clone(),
-                                        ))
+                                        d.setup_web = true
                                     } else {
                                         d.select(ctx, &mut self.state, Page::Mattermost)
                                     }
@@ -289,7 +264,12 @@ impl App {
     fn auth_content(&mut self, ctx: &Context, ui: &mut Ui, l: Lang, login: bool, saved: bool) {
         let t = |a, b| l.t(a, b);
         let bounds = ui.max_rect();
-        let compact = saved && self.state.form.recovery.is_some() && bounds.height() < 590.;
+        let compact = if saved {
+            self.state.form.recovery.is_some() && bounds.height() < 590.
+        } else {
+            bounds.height() < if login { 650. } else { 540. }
+                || self.state.form.certificate.is_some() && bounds.height() < 620.
+        };
         if !compact {
             let logo = place(bounds.left() + 24., bounds.top() + 21., 30., 30.);
             self.logo(ui, logo);
@@ -335,7 +315,7 @@ impl App {
             }
         };
         let top = if compact {
-            (bounds.center().y - 187.).max(bounds.top() + 6.)
+            (bounds.center().y - (h * 0.5 - 40.)).max(bounds.top() + 6.)
         } else {
             (bounds.center().y - h * 0.5).max(bounds.top() + 62.)
         };
@@ -515,11 +495,26 @@ if f.oauth&&site.public_oauth&&!s.isolated{
                 );
                 ui.add_space(8.);
                 let can = !f.address.trim().is_empty();
-                if f.address != before { f.system_only_for = None; f.certificate = None; }
-                let origin = matterflow::api::normalize(&f.address).ok().filter(|v|v.starts_with("https://"));
-                let mut checked = f.system_only_for != origin;
+                let origin = matterflow::api::normalize(&f.address).ok().filter(|v| v.starts_with("https://"));
+                if f.address != before && origin != matterflow::api::normalize(&before).ok() {
+                    f.certificate = None;
+                    if matches!(s.error, Some(Error::Address | Error::Network | Error::Timeout
+                        | Error::ClientCertificate | Error::ProxyAuth | Error::Protocol)) {
+                        s.error = None;
+                    }
+                }
+                // A partially typed port can temporarily change the origin. Only
+                // an explicit toggle should replace the user's trust decision.
+                let enabled = origin.as_ref().is_some_and(|v| !f.system_only_for.contains(v));
+                let mut checked = enabled;
                 trust_option(ui,l,&mut checked,origin.is_some(),f.certificate);
-                f.system_only_for=origin.filter(|_|!checked);
+                if checked != enabled && let Some(server) = origin {
+                    if checked {
+                        f.system_only_for.remove(&server);
+                    } else {
+                        f.system_only_for.insert(server);
+                    }
+                }
                 ui.add_space(5.);
                 let submit = primary(if s.error.is_some(){t("Повторить","Retry")}else{t("Подключить","Connect")});
                 next |= ui

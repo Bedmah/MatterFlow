@@ -57,6 +57,7 @@ const ISSUERS: [(&[u8], &str); 2] = [
 pub(super) fn usable() -> bool {
     use sha2::{Digest, Sha256};
     verified(DER)
+        && SecCertificate::from_der(DER).is_ok()
         && ISSUERS.iter().all(|(bytes, sha)| {
             format!("{:x}", Sha256::digest(bytes)) == *sha
                 && SecCertificate::from_der(bytes).is_ok()
@@ -69,13 +70,20 @@ struct ScopedVerifier {
     inner: Arc<WebPkiServerVerifier>,
     report: Report,
 }
+// URL serialization brackets an IPv6 literal. Both TLS and the resolver
+// require the address itself, without a port or the URL delimiters.
+fn tls_host(url: &Url) -> Option<&str> {
+    let host = url.host_str()?;
+    Some(host.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(host))
+}
+
 impl ScopedVerifier {
     fn new(base: &str, report: Report) -> Result<Self> {
         if !usable() {
             return Err(Error::Address);
         }
         let url = Url::parse(base).map_err(|_| Error::Address)?;
-        let host = ServerName::try_from(url.host_str().ok_or(Error::Address)?.to_owned())
+        let host = ServerName::try_from(tls_host(&url).ok_or(Error::Address)?.to_owned())
             .map_err(|_| Error::Address)?;
         let mut roots = RootCertStore::empty();
         roots.add(DER.into()).map_err(|_| Error::Address)?;
@@ -102,8 +110,47 @@ fn complete_chain<'a>(sent: &[CertificateDer<'a>]) -> Vec<CertificateDer<'a>> {
     }
     chain
 }
-// Only the root is trusted. The bundled issuers are untrusted path-building
-// inputs. Require both WebPKI and macOS to validate the actual TLS peer.
+// OSStatus values from Security/SecBase.h. SecureTransport also reports
+// errSSLBadCert (-9808) for an untrusted, well-formed Russian CA chain.
+// This classification can only trigger a fresh, fully verified handshake.
+fn classify(code: i32) -> Option<CertificateIssue> {
+    use CertificateIssue::*;
+    match code {
+        -25318 | -67612 | -67843 | -9807 | -9808 | -9812 | -9813 => Some(Untrusted),
+        -67602 | -9843 => Some(Name),
+        -67818 | -67819 | -9814 | -9815 => Some(Validity),
+        -67654 | -67820 | -67899 | -9827 => Some(Blocked),
+        _ => None,
+    }
+}
+
+pub(super) fn native_issue(err: &reqwest::Error) -> Option<CertificateIssue> {
+    use std::error::Error as _;
+    let mut cause = err.source();
+    while let Some(e) = cause {
+        if let Some(native) = e.downcast_ref::<native_tls::Error>() {
+            // native-tls hides the OSStatus on macOS and localizes Display.
+            // Read only the numeric field of the typed Security.framework error.
+            // An unknown format must never authorize a fallback.
+            let status = format!("{native:?}");
+            let code = status
+                .strip_prefix("Error { code: ")?
+                .split([',', ' '])
+                .next()?
+                .parse()
+                .ok()?;
+            return classify(code);
+        }
+        if let Some(os) = e.downcast_ref::<security_framework::base::Error>() {
+            return classify(os.code());
+        }
+        cause = e.source();
+    }
+    None
+}
+
+// Recheck the real connection, including system distrust, before adding
+// the single scoped anchor. Issuers are only path-building inputs.
 fn apple_check(
     host: &ServerName<'_>,
     leaf: &CertificateDer<'_>,
@@ -117,18 +164,20 @@ fn apple_check(
         .map_err(|_| Untrusted)?;
     let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, Some(&host.to_str()));
     let mut trust = SecTrust::create_with_certificates(&certs, &[policy]).map_err(|_| Untrusted)?;
+    match trust.evaluate_with_error() {
+        Ok(()) => return Ok(()),
+        Err(e) if matches!(e.code(), -25318 | -67612 | -67843) => {}
+        Err(e) => return Err(classify(e.code() as i32).unwrap_or(Blocked)),
+    }
     trust
         .set_anchor_certificates(&[SecCertificate::from_der(DER).map_err(|_| Untrusted)?])
         .map_err(|_| Untrusted)?;
     trust
         .set_trust_anchor_certificates_only(true)
         .map_err(|_| Untrusted)?;
-    trust.evaluate_with_error().map_err(|e| match e.code() {
-        -67602 => Name,
-        -67818 | -67819 => Validity,
-        -67654 | -67820 => Blocked,
-        _ => Untrusted,
-    })
+    trust
+        .evaluate_with_error()
+        .map_err(|e| classify(e.code() as i32).unwrap_or(Untrusted))
 }
 impl ServerCertVerifier for ScopedVerifier {
     fn verify_server_cert(
@@ -252,7 +301,7 @@ pub(super) async fn diagnose_failure(base: String) -> Option<CertificateIssue> {
         tokio::task::spawn_blocking(move || {
             use std::net::{TcpStream, ToSocketAddrs};
             let u = Url::parse(&base).ok()?;
-            let host = u.host_str()?;
+            let host = tls_host(&u)?;
             let timeout = Duration::from_secs(2);
             let report = Report::default();
             let cfg = config(&base, report.clone()).ok()?;
@@ -281,6 +330,17 @@ pub(super) async fn diagnose_failure(base: String) -> Option<CertificateIssue> {
 mod tests {
     use super::*;
     #[test]
+    fn apple_trust_diagnostics() {
+        use CertificateIssue::*;
+        assert_eq!(classify(-9808), Some(Untrusted));
+        assert_eq!(classify(-67843), Some(Untrusted));
+        assert_eq!(classify(-67602), Some(Name));
+        assert_eq!(classify(-67818), Some(Validity));
+        assert_eq!(classify(-67654), Some(Blocked));
+        assert_eq!(classify(-67820), Some(Blocked));
+        assert_eq!(classify(-9806), None); // TCP closed without a TLS alert
+    }
+    #[test]
     fn trust_anchor_proxy() {
         let url = "https://chat.test:9443/mattermost";
         assert_eq!(route(&Matcher::builder().build(), url), Route::Direct);
@@ -298,6 +358,12 @@ mod tests {
             ),
             Route::SystemOnly
         );
+    }
+    #[test]
+    fn ipv6_scope_uses_the_ip_without_url_brackets() {
+        let v = ScopedVerifier::new("https://[::1]:8443/work", Report::default()).unwrap();
+        assert_eq!(v.host, ServerName::try_from("::1").unwrap());
+        assert_ne!(v.host, ServerName::try_from("::2").unwrap());
     }
     #[test]
     fn trust_anchor_scope() {

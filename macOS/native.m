@@ -602,13 +602,14 @@ uint32_t mf_seq(void) {
         return (uint32_t)NSPasteboard.generalPasteboard.changeCount;
     }
 }
+bool mf_has_text(void) {
+    @autoreleasepool { return [NSPasteboard.generalPasteboard.types containsObject:NSPasteboardTypeString]; }
+}
 int mf_kind(void) {
     @autoreleasepool {
         NSArray *types = NSPasteboard.generalPasteboard.types;
         if ([types containsObject:NSPasteboardTypeFileURL])
             return 1;
-        if ([types containsObject:NSPasteboardTypeString])
-            return 0;
         return ([types containsObject:NSPasteboardTypePNG] || [types containsObject:NSPasteboardTypeTIFF])
                    ? 2
                    : 0;
@@ -620,6 +621,60 @@ bool mf_paste(bool clear) {
     if (clear)
         pasted = 0;
     return match;
+}
+// AppKit frames are in global screen points, independent of both backing
+// scale and egui's transient zoom. Retain the monitor with the most overlap.
+static NSRect fitWindowFrame(NSRect f, NSScreen *fallback) {
+    NSScreen *chosen = fallback ?: NSScreen.mainScreen;
+    CGFloat best = 0;
+    for (NSScreen *screen in NSScreen.screens) {
+        NSRect overlap = NSIntersectionRect(screen.visibleFrame, f);
+        CGFloat area = NSWidth(overlap) * NSHeight(overlap);
+        if (area > best) {
+            best = area;
+            chosen = screen;
+        }
+    }
+    if (!chosen) return f;
+    NSRect work = chosen.visibleFrame;
+    CGFloat top = NSMaxY(f);
+    f.size.width = MIN(NSWidth(f), NSWidth(work));
+    f.size.height = MIN(NSHeight(f), NSHeight(work));
+    f.origin.y = top - NSHeight(f);
+    if (!best) {
+        f.origin.x = floor(NSMidX(work) - NSWidth(f) / 2);
+        f.origin.y = floor(NSMidY(work) - NSHeight(f) / 2);
+    }
+    f.origin.x = MAX(NSMinX(work), MIN(NSMinX(f), NSMaxX(work) - NSWidth(f)));
+    f.origin.y = MAX(NSMinY(work), MIN(NSMinY(f), NSMaxY(work) - NSHeight(f)));
+    return f;
+}
+void mf_restore_window(void *view, const int *saved, const float *legacy) {
+    NSWindow *w = [(__bridge NSView *)view window];
+    if (!w) return;
+    NSRect f = w.frame;
+    if (saved && saved[2] >= 700 && saved[3] >= 510) {
+        f = NSMakeRect(saved[0], saved[1], saved[2], saved[3]);
+    } else if (legacy[2] > 0 && legacy[3] > 0) {
+        // Previous releases saved the top-left origin and the content size.
+        NSRect content = NSMakeRect(0, 0, MAX(700, legacy[2]), MAX(510, legacy[3]));
+        f.size = [w frameRectForContentRect:content].size;
+        if (isfinite(legacy[0]) && isfinite(legacy[1])) {
+            f.origin.x = legacy[0];
+            f.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - legacy[1] - NSHeight(f);
+        }
+    }
+    [w setFrame:fitWindowFrame(f, w.screen) display:NO];
+}
+bool mf_window_frame(void *view, int *out) {
+    NSWindow *w = [(__bridge NSView *)view window];
+    if (!w || w.miniaturized || (w.styleMask & NSWindowStyleMaskFullScreen)) return false;
+    NSRect f = w.frame;
+    out[0] = (int)round(NSMinX(f));
+    out[1] = (int)round(NSMinY(f));
+    out[2] = (int)round(NSWidth(f));
+    out[3] = (int)round(NSHeight(f));
+    return true;
 }
 void mf_activate(void *view) { activate([(__bridge NSView *)view window]); }
 void *mf_find(const char *title) {
@@ -871,14 +926,48 @@ static NSString *origin(NSURL *url) {
 @property(strong) NSMutableArray<NSString *> *messages;
 @property(strong) NSArray *origins;
 @property(strong) NSMutableArray<NSNumber *> *choices;
-@property(copy) void (^capture)(WKPermissionDecision);
-@property int permission;
+@property(strong) NSMutableDictionary<NSNumber *, NSMutableArray *> *captures;
 @property BOOL clearing;
 @property(strong) id keys;
 @end
 @implementation MFWeb
+- (void)cancelCaptures {
+    NSArray *pending = self.captures.allValues;
+    [self.captures removeAllObjects];
+    for (NSArray *callbacks in pending)
+        for (void (^reply)(WKPermissionDecision) in callbacks)
+            reply(WKPermissionDecisionDeny);
+}
+// WKWebView.URL also changes on hash navigation and history.pushState,
+// which do not necessarily call didFinishNavigation. Only report auth routes.
+- (void)observeValueForKeyPath:(NSString *)key ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (object != self.view || ![key isEqual:@"URL"]) {
+        [super observeValueForKeyPath:key ofObject:object change:change context:context];
+        return;
+    }
+    NSURL *url = self.view.URL;
+    if (!url || ![origin(url) isEqual:self.origins.firstObject]) return;
+    NSCharacterSet *slash = [NSCharacterSet characterSetWithCharactersInString:@"/"];
+    BOOL login = NO;
+    for (NSString *part in @[url.path ?: @"", url.fragment ?: @""]) {
+        NSString *route = [[part componentsSeparatedByString:@"?"].firstObject stringByTrimmingCharactersInSet:slash];
+        if ([@[@"logout", @"session-expired"] containsObject:route]) {
+            [self push:@"mf:logout"];
+            return;
+        }
+        login |= [@[@"login", @"sign-in", @"signin", @"auth/login"] containsObject:route];
+    }
+    if (login) [self push:@"mf:login-required"];
+}
 - (void)push:(NSString *)msg {
-    if (msg.length > 8192) return;
+    if (msg.length > 8192 || [msg lengthOfBytesUsingEncoding:NSUTF8StringEncoding] >= 16384) return;
+    if ([msg isEqual:@"mf:logout"] || [msg isEqual:@"mf:login-required"] || [msg isEqual:@"terminated"]) {
+        [self.messages removeObjectsInArray:@[@"ask:0", @"ask:1", @"ask:2", @"ask:3", @"ask:4"]];
+        [self cancelCaptures];
+        if (![msg isEqual:@"terminated"] && self.choices[0].intValue < 0)
+            [self.view evaluateJavaScript:@"window.mfDiscardRequests?.()" completionHandler:nil];
+    }
+    if ([msg hasPrefix:@"ask:"] && [self.messages containsObject:msg]) return;
     if ([msg hasPrefix:@"mf:unread:"]) {
         NSUInteger index = [self.messages indexOfObjectPassingTest:^BOOL(NSString *value, NSUInteger i, BOOL *stop){
             (void)i; (void)stop;
@@ -886,10 +975,23 @@ static NSString *origin(NSURL *url) {
         }];
         if (index != NSNotFound) [self.messages removeObjectAtIndex:index];
     }
-    if (self.messages.count < 256) {
-        [self.messages addObject:msg];
-        if (self.messages.count == 1) redraw();
+    // Keep lifecycle events and permission callbacks even when a background
+    // tab posts a burst of messages between two Rust polls.
+    if (self.messages.count >= 256) {
+        BOOL critical = [msg hasPrefix:@"access:"] || [msg hasPrefix:@"ask:"] ||
+            [msg hasPrefix:@"mf:unread:"] || [msg hasPrefix:@"mf:close:"] ||
+            [msg hasPrefix:@"loaded:"] || [msg isEqual:@"document"] ||
+            [msg isEqual:@"mf:logout"] || [msg hasPrefix:@"mf:login"] ||
+            [msg isEqual:@"closed"] || [msg isEqual:@"terminated"] || [msg isEqual:@"cleared"];
+        if (!critical) return;
+        NSUInteger i = [self.messages indexOfObjectPassingTest:^BOOL(NSString *value, NSUInteger i, BOOL *stop) {
+            (void)i; (void)stop;
+            return [value hasPrefix:@"notice:"] || [value hasPrefix:@"mf:size:"];
+        }];
+        [self.messages removeObjectAtIndex:i == NSNotFound ? 0 : i];
     }
+    [self.messages addObject:msg];
+    if (self.messages.count == 1) redraw();
 }
 - (void)userContentController:(WKUserContentController *)ctl didReceiveScriptMessage:(WKScriptMessage *)msg {
     WKSecurityOrigin *o = msg.frameInfo.securityOrigin;
@@ -900,6 +1002,12 @@ static NSString *origin(NSURL *url) {
     if (!msg.frameInfo.mainFrame || ![from isEqual:self.origins.firstObject] ||
         ![msg.body isKindOfClass:NSString.class])
         return;
+    if ([msg.body isEqual:@"ask:0"] && self.choices[0].intValue >= 0) {
+        // A site may ask again before didFinishNavigation restores its choice.
+        [self.view evaluateJavaScript:[NSString stringWithFormat:@"window.mfAllow?.(%d)", self.choices[0].intValue]
+                      completionHandler:nil];
+        return;
+    }
     if ([msg.body hasPrefix:@"mf:"] || [msg.body hasPrefix:@"notice:"] || [msg.body isEqual:@"ask:0"])
         [self push:msg.body];
 }
@@ -939,6 +1047,14 @@ static NSString *origin(NSURL *url) {
         done(WKNavigationResponsePolicyCancel);
         return;
     }
+    if (r.isForMainFrame && [r.response isKindOfClass:NSHTTPURLResponse.class]) {
+        NSInteger statusCode = ((NSHTTPURLResponse *)r.response).statusCode;
+        if (statusCode == 401 || statusCode == 403 || statusCode == 407) {
+            [self push:[@"access:" stringByAppendingString:@(statusCode).stringValue]];
+            done(WKNavigationResponsePolicyCancel);
+            return;
+        }
+    }
     done(r.canShowMIMEType ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyDownload);
 }
 - (void)webView:(WKWebView *)web
@@ -976,7 +1092,7 @@ static NSString *origin(NSURL *url) {
                           initiatedByFrame:(WKFrameInfo *)frame
                                       type:(WKMediaCaptureType)type
                            decisionHandler:(void (^)(WKPermissionDecision))done {
-    if (!frame.isMainFrame || ![self.origins.firstObject isEqual:origin(frame.request.URL)] || self.capture) {
+    if (!frame.isMainFrame || ![self.origins.firstObject isEqual:origin(frame.request.URL)]) {
         done(WKPermissionDecisionDeny);
         return;
     }
@@ -987,11 +1103,28 @@ static NSString *origin(NSURL *url) {
     }
     int i = type == WKMediaCaptureTypeCamera ? 1 : 2;
     if (self.choices[i].intValue < 0) {
-        self.capture = done;
-        self.permission = i;
-        [self push:[@"ask:" stringByAppendingString:@(i).stringValue]];
+        // WebKit can request the two sensors concurrently. Ask once per
+        // sensor and resolve every callback for this document exactly once.
+        if (!self.captures) self.captures = [NSMutableDictionary dictionary];
+        NSMutableArray *pending = self.captures[@(i)];
+        if (!pending) {
+            pending = [NSMutableArray array];
+            self.captures[@(i)] = pending;
+            [self push:[@"ask:" stringByAppendingString:@(i).stringValue]];
+        }
+        if (pending.count < 16)
+            [pending addObject:[done copy]];
+        else
+            done(WKPermissionDecisionDeny);
     } else
         done(self.choices[i].boolValue ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+}
+- (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)nav {
+    // Drop unanswered requests for the previous page before de-duplicating
+    // the new page's requests, including when both arrive in one Rust poll.
+    [self.messages removeObjectsInArray:@[@"ask:0", @"ask:1", @"ask:2"]];
+    [self cancelCaptures];
+    [self push:@"document"];
 }
 - (void)webView:(WKWebView *)web didFinishNavigation:(WKNavigation *)nav {
     [self push:[@"loaded:" stringByAppendingString:web.URL.absoluteString ?: @""]];
@@ -1000,8 +1133,22 @@ static NSString *origin(NSURL *url) {
               completionHandler:nil];
 }
 - (void)webView:(WKWebView *)web didFailProvisionalNavigation:(WKNavigation *)nav withError:(NSError *)error {
-    if (error.code != NSURLErrorCancelled)
-        [self push:@"offline"];
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
+    // A TLS transport error can wrap the specific server trust error.
+    for (int depth = 0; error && depth < 5; ++depth, error = error.userInfo[NSUnderlyingErrorKey]) {
+        if (![error isKindOfClass:NSError.class]) break;
+        if (![error.domain isEqualToString:NSURLErrorDomain]) continue;
+        switch (error.code) {
+        case NSURLErrorCancelled: return;
+        case NSURLErrorClientCertificateRejected:
+        case NSURLErrorClientCertificateRequired: [self push:@"access:client"]; return;
+        case NSURLErrorServerCertificateHasBadDate:
+        case NSURLErrorServerCertificateUntrusted:
+        case NSURLErrorServerCertificateHasUnknownRoot:
+        case NSURLErrorServerCertificateNotYetValid: [self push:@"access:certificate"]; return;
+        }
+    }
+    [self push:@"offline"];
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)web {
     [self push:@"terminated"]; redraw();
@@ -1035,19 +1182,21 @@ void *mf_web(const char *url, const char *origins, const char *script, const uns
     }
     [config.userContentController addScriptMessageHandler:w name:@"mf"];
     NSString *notice =
-        @"(()=>{let perm='default',wait=[],items=new Map(),id=0;const "
-        @"send=x=>window.webkit.messageHandlers.mf.postMessage(x);"
+        @"(()=>{let perm='default',wait=[],items=new Map(),seq=0;"
+        @"const doc=crypto.getRandomValues(new Uint32Array(4)).join('-');"
+        @"const send=x=>window.webkit.messageHandlers.mf.postMessage(x);"
          "window.mfAllow=n=>{perm=n===1?'granted':n===0?'denied':'default';wait.splice(0).forEach(f=>f(perm))"
          "};"
+         "window.mfDiscardRequests=()=>wait.splice(0).forEach(f=>f('default'));"
          "window.mfClick=k=>items.get(k)?.dispatchEvent(new Event('click'));"
          "class Alert extends EventTarget{static get permission(){return perm}static "
          "requestPermission(cb){if(perm!=='default'){cb?.(perm);return "
          "Promise.resolve(perm)}send('ask:0');return new Promise(f=>wait.push(p=>{cb?.(p);f(p)}))}"
-         "constructor(title,opt={}){super();if(perm!=='granted')return;this.id=++id;items.set(id,this);if("
+         "constructor(title,opt={}){super();if(perm!=='granted')return;this.id=doc+'-'+(++seq);items.set(this.id,this);if("
          "items.size>32)items.delete(items.keys().next().value);"
          "send('notice:'+JSON.stringify({title:String(title).slice(0,200),text:String(opt.body||'').slice(0,"
-         "512),id,silent:!!opt.silent,tag:String(opt.tag||'').slice(0,200)}));this.addEventListener('click',"
-         "e=>this.onclick?.(e))}close(){items.delete(this.id)}}"
+         "512),id:this.id,silent:!!opt.silent,tag:String(opt.tag||'').slice(0,200)}));this.addEventListener('click',"
+         "e=>this.onclick?.(e))}close(){if(this.id){items.delete(this.id);send('mf:close:'+this.id);this.id=null}}}"
          "Object.defineProperty(window,'Notification',{value:Alert,configurable:true})})();";
     NSString *js =
         [str(script) stringByReplacingOccurrencesOfString:@"let ticket;"
@@ -1083,6 +1232,7 @@ void *mf_web(const char *url, const char *origins, const char *script, const uns
                                            return e;
                                        return nil;
                                      }];
+    [w.view addObserver:w forKeyPath:@"URL" options:0 context:NULL];
     w.view.navigationDelegate = w;
     w.view.UIDelegate = w;
     [w.view loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:str(url)]]];
@@ -1094,22 +1244,22 @@ void mf_web_permission(void *ptr, int index, int answer) {
     if (!index)
         [w.view evaluateJavaScript:[NSString stringWithFormat:@"window.mfAllow?.(%d)", answer]
                  completionHandler:nil];
-    if (w.capture && index == w.permission) {
-        w.capture(answer == 1 ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
-        w.capture = nil;
-    }
+    NSArray *pending = w.captures[@(index)];
+    [w.captures removeObjectForKey:@(index)];
+    for (void (^reply)(WKPermissionDecision) in pending)
+        reply(answer == 1 ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
 }
-void mf_web_click(void *ptr, int token) {
+void mf_web_click(void *ptr, const char *token) {
     MFWeb *w = (__bridge MFWeb *)ptr;
-    [w.view evaluateJavaScript:[NSString stringWithFormat:@"window.mfClick?.(%d)", token]
-             completionHandler:nil];
+    [w.view callAsyncJavaScript:@"window.mfClick?.(token)" arguments:@{@"token":str(token)}
+                        inFrame:nil inContentWorld:WKContentWorld.pageWorld completionHandler:nil];
 }
 void mf_web_close(void *ptr) {
     MFWeb *w = CFBridgingRelease(ptr);
     if (w.keys)
         [NSEvent removeMonitor:w.keys];
-    if (w.capture)
-        w.capture(WKPermissionDecisionDeny);
+    [w cancelCaptures];
+    [w.view removeObserver:w forKeyPath:@"URL"];
     [w.view.configuration.userContentController removeScriptMessageHandlerForName:@"mf"];
     [w.view stopLoading];
     [w.view removeFromSuperview];
@@ -1146,10 +1296,9 @@ void mf_web_show(void *ptr, void *parent, int top, bool show, bool detach, int z
                               defer:NO];
             w.floating.releasedWhenClosed = NO;
             w.floating.delegate = w;
-            if (!saved || !w.floating.screen)
-                [w.floating center];
-            else
-                [w.floating setFrame:frame display:YES];
+            if (!saved) [w.floating center];
+            [w.floating setFrame:fitWindowFrame(saved ? frame : w.floating.frame, host.window.screen)
+                         display:NO];
             if (*max)
                 [w.floating zoom:nil];
             [w.floating makeKeyAndOrderFront:nil];

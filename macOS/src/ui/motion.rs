@@ -90,13 +90,13 @@ pub(super) fn setting(ui: &mut Ui, l: Lang, allow: &mut bool) {
     });
     let caption = if system {
         l.t(
-            "Учитывать настройки анимации Windows",
-            "Respects Windows animation settings",
+            desktop_text!("Учитывать настройки анимации Windows","Учитывать настройку «Уменьшение движения» в macOS"),
+            desktop_text!("Respects Windows animation settings","Respects Reduce Motion in macOS"),
         )
     } else {
         l.t(
-            "Отключены в параметрах Windows",
-            "Disabled in Windows settings",
+            desktop_text!("Отключены в параметрах Windows","В macOS включено «Уменьшение движения»"),
+            desktop_text!("Disabled in Windows settings","Reduce Motion is enabled in macOS"),
         )
     };
     if kit::setting(

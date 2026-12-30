@@ -1,5 +1,5 @@
 //! Seekable, session-scoped video buffer. Only the authenticated HTTP worker
-//! touches Mattermost. The Windows decoder gets a read-only COM stream.
+//! touches Mattermost. AVFoundation reads the authenticated buffer through MFSource.
 use eframe::egui::Context;
 use matterflow::api::{Api, Error, Result};
 #[cfg(windows)]
@@ -16,6 +16,38 @@ use tokio::sync::Notify;
 const START: u64 = 128 << 10;
 const AHEAD: u64 = 8 << 20;
 const SMALL: u64 = 1 << 20;
+
+// Inspect only complete top-level box headers. A byte sequence inside mdat
+// is not a movie index. Unknown layouts keep the normal streaming path.
+fn media_before_index(mut prefix: &[u8]) -> bool {
+    while prefix.len() >= 8 {
+        match &prefix[4..8] {
+            b"moov" | b"moof" => return false,
+            b"mdat" => return true,
+            _ => {}
+        }
+        let size = u32::from_be_bytes(prefix[..4].try_into().unwrap());
+        let len = match size {
+            1 if prefix.len() >= 16 => {
+                let extended = u64::from_be_bytes(prefix[8..16].try_into().unwrap());
+                if !(16..=prefix.len() as u64).contains(&extended) { return false; }
+                extended as usize
+            }
+            n if (8..=prefix.len()).contains(&(n as usize)) => n as usize,
+            _ => return false,
+        };
+        prefix = &prefix[len..];
+    }
+    false
+}
+
+#[test]
+fn sequential_movie_index_order() {
+    assert!(media_before_index(b"\0\0\0\x08ftyp\0\0\0\x08free\0\0\0\x20mdat"));
+    assert!(!media_before_index(b"\0\0\0\x08moov\0\0\0\x08mdat"));
+    assert!(!media_before_index(b"\0\0\0\x01wide\xff\xff\xff\xff\xff\xff\xff\xff"));
+    assert!(!media_before_index(b"\0\0\0\0free"));
+}
 #[derive(Default)]
 struct Map {
     // Sorted, disjoint half-open byte ranges, including any MP4 tail index.
@@ -180,6 +212,26 @@ impl Buffer {
         self.written.notify_all();
         Ok(())
     }
+    // AVPlayer can request read-ahead before it delivers the first frame.
+    // Keep already buffered data usable at the cap until Play or cancellation.
+    async fn reserve_preview(&self, len: u64) -> Result<()> {
+        loop {
+            {
+                let mut m = self.map.lock().unwrap();
+                if m.closed {
+                    return Err(Error::LocalFile);
+                }
+                if !m.preview {
+                    return Ok(());
+                }
+                if len <= 2 * SMALL - m.poster_bytes {
+                    m.poster_bytes += len;
+                    return Ok(());
+                }
+            }
+            self.wake.notified().await;
+        }
+    }
     async fn part(
         &self,
         api: &Api,
@@ -194,6 +246,9 @@ impl Buffer {
         let (mut at, end) = if ranged { (from, to) } else { (0, self.size) };
         let mut last_ui = Instant::now();
         let mut header = Vec::new();
+        let inspect = !ranged && matches!(ext, "mov" | "mp4") && self.size > 2 * SMALL;
+        let mut prefix = Vec::new();
+        let mut wait_for_tail = false;
         loop {
             if self.map.lock().unwrap().closed {
                 return Err(Error::LocalFile);
@@ -214,19 +269,11 @@ impl Buffer {
                 .await
                 .map_err(|_| Error::Timeout)??;
             let Some(bytes) = result else { break };
-            {
-                let mut m = self.map.lock().unwrap();
-                if m.preview {
-                    m.poster_bytes += bytes.len() as u64;
-                    if m.poster_bytes > 2 * SMALL {
-                        return Err(Error::TooLarge);
-                    }
-                }
-            }
             let next = at + bytes.len() as u64;
             if next > end {
                 return Err(Error::Protocol);
             }
+            self.reserve_preview(bytes.len() as u64).await?;
             if at < 12 {
                 header.extend_from_slice(&bytes[..bytes.len().min(12 - at as usize)]);
                 if header.len() < 12 {
@@ -241,8 +288,18 @@ impl Buffer {
                 }
             }
             self.write_at(at, &bytes)?;
+            if inspect && ready.is_some() && at < START {
+                if prefix.is_empty() && at > 0 { prefix.extend_from_slice(&header[..at as usize]); }
+                prefix.extend_from_slice(&bytes[..bytes.len().min((START - at) as usize)]);
+                if next >= START {
+                    wait_for_tail = media_before_index(&prefix);
+                    prefix = Vec::new();
+                }
+            }
             at = next;
-            if ready.is_some()
+            // AVPlayer times out waiting for an index at the end of a slow
+            // HTTP 200 response. Keep the same download and honour preview limits.
+            if ready.is_some() && (!wait_for_tail || at == end)
                 && self
                     .map
                     .lock()
@@ -402,6 +459,23 @@ mod tests {
         let result = rt.block_on(src.fill(api, "a".repeat(26), "mp4", tx, &Context::default()));
         job.join().unwrap();
         (result, src, rx.try_recv().is_ok())
+    }
+    #[tokio::test]
+    async fn preview_limit_waits_for_play_or_close() {
+        for play in [true, false] {
+            let buffer = Buffer::new(4 * SMALL, true);
+            buffer.reserve_preview(2 * SMALL).await.unwrap();
+            let pending = buffer.reserve_preview(1);
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(&mut pending).is_pending());
+            assert_eq!(buffer.map.lock().unwrap().poster_bytes, 2 * SMALL);
+            if play {
+                buffer.promote();
+            } else {
+                buffer.cancel();
+            }
+            assert_eq!(pending.await.is_ok(), play);
+        }
     }
     #[test]
     fn resumes_after_disconnect_without_reloading_prefix() {

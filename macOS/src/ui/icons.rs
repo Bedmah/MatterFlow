@@ -128,6 +128,18 @@ pub(super) fn mark(ui: &Ui, at: Pos2, name: &str, size: f32, color: Color32) {
     if !ui.clip_rect().expand(size).contains(at) {
         return;
     }
+    if name == "ktalk" {
+        let id = Id::new("ktalk-brand");
+        let texture = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+            let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/ktalk.rgba"));
+            let t = ui.ctx().load_texture("ktalk-brand", ColorImage::from_rgba_premultiplied([96, 96], rgba), TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+            t
+        });
+        let side = if size == 18. { 21. } else { size };
+        ui.painter().image(texture.id(), pixel_square(ui, at, side), Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
+        return;
+    }
     if name == "service-plug" {
         let scale = size / 24.;
         let pos = |x: f32, y: f32| at + vec2(x - 12., y - 12.) * scale;

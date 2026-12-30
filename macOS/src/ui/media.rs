@@ -53,11 +53,19 @@ impl Drop for Media {
     }
 }
 pub(super) fn decode(key: &MediaKey, data: &[u8]) -> Option<Frames> {
+    decode_image(key, data, false)
+}
+
+// An original used as a fallback can be a highly compressible 4K screenshot.
+// Keep the requested preview size, but allow one larger decode at a time.
+fn decode_image(key: &MediaKey, data: &[u8], original: bool) -> Option<Frames> {
     let full = matches!(key, MediaKey::Full(_));
+    let pixels = if full { 36_000_000 } else if original { 12_582_912 } else { 4_194_304 };
+    let allocation = if full { 256 << 20 } else if original { 64 << 20 } else { 16 << 20 };
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(if full { 32768 } else { 8192 });
     limits.max_image_height = Some(if full { 32768 } else { 8192 });
-    limits.max_alloc = Some(if full { 256 << 20 } else { 16 << 20 });
+    limits.max_alloc = Some(allocation);
     let mut reader = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -91,8 +99,8 @@ pub(super) fn decode(key: &MediaKey, data: &[u8]) -> Option<Frames> {
     use image::ImageDecoder;
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > if full { 36_000_000 } else { 4_194_304 }
-        || decoder.total_bytes() > 160 << 20
+    if u64::from(w) * u64::from(h) > pixels
+        || decoder.total_bytes() > allocation.min(160 << 20)
     {
         return None;
     }
@@ -119,6 +127,43 @@ pub(super) fn decode(key: &MediaKey, data: &[u8]) -> Option<Frames> {
         Duration::ZERO,
     )])
 }
+async fn load_media(api: &matterflow::api::Api, key: &MediaKey, original: bool) -> Option<Frames> {
+    let second = match key {
+        MediaKey::Preview(id) => Some(MediaKey::Thumbnail(id.clone())),
+        MediaKey::Thumbnail(id) => Some(MediaKey::Preview(id.clone())),
+        _ => None,
+    };
+    for choice in std::iter::once(key).chain(second.as_ref()) {
+        let data = match api.media(choice).await {
+            Ok(data) => data,
+            Err(Error::Missing | Error::TooLarge | Error::Rejected(400 | 415 | 422)) => continue,
+            Err(_) => return None,
+        };
+        let k = key.clone();
+        let frames = tokio::task::spawn_blocking(move || decode(&k, &data))
+            .await
+            .ok()
+            .flatten();
+        if frames.as_ref().is_some_and(|v| !v.is_empty()) {
+            return frames;
+        }
+    }
+    if original && let MediaKey::Preview(id) | MediaKey::Thumbnail(id) = key {
+        let data = api.small_picture(id).await.ok()?;
+        let k = key.clone();
+        // Keep the permit in the worker even if the request is cancelled while decoding.
+        static ORIGINAL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let permit = ORIGINAL.acquire().await.ok()?;
+        return tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            decode_image(&k, &data, true)
+        })
+        .await
+        .ok()
+        .flatten();
+    }
+    None
+}
 impl Media {
     pub fn poll(&mut self, ctx: &Context, s: &Controller) {
         let epoch = (s.serial_session, s.chat.extra.generation);
@@ -133,6 +178,10 @@ impl Media {
             self.jobs.remove(&key);
             self.cache(ctx, key, frames, Some(s));
         }
+    }
+    #[cfg(test)]
+    pub(super) fn fixture_image(&mut self, ctx: &Context, key: MediaKey, image: ColorImage) {
+        self.cache(ctx, key, Some(vec![(image, Duration::ZERO)]), None)
     }
     fn cache(&mut self, ctx: &Context, key: MediaKey, frames: Option<Frames>, owner: Option<&Controller>) {
         if let Some(prev) = self.items.remove(&key) {
@@ -192,7 +241,8 @@ impl Media {
         let ctx = ui.ctx();
         if !visible
             || self.movie.is_some()
-            || !visible_viewport(ui.ctx()) || !ctx.input(|i| i.focused)
+            || !visible_viewport(ui.ctx())
+            || !ctx.input(|i| i.focused)
         {
             return None;
         }
@@ -270,6 +320,30 @@ impl Media {
         }
     }
     pub fn texture(&mut self, ctx: &Context, key: MediaKey) -> Option<(TextureId, Vec2)> {
+        self.fetch(ctx, key, false)
+    }
+    pub fn failed(&self, key: &MediaKey) -> bool {
+        self.items.get(key).is_some_and(|v| v.frames.is_empty())
+    }
+    pub fn retry(&mut self, ctx: &Context, key: &MediaKey) {
+        if self.failed(key) {
+            self.items.remove(key);
+            ctx.request_repaint();
+        }
+    }
+    pub fn picture(
+        &mut self,
+        ctx: &Context,
+        key: &MediaKey,
+        f: &FileInfo,
+    ) -> Option<(TextureId, Vec2)> {
+        self.fetch(
+            ctx,
+            key.clone(),
+            f.picture() && (1..=3 << 20).contains(&f.size),
+        )
+    }
+    fn fetch(&mut self, ctx: &Context, key: MediaKey, original: bool) -> Option<(TextureId, Vec2)> {
         let now = Instant::now();
         #[cfg(feature = "lab")]
         if self
@@ -348,21 +422,7 @@ impl Media {
         let tx = self.tx.clone();
         let k = key.clone();
         let job = self.runtime.as_ref()?.spawn(async move {
-            let mut data = api.media(&k).await;
-            if let MediaKey::Preview(id) = &k
-                && matches!(
-                    data,
-                    Err(Error::Missing | Error::TooLarge | Error::Rejected(400))
-                )
-            {
-                data = api.media(&MediaKey::Thumbnail(id.clone())).await;
-            }
-            let data = data.ok();
-            let key2 = k.clone();
-            let frames = tokio::task::spawn_blocking(move || decode(&key2, &data?))
-                .await
-                .ok()
-                .flatten();
+            let frames = load_media(&api, &k, original).await;
             if tx.send((k, frames)).await.is_ok() {
                 ctx.request_repaint()
             }
@@ -416,6 +476,96 @@ impl Portraits {
         Some(img)
     }
 }
+#[test]
+fn media26_http_fallback() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fid = "f".repeat(26);
+    for (first, original, replies, success) in [
+        ("thumbnail", false, vec![404, 200], true),
+        ("preview", true, vec![200, 404, 200], true),
+        ("preview", false, vec![404, 404], false),
+        ("preview", true, vec![403], false),
+        ("thumbnail", true, vec![401], false),
+        ("preview", true, vec![429], false),
+        ("preview", true, vec![404, 403], false),
+        ("preview", true, vec![500], false),
+        ("preview", true, vec![404, 404, 404], false),
+        ("preview", true, vec![200, 200], true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = matterflow::api::Api::new(&format!("http://{}", listener.local_addr().unwrap()))
+            .unwrap();
+        let key = if first == "thumbnail" {
+            MediaKey::Thumbnail(fid.clone())
+        } else {
+            MediaKey::Preview(fid.clone())
+        };
+        let prefix = format!("GET /api/v4/files/{fid}");
+        let server = std::thread::spawn(move || {
+            let mut img = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(15, 9)
+                .write_to(&mut img, image::ImageFormat::Png)
+                .unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let start = Instant::now();
+            for (i, &status) in replies.iter().enumerate() {
+                let mut s = loop {
+                    if let Ok((s, _)) = listener.accept() {
+                        break s;
+                    }
+                    assert!(start.elapsed().as_secs() < 5, "did not request {i}");
+                    std::thread::sleep(Duration::from_millis(4));
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut buf = [0; 4096];
+                let mut len = 0;
+                while !buf[..len].windows(4).any(|s| s == b"\r\n\r\n") {
+                    let n = s.read(&mut buf[len..]).unwrap();
+                    assert!(n > 0);
+                    len += n
+                }
+                let suffix = match i {
+                    0 => format!("/{first}"),
+                    1 if first == "thumbnail" => "/preview".into(),
+                    1 => "/thumbnail".into(),
+                    _ => String::new(),
+                };
+                assert!(
+                    String::from_utf8_lossy(&buf[..len])
+                        .starts_with(&format!("{prefix}{suffix} HTTP/"))
+                );
+                let body: &[u8] = if success && i + 1 == replies.len() {
+                    img.get_ref()
+                } else {
+                    b"bad image"
+                };
+                write!(
+                    s,
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                s.write_all(body).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(75));
+            assert!(
+                listener.accept().is_err(),
+                "unexpected fallback after terminal response"
+            );
+        });
+        let result = rt.block_on(load_media(&api, &key, original));
+        server.join().unwrap();
+        assert_eq!(result.map(|v| v[0].0.size), success.then_some([15, 9]));
+    }
+}
 
 #[test]
 fn notification_portrait_cache_is_scoped_and_bounded() {
@@ -429,4 +579,56 @@ fn notification_portrait_cache_is_scoped_and_bounded() {
     assert!(c.get(2,&key(1)).is_none() && c.get(2,&key(0)).is_some());
     c.put(3,key(4),img);
     assert!(c.get(2,&key(0)).is_none());
+}
+#[test]
+fn media26_server_emoji_not_in_catalog() {
+    use std::{io::Write, net::TcpListener};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api =
+        matterflow::api::Api::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut img = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(44, 23)
+            .write_to(&mut img, image::ImageFormat::Png)
+            .unwrap();
+        let eid = "e".repeat(26);
+        let desc = serde_json::json!({"name":"_demo_icon_","id":eid}).to_string();
+        for (path, body) in [
+            ("name/_demo_icon_".into(), desc.as_bytes()),
+            (format!("{eid}/image"), img.get_ref().as_slice()),
+        ] {
+            let mut s = loop {
+                if let Ok((s, _)) = listener.accept() {
+                    break s;
+                }
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut line).unwrap();
+            assert!(line.starts_with(&format!("GET /api/v4/emoji/{path} HTTP/")));
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            s.write_all(body).unwrap();
+        }
+    });
+    let result = rt.block_on(load_media(
+        &api,
+        &MediaKey::Named("_demo_icon_".into()),
+        false,
+    ));
+    server.join().unwrap();
+    assert_eq!(result.unwrap()[0].0.size, [44, 23]);
 }

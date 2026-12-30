@@ -385,7 +385,7 @@ impl Uploads {
             self.editor = None;
         }
     }
-    pub fn strip(&mut self, ui: &mut Ui, s: &mut Controller, ch: &str, l: Lang) -> bool {
+    pub fn strip(&mut self, ui: &mut Ui, s: &mut Controller, ch: &str, l: Lang, compact: bool) -> bool {
         let ctx = ui.ctx().clone();
         let t = |a, b| l.t(a, b);
         if let Some((id, job)) = &self.reading
@@ -457,9 +457,10 @@ impl Uploads {
         let max = limit(&s.chat.extra.cfg);
         let disabled = s.chat.extra.cfg["EnableFileAttachments"] == false
             || s.chat.extra.cfg["EnableFileAttachments"] == "false";
+        let tile_width = ui.available_width().clamp(96., 190.);
         ScrollArea::horizontal()
             .id_salt(("attachments", s.slot, ch))
-            .max_height(70.)
+            .max_height(if compact { 30. } else { 70. })
             .auto_shrink([false, true])
             .scroll_source(
                 egui::scroll_area::ScrollSource::SCROLL_BAR
@@ -476,7 +477,7 @@ impl Uploads {
                         invalid |= failed || pending;
                         let image = style(file).0 && file.uploaded.is_none();
                         let (r, row) = ui.allocate_exact_size(
-                            vec2(if image { 105. } else { 190. }, 62.),
+                            if compact { vec2(tile_width, 30.) } else { vec2(if image { 105. } else { 190. }, 62.) },
                             Sense::click_and_drag(),
                         );
                         if row.drag_stopped_by(PointerButton::Primary) {
@@ -502,7 +503,9 @@ impl Uploads {
                             field_color()
                         };
                         ui.painter().rect_filled(r, 10, frame);
-                        let left = if image {
+                        let left = if compact {
+                            place(r.left() + 4., r.top() + 3., 24., 24.)
+                        } else if image {
                             r.shrink(3.)
                         } else {
                             place(r.left() + 4., r.top() + 7., 48., 48.)
@@ -559,7 +562,10 @@ impl Uploads {
                                 format!("{suffix} · {size}")
                             },
                         );
-                        if !image {
+                        if compact {
+                            truncated(ui, r.left_center() + vec2(32., 0.), &name,
+                                semibold(13.), txt_color(), r.width() - 62.);
+                        } else if !image {
                             truncated(
                                 ui,
                                 r.left_top() + vec2(57., 21.),
@@ -711,7 +717,7 @@ impl Uploads {
         if ctx.viewport_id() != e.window {
             return;
         }
-        if e.chat.split(':').next() != Some(&s.chat.current) || !s.chat.valid_slot(&e.chat) {
+        if !s.chat.valid_slot(&e.chat) {
             self.editor = None;
             return;
         }

@@ -1,4 +1,11 @@
 use super::*;
+
+pub(super) fn last_composer(ctx: &Context, chat: &crate::controller::Chat) -> Id {
+    Id::new(("last-composer", ctx.viewport_id(), &chat.dm_scope, chat.drag_nonce, chat.epoch))
+}
+pub(super) fn jira_header_width(available: f32) -> f32 {
+    if available > 235. { 124. } else { 30. }
+}
 pub(super) fn avatar(ui: &Ui, center: Pos2, r: f32, name: &str, id: &str) {
     let ((a,b,c),initials)=avatar_style(name,id);
     ui.painter()
@@ -101,6 +108,54 @@ impl App {
             self.focus = false
         }
     }
+    // Called just before painting each lane. The pinned editor has already
+    // consumed this frame's events by the time the main editor is painted.
+    pub(super) fn route_typing(&self, ctx: &Context, blocked: bool, side: bool) {
+        let c = &self.state.chat;
+        if !blocked
+            && !c.parked_chat
+            && !c.lookup.active
+            && !c.list_focus
+            && matches!(c.panel, Panel::Closed | Panel::Thread(_))
+            && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion)
+            && c.active().is_some()
+            && ctx.memory(|m| m.focused().is_none())
+            && ctx.input(|i| {
+                i.focused
+                    && (i.events.iter().any(|e| {
+                        matches!(e,Event::Text(v) if !v.is_empty()) || matches!(e, Event::Paste(_))
+                    }) || paste::requested())
+            })
+        {
+            // Route the first keystroke back to the last visible editor in this conversation.
+            let root = match &c.panel {
+                Panel::Thread(id)
+                    if !c.thread_ui.detached
+                        && (c.desk.page == Shelf::Discussion
+                            || c.thread_ui.expanded
+                            || ctx.available_rect().width() < 660.
+                            || c.thread_ui.editor_focus) =>
+                {
+                    id.as_str()
+                }
+                _ => "",
+            };
+            let previous = ctx.data(|d| d.get_temp::<String>(last_composer(ctx, c)));
+            let slot = previous.filter(|key| {
+                if self.focus || c.thread_ui.editor_focus || !root.is_empty() || !c.valid_slot(key) {
+                    return false;
+                }
+                if key.contains(':') { return !c.thread_ui.detached; }
+                key == &c.current || (!c.split.closing && !c.split.reconnecting
+                    && ctx.data(|d| d.get_temp::<(u64,u64)>(Id::new("visible-side")))
+                        .is_some_and(|(token, frame)| token == c.split.token && frame == ctx.cumulative_frame_nr()))
+            }).unwrap_or_else(|| crate::controller::slot(&c.current, root));
+            let pinned = slot != c.current && slot == c.split.id;
+            if side == pinned && c.valid_slot(&slot) {
+                ctx.memory_mut(|m| m.request_focus(Id::new(("compose", &c.dm_scope, &slot))));
+            }
+        }
+    }
     pub(super) fn workspace(&mut self, ctx: &Context) {
         // Both pickers queue the switch. Finish the previous frame before changing
         // channel indices, panels and scroll state, including in a detached window.
@@ -117,9 +172,10 @@ impl App {
             self.state.relay.drag=None;
             self.state.team(id);
         }
+        self.process_side(ctx);
         let lang = self.lang;
         let t = |a, b| lang.t(a, b);
-        let blocked = choices::showing(ctx, &self.state.chat)
+        let blocked = self.state.chat.peek.is_some() || self.state.chat.extra.meeting.is_some() || choices::showing(ctx, &self.state.chat)
             || self.state.chat.navigator.group.is_some()
             || self.state.chat.forward.is_some()
             || self.state.chat.extra.invite.is_some()
@@ -158,7 +214,10 @@ impl App {
             if matches!(self.state.chat.desk.page, Shelf::Scheduled | Shelf::Drafts) {
                 self.state.dismiss()
             }
+            let c=&self.state.chat;
+            let right=channel && c.pinned(&c.split.id) && ctx.memory(|m|m.has_focus(Id::new(("compose",&c.dm_scope,&c.split.id))));
             self.state.global(channel);
+            if right {self.state.chat.lookup.scope=Some(self.state.chat.split.id.clone());self.state.chat.lookup.kind=4;}
         } else if !blocked
             && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
             && let Some(ch) = self.state.chat.desk.last_channels.pop()
@@ -258,40 +317,9 @@ impl App {
         } else {
             self.navigation(ctx, w, panel);
         }
-        let c = &self.state.chat;
-        if !blocked
-            && !c.parked_chat
-            && !c.lookup.active
-            && !c.list_focus
-            && matches!(c.panel, Panel::Closed | Panel::Thread(_))
-            && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion)
-            && c.active().is_some()
-            && ctx.memory(|m| m.focused().is_none())
-            && ctx.input(|i| {
-                i.focused
-                    && (i.events.iter().any(|e| {
-                        matches!(e,Event::Text(v) if !v.is_empty()) || matches!(e, Event::Paste(_))
-                    }) || paste::requested())
-            })
-        {
-            // Route before TextEdit reads the first event. A split view defaults to the main conversation.
-            let root = match &c.panel {
-                Panel::Thread(id)
-                    if !c.thread_ui.detached
-                        && (c.desk.page == Shelf::Discussion
-                            || c.thread_ui.expanded
-                            || ctx.available_rect().width() < 660.
-                            || c.thread_ui.editor_focus) =>
-                {
-                    id.as_str()
-                }
-                _ => "",
-            };
-            let slot = crate::controller::slot(&c.current, root);
-            if c.valid_slot(&slot) {
-                ctx.memory_mut(|m| m.request_focus(Id::new(("compose", &c.dm_scope, &slot))));
-            }
-        }
+        self.preview_chat(ctx);
+        if !full && !panel {self.side_panel(ctx,blocked || self.state.chat.peek.is_some());}
+        self.route_typing(ctx, blocked, false);
         if self.state.chat.desk.page == Shelf::Discussion {
             self.discussions(ctx);
             return;
@@ -338,22 +366,26 @@ impl App {
                         .active()
                         .map(|c| c.title(&chat.me.id, &chat.users))
                         .unwrap_or_else(|| "MatterFlow".into());
-                    let compact = ui.available_width() < 360.;
+                    let can_meet = self.state.meeting_target(false).is_some();
+                    let compact = ui.available_width() < if can_meet {396.}else{360.};
+                    let mut meeting = false;
                     let back = !chat.desk.last_channels.is_empty();
+                    let camera = can_meet && ui.available_width() >= if back {326.}else{294.};
                     let gap = ui.spacing().item_spacing.x;
                     let tools = 34.
                         + 34.
                         + 30.
                         + 3. * gap
                         + if back { 32. + gap } else { 0. }
-                        + if compact { 0. } else { 34. + gap };
+                        + if compact { 0. } else { 34. + gap }
+                        + if camera {34. + gap} else {0.};
                     let width = (ui.available_width() - tools).max(1.);
                     let contact = chat
                         .active()
                         .and_then(|ch| ch.peer(&chat.me.id))
                         .and_then(|id| chat.users.get(id));
                     let jira_w = if contact.is_some_and(|u| !self.dock.jira.linked(&self.state,&u.username).is_empty()) {
-                        if width>235. { 124. } else { 30. }
+                        jira_header_width(width)
                     } else { 0. };
                     let width = (width-if jira_w>0. {jira_w+gap} else {0.}).max(1.);
                     let room=chat.active().is_some_and(|ch|matches!(ch.kind.as_str(),"G"|"P"|"O"));
@@ -542,6 +574,11 @@ impl App {
                             self.state.open(ch);
                             self.state.chat.desk.last_channels.pop();
                         }
+                        if camera {
+                            let b=tool(ui,"ktalk",t("Начать встречу в Толке","Start Kontur Talk meeting"),34.);
+                            qa_rect(ui,&self.state,"qa_ktalk_chat",b.rect);
+                            meeting=b.clicked();
+                        }
                         let mut refresh = !compact && icon(ui, "reload", t("Обновить", "Refresh"));
                         if let Some(ch) = self.state.chat.active() {
                             let (_, r) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
@@ -559,6 +596,7 @@ impl App {
                             let mut choice = None;
                             Popup::menu(&r).width(248.).show(|ui| {
                                 ui.set_width(248_f32.min((ui.ctx().content_rect().width()-30.).max(156.)));
+                                if can_meet && !camera && kit::command(ui,"ktalk",t("Встреча в Толке","Kontur Talk meeting"),false,false).clicked(){meeting=true;ui.close();}
                                 if compact
                                     && kit::command(
                                         ui,
@@ -574,7 +612,7 @@ impl App {
                                 }
                                 let cfg=&mut self.dock.cfg;
                     super::settings::event_menu(ui,&mut cfg.hide_joins,&mut cfg.hide_events,lang);
-                    choice = leave_menu(ui, &self.state.chat, ch, lang);
+                    choice = leave_menu(ui, &self.state.chat, ch, lang, self.state.api.as_ref().map(|a|a.base.as_str()));
                             });
                             qa_rect(ui, &self.state, "qa_chat_actions", r.rect);
                             r.on_hover_text(t("Действия с чатом", "Chat actions"));
@@ -582,6 +620,7 @@ impl App {
                                 self.state.command(cmd);
                             }
                         }
+                        if meeting { self.state.ask_meeting(false); }
                         if refresh {
                             self.state.error = None;
                             self.state.teams();
@@ -634,7 +673,23 @@ impl App {
             .resizable(false)
             .show(ctx, |ui| {
                 divider(ui, &mut self.dock.cfg.list_width, w, true);
+                let key = format!("{}-{}-{}", s.slot, s.chat.dm_scope, s.chat.team);
+                let selected = self.nav.classic_selection(&key, &s.chat);
+                let mut action = None;
+                let mut edit = None;
                 ui.horizontal(|ui| {
+                    if !selected.is_empty() {
+                        ui.set_min_height(28.);
+                        ui.label(title(selected.len().to_string(), 14.));
+                        ui.menu_button(t("Действия", "Actions"), |ui| {
+                            let prefs = self.desktop.folders().entry(key.clone()).or_default();
+                            nav::move_menu(ui, l, &s.chat, prefs, &selected, &mut action, &mut edit);
+                        });
+                        if tool(ui, "x", t("Отмена", "Cancel"), 26.).clicked() {
+                            self.nav.clear_selection();
+                        }
+                        return;
+                    }
                     let team = s
                         .chat
                         .teams
@@ -749,12 +804,9 @@ impl App {
                 ui.separator();
                 ui.add_space(4.);
                 let mut open = None;
-                let mut action = None;
                 let mut mark_read = None;
-                let mut edit = None;
                 let mut profile = None;
                 let c = &s.chat;
-                let key = format!("{}-{}-{}", s.slot, c.dm_scope, c.team);
                 let prefs = self.desktop.folders().entry(key).or_default();
                 prefs.migrate(c);
                 let mut sequences = Vec::new();
@@ -859,11 +911,12 @@ impl App {
                                 let info=c.signals_for(ch);
  let muted=info.muted;
  let new = unread(c, ch);
-                                if active || r.hovered() {
+                                let chosen = selected.contains(&ch.id);
+                                if active || chosen || r.hovered() {
                                     ui.painter().rect_filled(
                                         rect,
                                         7,
-                                        if active {
+                                        if active || chosen {
                                             selected_color()
                                         } else {
                                             field_color()
@@ -884,7 +937,10 @@ impl App {
                                 {
                                     qa_rect(ui, s, "qa_channel", rect)
                                 }
-                                if let Some(u) = peer.and_then(|id| c.users.get(id)) {
+                                if chosen {
+                                    ui.painter().circle_filled(center, 14., acc_color());
+                                    mark(ui, center, "check", 18., surface_color());
+                                } else if let Some(u) = peer.and_then(|id| c.users.get(id)) {
                                     self.media.face(
                                         ui,
                                         center,
@@ -954,16 +1010,26 @@ impl App {
                                 if bw==0. && c.drafts.has(&ch.id){mark(ui,end,"pencil",16.,bad_color());}
  if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
                                 if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
-                                if r.clicked() && carry.is_none() {
+                                let peeking=peek::hold(&r,c,ch,center,14.);
+                                if !peeking && r.clicked() && carry.is_none() {
+                                    let keys = ui.input(|input| input.modifiers);
                                     if let Some(uid) = peer
+                                        && selected.is_empty() && !keys.shift && !keys.command && !keys.ctrl
                                         && r.interact_pointer_pos().is_some_and(|p| p.x < x + 36.)
                                     {
                                         profile = Some(uid.to_owned())
                                     } else {
-                                        open = Some(ch.id.clone())
+                                        let order: Vec<_> = rows.iter().filter_map(|(_, idx)| *idx).collect();
+                                        let at = rows[..i].iter().filter(|(_, idx)| idx.is_some()).count();
+                                        if !self.nav.select_row(c, &order, at, keys) {
+                                            open = Some(ch.id.clone())
+                                        }
                                     }
                                 }
-                                r.dnd_set_drag_payload(ch.id.clone());
+                                if !peeking && r.drag_started_by(PointerButton::Primary) {
+                                    let ids = if chosen { selected.clone() } else { vec![ch.id.clone()] };
+                                    nav::Chats::begin(&r, c, ids, None);
+                                }
                                 if r.dragged()
                                     && let Some(pos) = ctx.pointer_interact_pos()
                                 {
@@ -981,6 +1047,7 @@ impl App {
                                             .min((ui.ctx().content_rect().width() - 28.).max(156.)),
                                     );
                                     ui.spacing_mut().item_spacing.y = 2.;
+                                    peek::entry(ui,c,ch,l);
                                     if let Some(read)=read_menu(ui, l, c, ch) {
                                         mark_read = Some((ch.id.clone(),read));
                                         ui.close();
@@ -1000,7 +1067,7 @@ impl App {
                                             }
                                         },
                                     );
-                                    if let Some(a) = leave_menu(ui, c, ch, l) {
+                                    if let Some(a) = leave_menu(ui, c, ch, l, s.api.as_ref().map(|a|a.base.as_str())) {
                                         action = Some(a);
                                     }
                                 });
@@ -1089,16 +1156,18 @@ impl App {
                                 });
                             }
                             if let Some(target) = cat
-                                && let Some(id) = r.dnd_hover_payload::<String>()
-                                && let Some(ch) = by.get(id.as_str()).map(|i| &c.channels[*i])
+                                && let Some(payload) = r.dnd_hover_payload::<nav::Chats>()
+                                && nav::Chats::current(ctx,c).is_some()
+                                && let Some(group) = payload.channels()
+                                && group.iter().all(|id| by.get(id.as_str()).is_some_and(|&i| allowed(target, &c.channels[i])))
                                 && term.is_empty()
-                                && allowed(target, ch)
                             {
-                                let same = target.channel_ids.contains(&id) || prefs.projected(target).any(|x|x==id.as_ref());
+                                let same = group.iter().all(|id| target.channel_ids.contains(id)
+                                    || prefs.projected(target).any(|x| x == id));
                                 let to = entry.map(|i| c.channels[i].id.as_str());
                                 if !same
                                     || to.is_some_and(|dest| {
-                                        prefs.can_move(&target.id, std::slice::from_ref(&id), dest)
+                                        prefs.can_move(&target.id, group, dest)
                                     })
                                 {
                                     let below = same
@@ -1110,9 +1179,9 @@ impl App {
                                         if below { rect.bottom() } else { rect.top() },
                                         Stroke::new(2_f32, acc_color()),
                                     );
-                                    if r.dnd_release_payload::<String>().is_some() {
+                                    if r.dnd_release_payload::<nav::Chats>().is_some() {
                                         if !same {
-                                            action = Some(c.extra.moved(&id, &target.id, None))
+                                            action = Some(c.extra.moved_many(group, &target.id, None))
                                         } else if let Some(to) = to
                                             && let Some(k) =
                                                 cats.iter().position(|v| v.id == target.id)
@@ -1121,7 +1190,7 @@ impl App {
                                                 &target.id,
                                                 c,
                                                 &sequences[k],
-                                                std::slice::from_ref(&id),
+                                                group,
                                                 to,
                                                 below,
                                             )
@@ -1132,9 +1201,19 @@ impl App {
                         }
                     });
 
+                if action.is_some() || edit.is_some() {
+                    self.nav.clear_selection();
+                }
                 if let Some(id) = open {
-                    self.focus = true;
-                    s.open(id)
+                    s.dismiss();
+                    self.focus = !split::focus_pinned(ctx, s, &id);
+                    if self.focus {
+                        if id != s.chat.current || s.chat.parked_chat || s.chat.extra.context || s.chat.keep_unread {
+                            s.open(id);
+                        } else {
+                            s.began_reading();
+                        }
+                    }
                 }
                 if let Some(id) = profile {
                     s.profile(&id)
@@ -1420,11 +1499,23 @@ fn stable_divider() {
     }
 }
 
+pub(super) fn channel_url(c:&crate::controller::Chat,ch:&Channel,base:&str)->Option<String>{
+    if !matches!(ch.kind.as_str(),"O"|"P") || ch.delete_at!=0 || !rich::safe(base){return None}
+    let team_id=if ch.team_id.is_empty(){&c.team}else{&ch.team_id};
+    let team=&c.teams.iter().find(|t| t.id==*team_id)?.name;
+    if [team,&ch.name].iter().any(|s|s.is_empty() || matches!(s.as_str(),"."|"..") ||
+        !s.chars().all(|v|v.is_alphanumeric() || matches!(v,'-'|'_'|'.'))){return None}
+    let mut url=url::Url::parse(base).ok()?;
+    url.set_query(None);url.set_fragment(None);
+    url.path_segments_mut().ok()?.pop_if_empty().extend([team.as_str(),"channels",&ch.name]);
+    Some(url.into())
+}
 pub(super) fn leave_menu(
     ui: &mut Ui,
     c: &crate::controller::Chat,
     ch: &Channel,
     l: Lang,
+    base:Option<&str>,
 ) -> Option<Command> {
     let t = |a, b| l.t(a, b);
     ui.set_width(
@@ -1432,6 +1523,11 @@ pub(super) fn leave_menu(
             .max(234.)
             .min((ui.ctx().content_rect().width() - 28.).max(156.)),
     );
+    if let Some(link)=base.and_then(|b|channel_url(c,ch,b)) {
+        let copy=kit::command(ui,"link",t("Скопировать ссылку на канал","Copy channel link"),false,false);
+        if cfg!(test){ui.ctx().data_mut(|d|d.insert_temp(Id::new("qa_channel_copy"),copy.rect));}
+        if copy.clicked(){ ui.ctx().copy_text(link); ui.close(); }
+    }
     choices::notifications(ui, c, ch, l, true);
     if matches!(ch.kind.as_str(), "G" | "D") {
         let peer = ch.peer(&c.me.id);

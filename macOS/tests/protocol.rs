@@ -188,6 +188,24 @@ async fn password_mfa_and_redirect_safety() {
     job.await.unwrap()
 }
 #[tokio::test]
+async fn login_lockout_explains_429_without_losing_backoff() {
+    for (id, expected) in [
+        ("api.user.check_user_login_attempts.too_many.app_error", Error::LoginLocked),
+        ("api.user.check_user_login_attempts.too_many_ldap.app_error", Error::LoginLocked),
+        ("", Error::Rate(12)),
+    ] {
+        let (l, a) = local().await;
+        let server = tokio::spawn(async move {
+            let (s, _) = request(&l, "POST", "users/login").await;
+            reply(s, 429, "Retry-After: 12\r\n", &json!({"id": id}).to_string()).await;
+        });
+        let result = a.clone().login("sample", "unit-secret", "").await;
+        assert_eq!(result.err(), Some(expected));
+        server.await.unwrap();
+        assert!(matches!(a.me().await, Err(Error::Rate(_))));
+    }
+}
+#[tokio::test]
 async fn failure_classification_and_shared_backoff() {
     let (l, a) = local().await;
     let job = tokio::spawn(async move {
@@ -658,4 +676,30 @@ async fn channel_mute_round_trip() {
         assert_eq!(api.members(team).await.unwrap()[0].muted(), muted);
     }
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_sign_in_during_connect_is_not_a_certificate_error() {
+    for (status, expected) in [(407, Error::ProxyAuth), (502, Error::Network)] {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+                assert!(request.len() < 8192);
+            }
+            assert!(request.starts_with(b"CONNECT "));
+            let reply = format!("HTTP/1.1 {status} Proxy\r\nContent-Length: 0\r\n\r\n");
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::https(format!("http://{addr}")).unwrap())
+            .timeout(std::time::Duration::from_secs(5))
+            .build().unwrap();
+        let error = client.get("https://qa.example.invalid").send().await.unwrap_err();
+        server.await.unwrap();
+        assert_eq!(Error::from(error), expected);
+    }
 }
