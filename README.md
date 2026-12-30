@@ -15,10 +15,10 @@
 </p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · x86-64"></a>
 <br>
-<a href="#linux-x86-64"><img src="Assets/Badges/icon-linux.svg" width="22" height="22" align="absmiddle" alt="Установка для Linux"></a>&nbsp;<strong>Linux</strong> · DEB проверен на Ubuntu 24.04, RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a>
+<a href="#linux-x86-64"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/icon-linux.svg" width="22" height="22" align="absmiddle" alt="Установка для Linux"></a>&nbsp;<strong>Linux</strong> · DEB проверен на Ubuntu 24.04, RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a>
 </p>
 
 <hr>
