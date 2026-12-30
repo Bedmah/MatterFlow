@@ -11,14 +11,14 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <br>
-<strong>macOS</strong> · The ZIP includes the installer and a guide. <a href="#macos-12">Can’t open the installer?</a>
+<a href="#macos-12"><img src="../Assets/Badges/icon-macos.svg" width="22" height="22" align="absmiddle" alt="Installation on macOS"></a>&nbsp;<strong>macOS</strong> · The ZIP includes the installer and a guide. <a href="#macos-12">Can’t open the installer?</a>
 </p>
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
 <br>
-<strong>Linux</strong> · DEB tested on Ubuntu 24.04. RPM adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a>
+<a href="#linux-x86-64"><img src="../Assets/Badges/icon-linux.svg" width="22" height="22" align="absmiddle" alt="Installation on Linux"></a>&nbsp;<strong>Linux</strong> · DEB tested on Ubuntu 24.04. RPM adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a>
 </p>
 
 <hr>
