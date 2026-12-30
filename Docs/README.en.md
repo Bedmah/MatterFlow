@@ -12,9 +12,10 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
 </p>
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · Ubuntu 24.04 · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · Fedora 33–35 · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="../Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="../Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
 </p>
+<p>The DEB package was tested on Ubuntu 24.04. The RPM package was adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a></p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
 
 <p><strong>MatterFlow for Windows, macOS, Android and Linux includes the Russian Trusted Root CA certificate.</strong><br>
@@ -73,7 +74,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 
 Open two chats side by side or hold a chat avatar to preview messages without marking them as read. Folders, threads, search, notifications and clipboard images are supported. After a restart, the app reminds you to reselect files attached to a draft.
 
-Choose the [Ubuntu 24.04 DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) or the [Fedora 33–35 RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Both x86-64 builds support X11 and Wayland. [Install and update](#linux-x86-64) from the terminal. Run MatterFlow as your regular user.
+Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) or the [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Both x86-64 builds support X11 and Wayland. [Install and update](#linux-x86-64) from the terminal. Run MatterFlow as your regular user.
 
 ![MatterFlow for Linux](Screenshots/Linux/chat.png)
 

@@ -12,9 +12,10 @@
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.5 Beta · Android 9+ · APK"></a>
 </p>
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · Ubuntu 24.04 · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · Fedora 33–35 · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · x86-64"></a>
 </p>
+<p>Пакет DEB проверен на Ubuntu 24.04, а RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a></p>
 <p>В ZIP для Mac лежат установщик и инструкция. <a href="#macos-12">Что делать, если файл не открывается?</a></p>
 
 <p><strong>Корневой сертификат Минцифры РФ встроен в MatterFlow для Windows, macOS, Android и Linux.</strong><br>
@@ -73,7 +74,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 Откройте два чата рядом или удерживайте аватар для предпросмотра без отметки о прочтении. Работают папки, обсуждения, поиск, уведомления и вставка изображений из буфера обмена. При перезапуске клиент напомнит о файлах в черновике и попросит выбрать их заново.
 
-Выберите [DEB для Ubuntu 24.04](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) или [RPM для Fedora 33–35](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Обе сборки для x86-64 поддерживают X11 и Wayland. [Установка и обновление](#linux-x86-64) выполняются из терминала. Приложение запускается без sudo.
+Выберите [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) или [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Обе сборки для x86-64 поддерживают X11 и Wayland. [Установка и обновление](#linux-x86-64) выполняются из терминала. Приложение запускается без sudo.
 
 ![MatterFlow для Linux](Docs/Screenshots/Linux/chat.png)
 

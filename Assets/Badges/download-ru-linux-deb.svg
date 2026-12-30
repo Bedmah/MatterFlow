@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="270" height="118" viewBox="0 0 270 118" role="img" aria-label="Скачать DEB · Linux 0.0.2 Beta · Ubuntu 24.04 · x86-64">
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="118" viewBox="0 0 270 118" role="img" aria-label="Скачать DEB · Linux 0.0.2 Beta · x86-64">
   <defs>
     <linearGradient id="surface" x2="1" y2="1">
       <stop stop-color="#bf4e26"/><stop offset="1" stop-color="#88274d"/>
@@ -10,9 +10,9 @@
     <path d="M10 11l7 7-7 7m12 0h9"/>
   </g>
   <g fill="#fff" font-family="Arial, Helvetica, sans-serif">
-    <text x="73" y="33" font-size="21" font-weight="700">Linux · Ubuntu</text>
+    <text x="73" y="33" font-size="21" font-weight="700">Linux · DEB</text>
     <text x="73" y="53" font-size="14" opacity=".91">0.0.2 Beta</text>
-    <text x="19" y="77" font-size="14" opacity=".94">Ubuntu 24.04  ·  x86-64</text>
+    <text x="19" y="77" font-size="14" opacity=".94">x86-64  ·  X11 / Wayland</text>
     <path d="M18 86h234" stroke="white" stroke-opacity=".21"/>
     <text x="19" y="107" font-size="14" font-weight="700">Скачать DEB</text>
     <path d="M241 93v10m-5-5 5 5 5-5m-13 6v3h16v-3" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
