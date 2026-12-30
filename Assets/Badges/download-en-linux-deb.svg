@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="118" viewBox="0 0 270 118" role="img" aria-label="Download DEB · Linux 0.0.2 Beta · Ubuntu 24.04 · x86-64">
+  <defs>
+    <linearGradient id="surface" x2="1" y2="1">
+      <stop stop-color="#bf4e26"/><stop offset="1" stop-color="#88274d"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="268" height="116" rx="16" fill="url(#surface)" stroke="#fff" stroke-opacity=".22"/>
+  <g transform="translate(18 17)" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="1" y="1" width="40" height="34" rx="6"/>
+    <path d="M10 11l7 7-7 7m12 0h9"/>
+  </g>
+  <g fill="#fff" font-family="Arial, Helvetica, sans-serif">
+    <text x="73" y="33" font-size="21" font-weight="700">Linux · Ubuntu</text>
+    <text x="73" y="53" font-size="14" opacity=".91">0.0.2 Beta</text>
+    <text x="19" y="77" font-size="14" opacity=".94">Ubuntu 24.04  ·  x86-64</text>
+    <path d="M18 86h234" stroke="white" stroke-opacity=".21"/>
+    <text x="19" y="107" font-size="14" font-weight="700">Download DEB</text>
+    <path d="M241 93v10m-5-5 5 5 5-5m-13 6v3h16v-3" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

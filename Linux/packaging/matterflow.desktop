@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MatterFlow
+Comment=Desktop client for Mattermost
+Comment[ru]=Клиент Mattermost
+Exec=matterflow %u
+TryExec=matterflow
+Icon=matterflow
+Terminal=false
+StartupWMClass=matterflow
+Categories=Network;InstantMessaging;
+MimeType=x-scheme-handler/mattermost;

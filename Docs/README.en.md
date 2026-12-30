@@ -3,7 +3,7 @@
 <img src="../Assets/Logo/mark.svg" width="72" height="72" alt="">
 
 <h1>MatterFlow</h1>
-<p><strong>Independent Mattermost client for Windows, macOS and Android</strong><br>
+<p><strong>Independent Mattermost client for Windows, macOS, Android and Linux</strong><br>
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p>
@@ -11,17 +11,22 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
 </p>
+<p>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · Ubuntu 24.04 · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.2/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · Fedora 33–35 · x86-64"></a>
+</p>
 <p>Mac download includes the PKG and a guide. <a href="#macos-12">Can’t open the installer?</a></p>
 
-<p><strong>MatterFlow for Windows, macOS and Android includes the Russian Trusted Root CA certificate.</strong><br>
-If your server requires it, enable it on the Mattermost sign-in screen. No system-wide installation is needed.</p>
+<p><strong>MatterFlow for Windows, macOS, Android and Linux includes the Russian Trusted Root CA certificate.</strong><br>
+You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-026-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-026-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for macOS across all releases" title="Package downloads for macOS across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a></p>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for macOS across all releases" title="Package downloads for macOS across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/macos.svg"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Linux across all releases" title="Package downloads for Linux across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/linux.svg"></a></p>
 </div>
 
 ## Windows 0.2.6 Beta
@@ -64,6 +69,14 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 
 ![MatterFlow for macOS](Screenshots/macOS/chat.png)
 
+## Linux 0.0.2 Beta
+
+Open two chats side by side or hold a chat avatar to preview messages without marking them as read. Folders, threads, search, notifications and clipboard images are supported. After a restart, the app reminds you to reselect files attached to a draft.
+
+Choose the [Ubuntu 24.04 DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) or the [Fedora 33–35 RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Both x86-64 builds support X11 and Wayland. [Install and update](#linux-x86-64) from the terminal. Run MatterFlow as your regular user.
+
+![MatterFlow for Linux](Screenshots/Linux/chat.png)
+
 ## Installation
 
 | Platform | Release | Source | Verification |
@@ -71,6 +84,7 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 | Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
 | Android 9+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SBOM.json) |
 | macOS 12+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.5) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) |
+| Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
 
 ### Windows x64
 
@@ -98,6 +112,26 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 **If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.
 
 Stop if the file is damaged or macOS reports malware. For managed devices, contact your administrator. [Apple’s guidance](https://support.apple.com/en-us/102445)
+
+### Linux x86-64
+
+Quit MatterFlow, including the tray icon. In the folder containing the downloaded package, run the command for your distribution.
+
+**Ubuntu 24.04**
+
+```bash
+sudo apt install ./matterflow_0.0.2_amd64.deb
+```
+
+**Fedora 33–35**
+
+```bash
+sudo dnf install ./matterflow-0.0.2-1.x86_64.rpm
+```
+
+For updates, download the new package and change the filename in the command. If you already have a test build of 0.0.2, use `sudo apt install --reinstall` or `sudo dnf reinstall` with the package path. Launch MatterFlow from the applications menu or run `matterflow`.
+
+These beta packages are unsigned. Check the SHA-256 sums in the table above. Fedora 33–35 require an archive mirror with updates. Fedora 33 needs Mesa 20.3.5 or later.
 
 ## What’s new in 0.2.6 Beta
 
@@ -151,7 +185,7 @@ In Mattermost, one check means the server accepted the message. Two checks in a 
 
 ## Documentation in Russian
 
-[Windows source](../Windows/) · [Project structure](README.md) · [Report an issue](https://github.com/Bedmah/MatterFlow/issues)
+[Windows source](../Windows/) · [Linux guide](../Linux/) · [Linux build instructions](../Linux/RELEASE.md) · [Project structure](README.md) · [Report an issue](https://github.com/Bedmah/MatterFlow/issues)
 
 [Jira](Windows/JIRA.md) · [Active Directory](Windows/AD.md) · [Network access and data storage](Windows/SECURITY-AD-JIRA.md)
 

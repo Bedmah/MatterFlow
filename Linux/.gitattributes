@@ -1,0 +1,5 @@
+assets/spell/frequency-*.txt -text
+assets/spell/hunspell/** linguist-vendored=true
+assets/names/trigrams.bin binary
+assets/*.der binary
+*.sh text eol=lf

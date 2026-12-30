@@ -1,0 +1,9 @@
+**
+!LICENSE
+!Docs/Windows/licenses/
+!Docs/Windows/licenses/**
+!Linux/
+!Linux/**
+Linux/target
+Linux/releases
+Linux/**/*.log
