@@ -15,11 +15,13 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 </p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="../Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="../Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/986d0560e69d3834d2e723a8b026c0a3a2139325/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
 <br>
 <strong>Linux</strong> · DEB tested on Ubuntu 24.04. RPM adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a>
 </p>
+
+<hr>
 
 <p><strong>MatterFlow for Windows, macOS, Android and Linux includes the Russian Trusted Root CA certificate.</strong><br>
 You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>
