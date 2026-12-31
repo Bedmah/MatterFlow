@@ -116,6 +116,7 @@ impl Controller {
         if !older && !forward {
             c.extra.cache.entry(id.clone()).or_default();
             c.check_side_tail(0);
+            c.split.check.begin();
         }
         let t = c.extra.cache.entry(id.clone()).or_default();
         if !older && !forward {
@@ -196,6 +197,7 @@ impl Controller {
         } else if c.split.advancing {
             t.newer = page.after.filter(|edge| Some(edge) != t.newer.as_ref());
         } else {
+            c.split.check.guard_refresh(t, &page.posts);
             t.prepare_recent(&page.posts, page.before);
         }
         for pos in c.removals.for_channel(&id) {
@@ -206,7 +208,11 @@ impl Controller {
         }
         c.split.advancing = false;
         c.split.loaded = true;
-        if !older { c.check_side_tail(delivered); }
+        if !older {
+            let terminal = t.newer.is_none() && (delivered > 0 || t.before.is_none());
+            c.check_side_tail(delivered);
+            c.split.check.finish_page(delivered, terminal);
+        }
         c.split.error = None;
         self.replay_reactions();
         self.profiles();

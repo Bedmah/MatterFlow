@@ -520,7 +520,15 @@ impl App {
                 if names.is_empty() {
                     ui.label(small(t("Нет подходящих эмодзи", "No matching emoji")));
                 }
+                // A pointer jump before mouse-down is not a drag of the grid.
+                let source = if ui.input(|i| i.any_touches()) {
+                    egui::scroll_area::ScrollSource::ALL
+                } else {
+                    egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                };
                 ScrollArea::vertical()
+                    .scroll_source(source)
                     .id_salt(("emojis", ex.picker_group, query))
                     .max_height((ctx.content_rect().height() - 268.).clamp(66., 276.))
                     .show_rows(ui, 36., names.len().div_ceil(10), |ui, range| {

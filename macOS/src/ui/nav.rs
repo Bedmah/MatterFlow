@@ -1859,9 +1859,18 @@ fn row(
     );
     let w = if primary {pair(ui,pos2(end,mid+11.),info,&c.signals,None)}else{0.};
     let draft = c.drafts.get(&ch.id);
+    let attached = c.attached.get(&ch.id).map_or(0, Vec::len);
     let preview = if !draft.is_empty() {
         format!("{}  {}", l.t("Черновик", "Draft"), snippet(draft))
-    } else if c.deleted_tail(ch).is_some(){l.t("Сообщение удалено","Message deleted").into()
+    } else if attached > 0 {
+        format!(
+            "{} · {} {}",
+            l.t("Черновик", "Draft"),
+            l.t("Вложения", "Attachments"),
+            attached
+        )
+    } else if c.deleted_tail(ch).is_some() {
+        l.t("Сообщение удалено", "Message deleted").into()
     } else if let Some(post) = last {
         let value = post_snippet(s, post, l, cards);
         if ch.kind!="D" && post.user_id!=c.me.id && ui.is_rect_visible(r) && !post.user_id.is_empty(){c.view.seen(ui.ctx(),&post.user_id,0)}
@@ -1876,7 +1885,7 @@ fn row(
         pos2(x, mid + 11.),
         &preview,
         font(13.),
-        if draft.is_empty() {
+        if draft.is_empty() && attached == 0 {
             dim_color()
         } else {
             bad_color()

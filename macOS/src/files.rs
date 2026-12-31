@@ -2,6 +2,57 @@ use crate::api::{Error, Result};
 use std::io::{Read, Write};
 use std::path::Path;
 
+/// A local selection is sampled off the UI thread, once, and shared across
+/// retries. Neither bytes nor paths are persisted in the draft checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub(crate) size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+impl Stamp {
+    pub(crate) fn read(m: &std::fs::Metadata) -> Result<Self> {
+        if !m.is_file() || m.len() == 0 {
+            return Err(Error::LocalFile);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if m.file_attributes() & 0x400 != 0 {
+                return Err(Error::LocalFile);
+            }
+        }
+        Ok(Self {
+            size: m.len(),
+            modified: m.modified().map_err(|_| Error::LocalFile)?,
+            created: m.created().ok(),
+        })
+    }
+}
+#[derive(Clone)]
+pub struct Selection(tokio::sync::watch::Receiver<Option<Result<Stamp>>>);
+impl Selection {
+    pub fn begin(path: std::path::PathBuf, rt: &tokio::runtime::Runtime) -> Self {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        rt.spawn_blocking(move || {
+            let sample = local(&path).and_then(|_| {
+                let meta = path.symlink_metadata().map_err(|_| Error::LocalFile)?;
+                Stamp::read(&meta)
+            });
+            let _ = tx.send(Some(sample));
+        });
+        Self(rx)
+    }
+    pub(crate) async fn stamp(&self) -> Result<Stamp> {
+        let mut rx = self.0.clone();
+        let data = *rx
+            .wait_for(|x| x.is_some())
+            .await
+            .map_err(|_| Error::LocalFile)?;
+        data.ok_or(Error::LocalFile)?
+    }
+}
+
 pub const SIZE: usize = 16 * 1024 * 1024;
 pub fn safe_name(name: &str) -> String {
     // Preserve the original suffix. Reject shell metadata that Explorer may
@@ -150,6 +201,40 @@ mod tests {
         assert_eq!(safe_name("..\\..\\CON.ps1"), "_CON.ps1");
         assert!(safe_name("desktop.ini").ends_with(".download"));
         assert!(safe_name("x.URL").ends_with(".download"));
+    }
+    #[test]
+    fn drafts27_upload_checks_open_file_after_config() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Duration, timeout};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("mf-source-{:032x}.txt", rand::random::<u128>()));
+        save(&path, b"initial").unwrap();
+        let selection = Selection::begin(path.clone(), &rt);
+        rt.block_on(async {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = crate::api::Api::new(&format!("http://{}",socket.local_addr().unwrap())).unwrap();
+            let upload = async {
+                api.upload_selected(&"r".repeat(26), &path, Some(&selection), |_, _| {}).await
+            };
+            let server = async {
+                let (mut client, _) = socket.accept().await.unwrap();
+                let mut header = vec![];
+                while !header.ends_with(b"\r\n\r\n") && header.len() < 16384 {
+                    header.push(client.read_u8().await.unwrap());
+                }
+                assert!(header.starts_with(b"GET /api/v4/config/client"));
+                std::fs::write(&path, b"different contents").unwrap();
+                client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}").await.unwrap();
+            };
+            let (r, ()) = timeout(Duration::from_secs(5), async { tokio::join!(upload, server) }).await.unwrap();
+            assert!(matches!(r, Err(Error::FileChanged)));
+            assert!(timeout(Duration::from_millis(50), socket.accept()).await.is_err());
+        });
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn does_not_overwrite() {

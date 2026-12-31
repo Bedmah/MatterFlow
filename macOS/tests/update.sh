@@ -36,9 +36,9 @@ int main(int argc,char **argv){
 C
 echo Keep > "$lab/profile"
 mkdir -p "$lab/download" "$lab/new"
-for v in 0.0.4 0.0.5;do
+for v in 0.0.5 0.0.6;do
   root="$lab"
-  if [[ "$v" == 0.0.5 ]];then root="$lab/new";fi
+  if [[ "$v" == 0.0.6 ]];then root="$lab/new";fi
   a="$root/MatterFlow.app"; c="$a/Contents"
   mkdir -p "$c/MacOS" "$c/Resources"
   cp Info.plist "$c/Info.plist"
@@ -53,7 +53,7 @@ for v in 0.0.4 0.0.5;do
   codesign --force --sign - "$a"
 done
 ditto -c -k --keepParent "$lab/new/MatterFlow.app" "$lab/download/update.zip"
-swift "$lab/sign.swift" sign "$lab/key" "$lab/pub" "$lab/download/update.zip" 0.0.5
+swift "$lab/sign.swift" sign "$lab/key" "$lab/pub" "$lab/download/update.zip" 0.0.6
 mv "$lab/download/update.zip.sig" "$lab/download/update.sig"
 # Serve only the fixture payload on loopback. Nothing under the signing directory is served.
 python3 - "$lab" <<'PYHTTP'
@@ -81,32 +81,32 @@ with HTTPServer(('127.0.0.1',0),Local) as server:
         server.shutdown()
 PYHTTP
 helper="$lab/MatterFlow.app/Contents/MacOS/MFUpdate"
-"$helper" verify "$lab/download" 0.0.5
-if "$helper" verify "$lab/download" 0.0.4;then exit 2;fi
+"$helper" verify "$lab/download" 0.0.6
+if "$helper" verify "$lab/download" 0.0.5;then exit 2;fi
 chmod 500 "$lab"
 result=0
-"$helper" verify "$lab/download" 0.0.5 || result=$?
+"$helper" verify "$lab/download" 0.0.6 || result=$?
 chmod 700 "$lab"
 test "$result" = 5
 cp "$lab/download/update.zip" "$lab/good"
 printf 'broken' >>"$lab/download/update.zip"
-if "$helper" verify "$lab/download" 0.0.5;then exit 3;fi
+if "$helper" verify "$lab/download" 0.0.6;then exit 3;fi
 cp "$lab/good" "$lab/download/update.zip"
 cp "$lab/download/update.sig" "$lab/sig"
 printf 'x' >>"$lab/download/update.sig"
-if "$helper" verify "$lab/download" 0.0.5;then exit 4;fi
+if "$helper" verify "$lab/download" 0.0.6;then exit 4;fi
 cp "$lab/sig" "$lab/download/update.sig"
 echo 'Signature, damage and downgrade checks OK'
 python3 - "$helper" "$lab/download" <<'PY'
 import subprocess,sys
-child=subprocess.Popen([sys.argv[1],"install",sys.argv[2],"0.0.5"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+child=subprocess.Popen([sys.argv[1],"install",sys.argv[2],"0.0.6"],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
 assert child.stdout.readline()==b"READY\n"
 child.stdin.write(b"COMMIT\n")
 child.stdin.close()
 PY
 for i in {1..70}; do [[ -f "$lab/restarted" ]] && break; sleep 0.25; done
 sleep 3
-test "$(cat "$lab/restarted")" = 0.0.5
-test "$(plutil -extract CFBundleShortVersionString raw "$lab/MatterFlow.app/Contents/Info.plist")" = 0.0.5
+test "$(cat "$lab/restarted")" = 0.0.6
+test "$(plutil -extract CFBundleShortVersionString raw "$lab/MatterFlow.app/Contents/Info.plist")" = 0.0.6
 test -z "$(find "$lab" -maxdepth 1 -name '.MatterFlow-*' -print)"
 echo "Swap, launch, confirmation, cleanup, retained profile OK"

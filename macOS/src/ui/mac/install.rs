@@ -173,16 +173,23 @@ fn prepare(dir: tempfile::TempDir, v: String) -> ResultJob<ChildStdin> {
     Ok(input)
 }
 fn busy(s: &Controller) -> bool {
-    use crate::controller::Delivery;
     s.running("download")
         || s.relay.busy_update()
         || s.transfer.busy()
-        || s.chat.outbox.values().any(|p| {
-            matches!(
-                p.state,
-                Delivery::Uploading | Delivery::Sending | Delivery::Retry
-            )
-        })
+        || s.delivery_busy()
+        || s.running("worksave")
+        || s.running("clipboard")
+}
+fn work_at_risk(s: &Controller) -> bool {
+    let c = &s.chat;
+    c.volatile_work()
+        || ((!s.saved_ok
+            || s.isolated
+            || c.draft_storage_blocked()
+            || s.error == Some(matterflow::api::Error::DraftStorage))
+            && (!c.outbox.is_empty()
+                || c.drafts.entries().any(|(_, t)| !t.is_empty())
+                || !c.drafts.1.is_empty()))
 }
 #[derive(Default)]
 struct Install {
@@ -192,6 +199,8 @@ struct Install {
     receive: Option<Receiver<ResultJob<tempfile::TempDir>>>,
     ready: Option<tempfile::TempDir>,
     restart: bool,
+    risk: bool,
+    accepted: bool,
     staging: Option<Receiver<ResultJob<ChildStdin>>>,
     problem: Option<Problem>,
 }
@@ -254,10 +263,19 @@ impl Install {
                 Err(e) => self.problem = Some(e),
             }
         }
+        self.risk = (self.ready.is_some() || self.staging.is_some())
+            && (work_at_risk(s) || d.natives.values().any(|n| work_at_risk(&n.state)));
+        if !self.risk {
+            self.accepted = false;
+        }
+        if self.risk && !self.accepted && self.staging.is_none() {
+            self.restart = false;
+            return;
+        }
         if !self.restart && self.staging.is_none() {
             return;
         }
-        if busy(s) || d.natives.values().any(|n| busy(&n.state)) {
+        if (self.risk && !self.accepted) || busy(s) || d.natives.values().any(|n| busy(&n.state)) {
             self.restart = false;
             self.staging = None;
             self.problem = Some(Problem::Transfer);
@@ -319,7 +337,17 @@ impl Install {
             } else {
                 l.t("Перезапустить и обновить", "Restart and update")
             };
-            if ui.add(primary(label)).clicked() {
+            if self.risk {
+                ui.label(small(l.t("После перезапуска можно потерять вложения или несохранённые черновики в одном из аккаунтов.", "Restarting may discard attachments or unsaved drafts in one of your accounts.")));
+                ui.checkbox(
+                    &mut self.accepted,
+                    l.t("Продолжить без сохранения", "Continue without saving"),
+                );
+            }
+            if ui
+                .add_enabled(!self.risk || self.accepted, primary(label))
+                .clicked()
+            {
                 self.restart = true;
             }
         } else if ui.add(primary(l.t("Обновить", "Update"))).clicked() {

@@ -575,6 +575,7 @@ impl Manager {
                             self.view.note_page = d.notes.len() / 25;
                             self.view.focus_notes = true;
                         }
+                        d.partial |= p.partial;
                         d.notes.append(&mut p.notes);
                         d.more = p.more;
                         d.denied = p.denied;
@@ -1395,16 +1396,45 @@ mod tests {
     }
 }
 
-pub(super) fn preferences(ui:&mut Ui,cfg:&mut services::Prefs){
-    if cfg.jira.base.is_empty(){return;}
-    kit::section(ui,"Отображение Jira");
-    let mut tab=!cfg.hide_jira_tab;
-    let mut badges=!cfg.hide_jira_badges;
-    let mut cards=!cfg.hide_jira_cards;
-    let mut alerts=!cfg.mute_jira;
-    kit::setting(ui,"list","Вкладка Jira","В верхней панели. Заявки остаются доступны из профилей и папки.",&mut tab);
-    kit::setting(ui,"at-sign","Значки Jira","На аватарах сотрудников",&mut badges);
-    kit::setting(ui,"users-round","Заявки в профилях","Активные заявки сотрудника",&mut cards);
-    kit::setting(ui,"bell","Уведомления Jira","С учётом выбранных событий и режима тишины",&mut alerts);
-    cfg.hide_jira_tab=!tab;cfg.hide_jira_badges=!badges;cfg.hide_jira_cards=!cards;cfg.mute_jira=!alerts;
+pub(super) fn preferences(ui: &mut Ui, cfg: &mut services::Prefs) {
+    if cfg.jira.base.is_empty() {
+        return;
+    }
+    kit::section(ui, "Отображение Jira");
+    let mut tab = !cfg.hide_jira_tab;
+    let mut badges = !cfg.hide_jira_badges;
+    let mut cards = !cfg.hide_jira_cards;
+    let mut alerts = !cfg.mute_jira;
+    kit::setting(
+        ui,
+        "list",
+        "Вкладка Jira",
+        "В верхней панели. Заявки остаются доступны из профилей и папки.",
+        &mut tab,
+    );
+    kit::setting(
+        ui,
+        "at-sign",
+        "Значки Jira",
+        "На аватарах сотрудников",
+        &mut badges,
+    );
+    kit::setting(
+        ui,
+        "users-round",
+        "Заявки в профилях",
+        "Активные заявки сотрудника",
+        &mut cards,
+    );
+    kit::setting(
+        ui,
+        "bell",
+        "Уведомления Jira",
+        "С учётом выбранных событий и режима тишины",
+        &mut alerts,
+    );
+    cfg.hide_jira_tab = !tab;
+    cfg.hide_jira_badges = !badges;
+    cfg.hide_jira_cards = !cards;
+    cfg.mute_jira = !alerts;
 }

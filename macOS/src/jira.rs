@@ -374,6 +374,8 @@ pub struct Issue {
     pub category: String,
     pub selection: Match,
     pub selected: String,
+    // In automatic mode an omitted project picker is not an explicit clear.
+    pub returned_pickers: Vec<String>,
     pub summary: String,
     pub state: String,
     pub done: bool,
@@ -432,6 +434,7 @@ impl Issue {
             category: text(&cat["key"]),
             selection: Match::Off,
             selected: String::new(),
+            returned_pickers: Vec::new(),
             summary,
             state,
             done,
@@ -452,7 +455,9 @@ impl Issue {
             .into(),
             rank: text(&f["priority"]["id"]).parse().unwrap_or(u64::MAX),
             author,
-            reporter_present:f.get("reporter").is_some(),
+            reporter_present: f
+                .get("reporter")
+                .is_some_and(|v| v.is_null() || login_ok(&user_login(v))),
             users,
             when: stamp(&updated),
             born: stamp(&created),
@@ -472,15 +477,43 @@ pub struct Board {
     pub comments_limited: bool,
 }
 impl Board {
-    pub fn complete_after(&self,previous:&Self)->bool{
-        if previous.items.is_empty(){return true}
-        let old=previous.items.iter().map(|r|(&r.key,r)).collect::<HashMap<_,_>>();
-        self.items.iter().all(|r|{
-            let Some(p)=old.get(&r.key)else{return true};
-            (r.done || ((!p.reporter_present||r.reporter_present)
-                && !(p.selection==Match::Found && matches!(r.selection,Match::Invalid|Match::Missing|Match::Ambiguous))))
-                && (p.state.is_empty()||!r.state.is_empty())
-                && (p.summary.is_empty()||!r.summary.is_empty())
+    pub fn complete_after(&self, previous: &Self) -> bool {
+        if previous.items.is_empty() {
+            return true;
+        }
+        let old = previous
+            .items
+            .iter()
+            .map(|r| (&r.key, r))
+            .collect::<HashMap<_, _>>();
+        self.items.iter().all(|r| {
+            let Some(p) = old.get(&r.key) else {
+                return true;
+            };
+            if !r.done
+                && !p.selected.is_empty()
+                && (p.selection == Match::Found || p.users.iter().any(|u| login_ok(&u.login)))
+                && matches!(r.selection, Match::Empty | Match::Found)
+                && p.selected != r.selected
+                && !r.returned_pickers.contains(&p.selected)
+            {
+                return false;
+            }
+            (r.done
+                || ((!p.reporter_present || r.reporter_present)
+                    && !(matches!(
+                        r.selection,
+                        Match::Invalid | Match::Missing | Match::Ambiguous
+                    ) && (p.selection == Match::Found
+                        || p.users.iter().any(|old| {
+                            login_ok(&old.login)
+                                && !r
+                                    .users
+                                    .iter()
+                                    .any(|u| u.login.eq_ignore_ascii_case(&old.login))
+                        })))))
+                && (p.state.is_empty() || !r.state.is_empty())
+                && (p.summary.is_empty() || !r.summary.is_empty())
         })
     }
     pub fn reindex(&mut self, cfg: &Config) {
@@ -816,7 +849,17 @@ impl ClientV2 {
                 .await?;
             let rows = page["issues"].as_array().ok_or(Fault::Format)?;
             let total = page["total"].as_u64().ok_or(Fault::Format)? as usize;
-            if expected.replace(total).is_some_and(|n|n!=total)||offset+rows.len()>total||page["isLast"]==true&&offset+rows.len()<total||page["warningMessages"].as_array().is_some_and(|v|!v.is_empty()){return Err(Fault::Format)}
+            if expected.replace(total).is_some_and(|n| n != total)
+                || offset + rows.len() > total
+                || page
+                    .get("isLast")
+                    .is_some_and(|last| last.as_bool() != Some(offset + rows.len() == total))
+                || page["warningMessages"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return Err(Fault::Format);
+            }
             if total > LIMIT || offset + rows.len() > LIMIT {
                 return Err(Fault::Size);
             }
@@ -830,6 +873,13 @@ impl ClientV2 {
                 let mut item = Issue::parse(row, cf)?;
                 item.selection = selection;
                 item.selected = cf.unwrap_or_default().into();
+                if matches!(selection, Match::Empty | Match::Found) {
+                    item.returned_pickers = ids
+                        .iter()
+                        .filter(|id| row["fields"].get(id.as_str()).is_some())
+                        .cloned()
+                        .collect();
+                }
                 if !keys.insert(item.key.clone()) {
                     return Err(Fault::Format);
                 }
@@ -853,7 +903,7 @@ impl ClientV2 {
         start: usize,
         count: usize,
         newest: bool,
-    ) -> R<(Vec<Note>, bool)> {
+    ) -> R<(Vec<Note>, bool, bool)> {
         let data = self
             .get(
                 &format!("issue/{key}/comment"),
@@ -877,8 +927,13 @@ impl ClientV2 {
             return Err(Fault::Format);
         }
         let more = total > (start + list.len()) as u64;
-        let notes = list
+        let mut unique = HashSet::new();
+        let notes: Vec<_> = list
             .iter()
+            .filter(|c| {
+                let id = text(&c["id"]);
+                id.is_empty() || unique.insert(id)
+            })
             .map(|c| {
                 let created = text(&c["created"]);
                 Note {
@@ -893,7 +948,8 @@ impl ClientV2 {
                 }
             })
             .collect();
-        Ok((notes, more))
+        let partial = notes.len() != list.len() || (start + list.len()) as u64 > total;
+        Ok((notes, more && !partial, partial))
     }
     pub async fn detail(&self, key: &str, start: usize) -> R<Detail> {
         if !issue_key(key) {
@@ -910,7 +966,8 @@ impl ClientV2 {
             detail = Detail::parse(&payload, &self.root)?;
         }
         match self.notes(key, start, 25, false).await {
-            Ok((notes, more)) => {
+            Ok((notes, more, partial)) => {
+                detail.partial |= partial;
                 detail.notes = notes;
                 detail.more = more;
             }
@@ -968,8 +1025,10 @@ impl ClientV2 {
     ) -> R<(Board, Vec<String>, Vec<String>)> {
         let (who, fields, _) = self.probe().await?;
         let items = match self.list(cfg, &fields, true).await {
-            Err(Fault::Missing | Fault::Denied) if !requested(cfg, &fields)?.is_empty() => {
-                if prev.is_some(){return Err(Fault::Format)}
+            Err(e @ (Fault::Missing | Fault::Denied)) if !requested(cfg, &fields)?.is_empty() => {
+                if prev.is_some() {
+                    return Err(e);
+                }
                 self.list(cfg, &fields, false).await?
             }
             r => r?,
@@ -1005,7 +1064,8 @@ impl ClientV2 {
                     }
                     checked += 1;
                     match self.notes(&item.key, 0, 5, true).await {
-                        Ok((notes, _)) => {
+                        Ok((notes, _, partial)) => {
+                            board.comments_limited |= partial;
                             if notes.iter().any(|n| {
                                 n.time > then
                                     && n.time <= item.when
@@ -1055,6 +1115,56 @@ mod tests {
     }
     fn row(k: &str, cat: &str, when: &str) -> Value {
         json!({"key":k,"fields":{"summary":"Test","updated":when,"reporter":{"name":"Alice","displayName":"A"},"status":{"name":"Custom","statusCategory":{"key":cat}},"customfield_42":[{"name":"bob"},{"name":"alice"},{"name":"Clara"},{"displayName":"not_a_login"}]}})
+    }
+    #[tokio::test]
+    async fn ambiguous_empty_picker_requires_original_key() {
+        let mut fs = field();
+        fs.as_array_mut()
+            .unwrap()
+            .push(json!({"id":"customfield_43","name":"User","schema":{"type":"user"}}));
+        let fields = fields(&fs).unwrap();
+        let mut orig = row("QA-2", "new", T1);
+        orig["fields"]["customfield_43"] = Value::Null;
+        let mut missing = orig.clone();
+        missing["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("customfield_42");
+        let mut clear = orig.clone();
+        clear["fields"]["customfield_42"] = Value::Null;
+        let steps = [orig, missing, clear]
+            .into_iter()
+            .map(|issue| {
+                (
+                    "search?",
+                    200,
+                    json!({"startAt":0,"total":1,"issues":[issue]}),
+                )
+            })
+            .collect();
+        let (cfg, client, job) = fixture(steps).await;
+        let mut prev = Board::default();
+        prev.items = client.list(&cfg, &fields, true).await.unwrap();
+        assert_eq!(prev.items[0].selected, "customfield_42");
+        assert!(!prev.items[0].users.is_empty());
+        let mut next = Board::default();
+        next.items = client.list(&cfg, &fields, true).await.unwrap();
+        assert!(!next.complete_after(&prev));
+        next.items = client.list(&cfg, &fields, true).await.unwrap();
+        assert!(next.complete_after(&prev));
+        assert!(next.items[0].users.is_empty());
+        job.await.unwrap();
+    }
+    #[tokio::test]
+    async fn repeated_comment_id_warns_and_stops_paging() {
+        let (_, client, job) = fixture(vec![
+            ("issue/QA-1?",200,json!({"fields":{"description":"Demo","attachment":[]}})),
+            ("comment?",200,json!({"startAt":0,"total":4,"comments":[{"id":"11","body":"one"},{"id":"11","body":"one"},{"id":"12","body":"two"}]}))
+        ]).await;
+        let d = client.detail("QA-1", 0).await.unwrap();
+        assert!(d.partial && !d.more);
+        assert_eq!(d.notes.len(), 2);
+        job.await.unwrap();
     }
     #[tokio::test]
     async fn project_picker_verification() {
@@ -1377,6 +1487,107 @@ mod tests {
         assert!(client.detail("../escape", 0).await.is_err());
         assert_eq!(client.probe().await.err(), Some(Fault::Network));
     }
+
+    fn check_j_steps(issues: Vec<Value>, status: u16) -> Vec<Step> {
+        vec![
+            ("/myself", 200, json!({"name":"qa_owner"})),
+            ("/field", 200, field()),
+            (
+                "startAt=0",
+                status,
+                json!({"startAt":0,"total":issues.len(),"issues":issues}),
+            ),
+        ]
+    }
+    fn check_j_item(reporter: Value, users: Value) -> Value {
+        let mut item = row("SYN-1", "new", T1);
+        item["fields"]["reporter"] = reporter;
+        item["fields"]["customfield_42"] = users;
+        item
+    }
+    #[tokio::test]
+    async fn check_jira_mixed_user_field_retains_confirmed_on_partial() {
+        let orig = check_j_item(
+            json!({"name":"orig"}),
+            json!([{"name":"employee1"},{"displayName":"opaque"}]),
+        );
+        let mut removed = orig.clone();
+        removed["fields"]
+            .as_object_mut()
+            .unwrap()
+            .remove("customfield_42");
+        let mut steps = check_j_steps(vec![orig], 200);
+        steps.extend(check_j_steps(vec![removed], 200));
+        let (mut c, client, job) = fixture(steps).await;
+        c.comments = false;
+        let (first, _, _) = client.sync(&c, None).await.unwrap();
+        assert_eq!(first.index["employee1"], [0]);
+        assert!(!first.index.contains_key("opaque"));
+        assert!(first.field_unavailable);
+        let (second, _, _) = client.sync(&c, Some(first.snapshot())).await.unwrap();
+        job.await.unwrap();
+
+        assert!(
+            !second.complete_after(&first),
+            "partial API response dropped previously confirmed User"
+        );
+    }
+    #[tokio::test]
+    async fn check_jira_malformed_reporter_keeps_board() {
+        let orig = check_j_item(json!({"name":"orig"}), json!([{"name":"employee1"}]));
+        let malformed = check_j_item(
+            json!({"displayName":"name only"}),
+            json!([{"name":"employee1"}]),
+        );
+        let mut steps = check_j_steps(vec![orig], 200);
+        steps.extend(check_j_steps(vec![malformed], 200));
+        let (mut c, client, job) = fixture(steps).await;
+        c.comments = false;
+        let (first, _, _) = client.sync(&c, None).await.unwrap();
+        assert_eq!(first.index["orig"], [0]);
+        let (second, _, _) = client.sync(&c, Some(first.snapshot())).await.unwrap();
+        job.await.unwrap();
+        assert!(!second.index.contains_key("orig"));
+        assert!(
+            !second.complete_after(&first) || second.field_unavailable,
+            "disappearance of reporter login went unnoticed"
+        );
+    }
+    #[tokio::test]
+    async fn check_jira_403_and_503_are_distinct() {
+        let orig = check_j_item(json!({"name":"orig"}), json!([{"name":"employee1"}]));
+        let mut steps = check_j_steps(vec![orig.clone()], 200);
+        for code in [503u16, 429, 403, 401] {
+            steps.extend(check_j_steps(vec![], code));
+        }
+        steps.extend(check_j_steps(vec![orig], 200));
+        let (mut c, client, job) = fixture(steps).await;
+        c.comments = false;
+        let (first, _, _) = client.sync(&c, None).await.unwrap();
+        assert_eq!(first.index["employee1"], [0]);
+        let mut errors = vec![];
+        for _ in 0..4 {
+            errors.push(client.sync(&c, Some(first.snapshot())).await.err().unwrap());
+        }
+        let (last, _, _) = client.sync(&c, Some(first.snapshot())).await.unwrap();
+        job.await.unwrap();
+        assert!(last.complete_after(&first));
+        assert_eq!(last.index, first.index);
+
+        assert!(
+            matches!(
+                errors[..],
+                [
+                    Fault::Network,
+                    Fault::Limit(65),
+                    Fault::Denied,
+                    Fault::Token
+                ]
+            ),
+            "403 from /search should not become a format error"
+        );
+    }
+
     #[tokio::test]
     async fn sync_changes_and_partial_pages_keep_last_complete_index() {
         let first=row("OPS-1","new",T1);
@@ -1469,6 +1680,44 @@ mod tests {
         let d = client.detail("OPS-1", 1).await.unwrap();
         assert!(!d.more && d.notes[0].body == "Second");
         job.await.unwrap();
+    }
+    #[tokio::test]
+    async fn jira27_inconsistent_last_page_preserves_board() {
+        let mut steps = Vec::new();
+        let mut initial = row("QA-2", "new", T2);
+        initial["fields"]["customfield_42"] = json!([{"name":"lab.user"}]);
+        let mut second = initial.clone();
+        second["key"] = json!("QA-3");
+        let mut no_login = initial.clone();
+        no_login["fields"]["reporter"] = json!({});
+        for data in [
+            json!({"startAt":0,"total":2,"issues":[initial,second]}),
+            json!({"startAt":0,"total":1,"isLast":false,"issues":[initial]}),
+            json!({"startAt":0,"total":2,"issues":[no_login,second]}),
+            json!({"startAt":0,"total":0,"isLast":false,"issues":[]}),
+        ] {
+            steps.push(("/myself", 200, json!({"name":"synthetic"})));
+            steps.push(("/field", 200, field()));
+            steps.push(("startAt=0", 200, data));
+        }
+        let (mut c, client, job) = fixture(steps).await;
+        c.comments = false;
+        let mut board = Board::default();
+        for rev in 0..4 {
+            match client.sync(&c, Some(board.snapshot())).await {
+                Err(_) => {
+                    assert!(matches!(rev, 1 | 3));
+                }
+                Ok((next, _, _)) => {
+                    assert!(matches!(rev, 0 | 2));
+                    if rev == 0 {
+                        board = next;
+                    }
+                }
+            }
+        }
+        job.await.unwrap();
+        assert_eq!(board.items.len(), 2);
     }
     #[test]
     fn large_index() {

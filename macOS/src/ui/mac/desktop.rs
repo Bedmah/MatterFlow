@@ -8,6 +8,8 @@ struct Route {
     page: Page,
     scope: String,
     post: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    root: String,
     channel: String,
     at: i64,
 }
@@ -24,6 +26,11 @@ impl Route {
             page: *page,
             scope,
             post: post.clone(),
+            root: if a.reply {
+                a.root.clone()
+            } else {
+                String::new()
+            },
             channel: a.channel.clone(),
             at: a.at,
         })
@@ -36,19 +43,29 @@ impl Route {
                 .and_then(|a| a.notice_scope(&v.chat.dm_scope))
                 .as_ref()
                 == Some(&self.scope)
+            && (self.root.is_empty()
+                || self.root.len() == 26 && self.root.bytes().all(|b| b.is_ascii_alphanumeric()))
             && [&self.post, &self.channel]
                 .iter()
                 .all(|id| id.len() == 26 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
     }
     fn retired(&self, v: &Controller) -> bool {
-        v.chat
-            .members
-            .get(&self.channel)
-            .is_some_and(|m| m.last_viewed_at >= self.at)
+        v.chat.notice_seen(&self.channel, &self.root, self.at)
+            || v.chat
+                .members
+                .get(&self.channel)
+                .is_some_and(|m| m.muted() || m.notify_props["desktop"] == "none")
             || v.chat
                 .retired_alerts
                 .iter()
                 .any(|(ch, p)| ch == &self.channel && p.as_ref().is_none_or(|id| id == &self.post))
+    }
+}
+fn read_notice(v: &mut Controller, channel: &str, root: &str, at: i64) {
+    if !root.is_empty() && v.chat.extra.crt && !v.chat.inline(channel) {
+        v.read_discussion(root.to_owned(), at, false);
+    } else {
+        v.read_channel_notice(channel);
     }
 }
 enum Target {
@@ -395,6 +412,7 @@ pub(super) struct Desktop {
     commands: Vec<(i32, String)>,
     pub hwnd: NativeView,
     registered: bool,
+    read_status: (Option<Instant>, bool),
     confirmed: bool,
     pending: VecDeque<(Instant, Route, bool)>,
     refresh: Option<Instant>,
@@ -425,6 +443,7 @@ impl Desktop {
         Self {
             enabled,
             registered: false,
+            read_status: (None, false),
             confirmed: false,
             pending: Default::default(),
             refresh: None,
@@ -712,7 +731,7 @@ impl Desktop {
         }
         if read {
             if !r.retired(v) {
-                v.read_chat(&r.channel)
+                read_notice(v, &r.channel, &r.root, r.at)
             }
         } else {
             v.chat.parked_chat = false;
@@ -774,6 +793,7 @@ impl Desktop {
                 self.opts.position = Some([r.min.x, r.min.y])
             }
         }
+        self.read_status = s.read_diagnostics();
         self.prior_notices(s, dock, ctx);
         let stale = |t: &Target| {
             let Target::Native(p, rev, id, a) = t else {
@@ -789,9 +809,7 @@ impl Desktop {
                             channel == &a.channel && post.as_ref().is_none_or(|q| q == id)
                         })
                         || v.chat
-                            .members
-                            .get(&a.channel)
-                            .is_some_and(|m| m.last_viewed_at >= a.at)
+                            .notice_seen(&a.channel, if a.reply { &a.root } else { "" }, a.at)
                 })
         };
         self.queue.retain(|t| !stale(t));
@@ -1024,7 +1042,7 @@ impl Desktop {
                         .controller_mut(s, page)
                         .filter(|v| v.serial_session == rev && !v.paused)
                 {
-                    dest.read_chat(&a.channel)
+                    read_notice(dest, &a.channel, if a.reply { &a.root } else { "" }, a.at)
                 }
                 ctx.request_repaint();
                 return;
@@ -1172,7 +1190,7 @@ impl Desktop {
                     }
                     payload.audible = delivery == 2;
                     if rules.burst {
-                        self.queue.retain(|t|!matches!(t,Target::Native(k,rev,_,a) if *k==p&&*rev==v.serial_session&&a.channel==payload.channel&&a.enqueued.elapsed()<Duration::from_secs(3)&&(!a.explicit||payload.explicit)));
+                        self.queue.retain(|t|!matches!(t,Target::Native(k,rev,_,a) if *k==p&&*rev==v.serial_session&&a.channel==payload.channel&&a.root==payload.root&&a.at<=payload.at&&a.enqueued.elapsed()<Duration::from_secs(3)&&(!a.explicit||payload.explicit)));
                     }
 
                     if !self.queue.iter().chain(self.sent.values().map(|(t,_)|t)).any(|t| matches!(t,Target::Native(k,rev,post,_) if *k==p&&*rev==v.serial_session&&post==&id)){
@@ -1236,9 +1254,13 @@ impl Desktop {
                                 .presence
                                 .get(&v.chat.me.id)
                                 .is_none_or(|v| v != "dnd")
+                            && !v.chat.notice_seen(
+                                &a.channel,
+                                if a.reply { &a.root } else { "" },
+                                a.at,
+                            )
                             && v.chat.members.get(&a.channel).is_none_or(|m| {
-                                m.last_viewed_at < a.at
-                                    && m.notify_props["mark_unread"] != "mention"
+                                m.notify_props["mark_unread"] != "mention"
                                     && m.notify_props["desktop"] != "none"
                             })
                     }),
@@ -1977,6 +1999,30 @@ impl Desktop {
                         t("Диагностика уведомлений", "Notification diagnostics"),
                         |ui| {
                             self.permission_details(ui, l, cfg, online, p);
+                            let status = if self.read_status.1 {
+                                t(
+                                    "Неполные данные. Ожидается повторная сверка.",
+                                    "Incomplete data. Retry pending.",
+                                )
+                                .to_owned()
+                            } else if let Some(at) = self.read_status.0 {
+                                let age = at.elapsed().as_secs();
+                                if l.0 {
+                                    format!("Last successful check {age} s ago")
+                                } else {
+                                    format!("Последняя успешная сверка {age} с назад")
+                                }
+                            } else {
+                                t(
+                                    "Пока нет подтверждения сервера",
+                                    "Waiting for server confirmation",
+                                )
+                                .to_owned()
+                            };
+                            ui.label(small(format!(
+                                "{} · {status}",
+                                t("Прочтение в основном аккаунте", "Main account read sync")
+                            )));
                             for a in &cfg.accounts {
                                 if let Some(w) = web.get(&a.id) {
                                     ui.label(small(format!(
@@ -2163,6 +2209,7 @@ mod notification_tests {
             page: Page::Mattermost,
             channel: "c".repeat(26),
             post: "p".repeat(26),
+            root: String::new(),
             at: 5,
         };
         assert!(route.matches(&v));

@@ -9,7 +9,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/MatterFlow-0.2.7-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.7/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.7 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/MatterFlow-0.0.6.apk"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/android-v0.0.6/Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.6 Beta · Android 9+ · APK"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.6/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.6 Beta · Intel + Apple Silicon · ZIP"></a>
 <br>
 <a href="#macos-12"><img src="../Assets/Badges/icon-macos.svg" width="22" height="22" align="absmiddle" alt="Installation on macOS"></a>&nbsp;<strong>macOS</strong> · The ZIP includes the installer and a guide. <a href="#macos-12">Can’t open the installer?</a>
 </p>
@@ -27,7 +27,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-006-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -63,13 +63,13 @@ Read a chat on your computer? Once MatterFlow syncs with Mattermost, your phone 
 
 **Updating from 0.0.5?** Open Settings → Updates or [download the APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/MatterFlow-0.0.6.apk) and install it over the existing app.
 
-## macOS 0.0.5 Beta
+## macOS 0.0.6 Beta
 
-Drag a second chat into the conversation area to keep both chats open. Press and hold an avatar to preview messages without marking them as read. If your server has the Kontur.Talk plugin, you can start meetings from chats and threads.
+When you read a message on your phone or another computer, your Mac checks with Mattermost, updates the unread count and clears the notification. Opening a channel keeps unread replies in separate threads.
 
-This release fixes draft and attachment recovery, history loading and unread counts after a disconnect. The sign-in form remembers the Russian Trusted CA setting separately for each server address.
+After a disconnect, MatterFlow checks for missed messages, including direct messages for accounts without a team. Notification diagnostics show when the last sync succeeded.
 
-**Upgrading from 0.0.4?** Choose **Check for updates** in MatterFlow. For earlier versions, use the [installer ZIP](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip). Your folders and notification settings are preserved.
+**On 0.0.4 or 0.0.5**, choose **Check for updates** in MatterFlow. For a first install or an earlier version, [download the installer ZIP](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.zip).
 
 One installer supports Intel and Apple Silicon. Active Directory sync is in development.
 
@@ -89,7 +89,7 @@ Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
 | Android 9+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.6) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SBOM.json) |
-| macOS 12+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.5) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) |
+| macOS 12+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.6) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/SHA256SUMS.txt) |
 | Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
 
 ### Windows x64
@@ -110,9 +110,9 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### macOS 12+
 
-[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.pkg)
+[Download ZIP with instructions](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.zip) · [ZIP checksum](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.zip.sha256) · [PKG only](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.pkg)
 
-1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
+1. Unzip the download and open **Как установить.txt** (in Russian). Verify the installer against the [published SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/SHA256SUMS.txt). Quit MatterFlow with ⌘Q.
 2. Open the PKG and follow the installer. Administrator approval may be required. Launch MatterFlow from Applications.
 
 **If macOS cannot verify the developer**, this beta lacks Developer ID signing and Apple notarization. Only proceed if you trust the source and the checksum matches. Dismiss the warning, then open **Apple menu → System Settings → Privacy & Security**. Under Security, locate MatterFlow, click **Open Anyway** and confirm. On macOS 12, use System Preferences → Security & Privacy → General.

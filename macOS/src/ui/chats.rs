@@ -1007,10 +1007,19 @@ impl App {
                                         acc_color(),
                                     );
                                 }
-                                if bw==0. && c.drafts.has(&ch.id){mark(ui,end,"pencil",16.,bad_color());}
- if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
-                                if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
-                                let peeking=peek::hold(&r,c,ch,center,14.);
+                                if bw == 0.
+                                    && (c.drafts.has(&ch.id)
+                                        || c.attached.get(&ch.id).is_some_and(|v| !v.is_empty()))
+                                {
+                                    mark(ui, end, "pencil", 16., bad_color());
+                                }
+                                if ch.kind == "D" && ui.is_rect_visible(rect) {
+                                    receipt_rows.push(idx)
+                                }
+                                if let Some(d) = &mut carry {
+                                    d.chat(ui, &r, s, &ch.id);
+                                }
+                                let peeking = peek::hold(&r, c, ch, center, 14.);
                                 if !peeking && r.clicked() && carry.is_none() {
                                     let keys = ui.input(|input| input.modifiers);
                                     if let Some(uid) = peer
@@ -1648,5 +1657,5 @@ pub(super) fn avatar_style(name:&str,id:&str)->((u8,u8,u8),String){
         .filter_map(|s| s.chars().next())
         .collect::<String>()
         .to_uppercase();
-    ((a,b,c),initials)
+    ((a, b, c), initials)
 }

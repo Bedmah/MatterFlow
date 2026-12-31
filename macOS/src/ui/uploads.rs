@@ -313,6 +313,53 @@ struct Tile {
     video: bool,
     failed: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FileIssue {
+    Checking,
+    Unavailable,
+    Oversize,
+    Disabled,
+}
+
+impl FileIssue {
+    fn check(tile: Option<&Tile>, uploaded: bool, max: u64, disabled: bool) -> Option<Self> {
+        match tile {
+            _ if disabled => Some(Self::Disabled),
+            Some(t) if t.failed => Some(Self::Unavailable),
+            Some(t) if t.size > max => Some(Self::Oversize),
+            None if !uploaded => Some(Self::Checking),
+            _ => None,
+        }
+    }
+
+    fn label(self, l: Lang) -> &'static str {
+        match self {
+            Self::Checking => l.t("Проверка…", "Checking…"),
+            Self::Unavailable => l.t("Недоступен", "Unavailable"),
+            Self::Oversize => l.t("Превышен размер", "Too large"),
+            Self::Disabled => l.t("Вложения запрещены", "Files disabled"),
+        }
+    }
+
+    pub(super) fn hint(self, l: Lang) -> &'static str {
+        match self {
+            Self::Checking => l.t("Проверяем вложения…", "Checking attachments…"),
+            Self::Unavailable => l.t(
+                "Файл недоступен. Уберите его и добавьте заново.",
+                "File unavailable. Remove it and attach it again.",
+            ),
+            Self::Oversize => l.t(
+                "Размер файла превышает ограничение сервера.",
+                "File exceeds the server size limit.",
+            ),
+            Self::Disabled => l.t(
+                "На этом сервере вложения отключены.",
+                "Attachments are disabled on this server.",
+            ),
+        }
+    }
+}
+
 type PendingPreview = (u64, Job<(u64, Option<ColorImage>, bool)>);
 #[derive(Default)]
 pub(super) struct Uploads {
@@ -385,7 +432,14 @@ impl Uploads {
             self.editor = None;
         }
     }
-    pub fn strip(&mut self, ui: &mut Ui, s: &mut Controller, ch: &str, l: Lang, compact: bool) -> bool {
+    pub fn strip(
+        &mut self,
+        ui: &mut Ui,
+        s: &mut Controller,
+        ch: &str,
+        l: Lang,
+        compact: bool,
+    ) -> Option<FileIssue> {
         let ctx = ui.ctx().clone();
         let t = |a, b| l.t(a, b);
         if let Some((id, job)) = &self.reading
@@ -408,9 +462,7 @@ impl Uploads {
             self.tiles.insert(*id, tile);
             self.reading = None;
         }
-        let Some(files) = s.chat.attached.get(ch) else {
-            return false;
-        };
+        let files = s.chat.attached.get(ch)?;
         if self.reading.is_none()
             && let Some(file) = files
                 .iter()
@@ -453,11 +505,15 @@ impl Uploads {
         let mut open = None;
         let mut remove = None;
         let mut reorder = None;
-        let mut invalid = false;
+        let mut invalid = None;
         let max = limit(&s.chat.extra.cfg);
         let disabled = s.chat.extra.cfg["EnableFileAttachments"] == false
             || s.chat.extra.cfg["EnableFileAttachments"] == "false";
         let tile_width = ui.available_width().clamp(96., 190.);
+        // A wheel over attachments should move the strip, not hide it in
+        // the parent scroller. Leave the direction unchanged elsewhere.
+        let previous_direction = ui.style().always_scroll_the_only_direction;
+        ui.style_mut().always_scroll_the_only_direction = true;
         ScrollArea::horizontal()
             .id_salt(("attachments", s.slot, ch))
             .max_height(if compact { 30. } else { 70. })
@@ -472,9 +528,14 @@ impl Uploads {
                     let mut to = None;
                     for (i, file) in files.iter().enumerate() {
                         let tile = self.tiles.get(&file.id);
-                        let pending = tile.is_none() && file.uploaded.is_none();
-                        let failed = tile.is_some_and(|a| a.failed || a.size > max) || disabled;
-                        invalid |= failed || pending;
+                        let issue = FileIssue::check(tile, file.uploaded.is_some(), max, disabled);
+                        let pending = issue == Some(FileIssue::Checking);
+                        let failed = issue.filter(|_| !pending);
+                        if invalid.is_none()
+                            || invalid == Some(FileIssue::Checking) && failed.is_some()
+                        {
+                            invalid = issue;
+                        }
                         let image = style(file).0 && file.uploaded.is_none();
                         let (r, row) = ui.allocate_exact_size(
                             if compact { vec2(tile_width, 30.) } else { vec2(if image { 105. } else { 190. }, 62.) },
@@ -508,9 +569,38 @@ impl Uploads {
                         } else if image {
                             r.shrink(3.)
                         } else {
-                            place(r.left() + 4., r.top() + 7., 48., 48.)
+                            let side = if compact { 24. } else { 48. };
+                            place(r.left() + 4., r.center().y - side * 0.5, side, side)
                         };
-                        if let Some(pic) = tile.and_then(|a| a.picture.as_ref()) {
+                        if let Some(issue) = failed {
+                            // Reserve the icon slot. Stacking a warning over a thumbnail
+                            // or placing it below the scroll viewport makes it unreadable.
+                            let icon = if image {
+                                r.left_center() + vec2(15., 0.)
+                            } else {
+                                left.center()
+                            };
+                            mark(ui, icon, "circle-alert", 19., bad_color());
+                            let (x, y, width, size) = if image {
+                                (29., r.height() * 0.5, 50., 12.)
+                            } else if compact {
+                                (32., 21., 129., 11.)
+                            } else {
+                                (57., 41., 128., 12.)
+                            };
+                            truncated(
+                                ui,
+                                r.left_top() + vec2(x, y),
+                                if image {
+                                    t("Ошибка", "Error")
+                                } else {
+                                    issue.label(l)
+                                },
+                                font(size),
+                                bad_color(),
+                                width,
+                            );
+                        } else if let Some(pic) = tile.and_then(|a| a.picture.as_ref()) {
                             let size = pic.size_vec2();
                             let sz = size * (left.width() / size.x).min(left.height() / size.y);
                             ui.painter().image(
@@ -562,9 +652,26 @@ impl Uploads {
                                 format!("{suffix} · {size}")
                             },
                         );
-                        if compact {
-                            truncated(ui, r.left_center() + vec2(32., 0.), &name,
-                                semibold(13.), txt_color(), r.width() - 62.);
+                        if !image && compact {
+                            if failed.is_some() {
+                                truncated(
+                                    ui,
+                                    r.left_top() + vec2(32., 8.),
+                                    &name,
+                                    semibold(12.),
+                                    txt_color(),
+                                    129.,
+                                );
+                            } else {
+                                truncated(
+                                    ui,
+                                    r.left_center() + vec2(34., 0.),
+                                    &name,
+                                    semibold(13.),
+                                    txt_color(),
+                                    125.,
+                                );
+                            }
                         } else if !image {
                             truncated(
                                 ui,
@@ -574,31 +681,26 @@ impl Uploads {
                                 txt_color(),
                                 102.,
                             );
-                            truncated(
-                                ui,
-                                r.left_top() + vec2(57., 41.),
-                                &details,
-                                font(12.),
-                                dim_color(),
-                                128.,
-                            );
+                            if failed.is_none() {
+                                truncated(
+                                    ui,
+                                    r.left_top() + vec2(57., 41.),
+                                    &details,
+                                    font(12.),
+                                    dim_color(),
+                                    128.,
+                                );
+                            }
                         }
-                        if failed {
+                        if failed.is_some() {
                             ui.painter().rect_stroke(
                                 r,
                                 10,
                                 Stroke::new(1.5_f32, bad_color()),
                                 StrokeKind::Inside,
                             );
-                            mark(
-                                ui,
-                                r.left_top() + vec2(13., 13.),
-                                "circle-alert",
-                                19.,
-                                bad_color(),
-                            );
                         }
-                        let end = r.right_top() + vec2(-13., 13.);
+                        let end = r.right_top() + vec2(-13., if compact { 15. } else { 13. });
                         let del = ui.interact(
                             Rect::from_center_size(end, Vec2::splat(23.)),
                             row.id.with("remove"),
@@ -654,20 +756,15 @@ impl Uploads {
                         } else {
                             CursorIcon::Grab
                         })
-                        .on_hover_text(format!("{name}\n{details}"));
+                        .on_hover_text(format!(
+                            "{name}\n{}",
+                            issue.map_or(details.as_str(), |v| v.hint(l))
+                        ));
                     }
                     reorder = from.zip(to);
                 });
             });
-        if invalid && self.reading.is_none() {
-            ui.colored_label(
-                bad_color(),
-                t(
-                    "Проверьте доступность файлов и ограничения сервера",
-                    "Check file access and server limits",
-                ),
-            );
-        }
+        ui.style_mut().always_scroll_the_only_direction = previous_direction;
         if let Some(file) = open {
             let id = file.id;
             let opening = background(&ctx, s, move || {
@@ -1066,6 +1163,35 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_warnings_distinguish_validation_from_file_and_server_errors() {
+        let mut tile = Tile {
+            size: 12,
+            picture: None,
+            video: false,
+            failed: false,
+        };
+        assert_eq!(
+            FileIssue::check(None, false, 12, false),
+            Some(FileIssue::Checking)
+        );
+        assert_eq!(FileIssue::check(None, true, 12, false), None);
+        assert_eq!(FileIssue::check(Some(&tile), false, 12, false), None);
+        assert_eq!(
+            FileIssue::check(Some(&tile), false, 11, false),
+            Some(FileIssue::Oversize)
+        );
+        tile.failed = true;
+        assert_eq!(
+            FileIssue::check(Some(&tile), false, 12, false),
+            Some(FileIssue::Unavailable)
+        );
+        assert_eq!(
+            FileIssue::check(Some(&tile), false, 12, true),
+            Some(FileIssue::Disabled)
+        );
+    }
     #[test]
     fn local_editor_flatten_crop_mirror_redaction() {
         let src = RgbaImage::from_fn(160, 100, |x, y| Rgba([x as u8, y as u8, 12, 255]));

@@ -227,7 +227,27 @@ int main(int argc, char **argv) {
         [web push:@"mf:logout"];
         BOOL retained = web.messages.count == 256 && [web.messages.lastObject isEqual:@"mf:logout"];
         if (retained) puts("Logout retained under notification burst");
+        [web.messages removeAllObjects];
+        [web push:@"mf:logout"];
+        for (int i=0;i<256;i++) [web push:[NSString stringWithFormat:@"mf:close:%d",i]];
+        [web push:@"mf:unread:42"];
+        BOOL lifecycle = [web.messages containsObject:@"mf:logout"] && web.messages.count == 256;
+        if(lifecycle) puts("Logout survived 256 cancellations");
         BOOL routes = reload && checkRoutesAndClose(web);
+        [web.messages removeAllObjects];
+        [web.view evaluateJavaScript:@"new Notification('A'.repeat(199)+'🚀',{body:'B'.repeat(511)+'🚀',tag:'C'.repeat(199)+'🚀'})" completionHandler:nil];
+        BOOL unicode=NO;
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3];
+        while(!unicode && deadline.timeIntervalSinceNow>0) {
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.03]];
+            for(NSString *event in web.messages) {
+                if(![event hasPrefix:@"notice:"]) continue;
+                NSData *data=[[event substringFromIndex:7] dataUsingEncoding:NSUTF8StringEncoding];
+                NSDictionary *fields=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                unicode=[fields[@"title"] length]==199 && [fields[@"text"] length]==511 && [fields[@"tag"] length]==199;
+            }
+        }
+        if(unicode) puts("No split UTF-16 at notification boundaries");
         if (routes && latest) puts("SPA login, logout, notification close and latest count OK");
         mf_web_close(p);
         if (@available(macOS 14, *)) {
@@ -235,6 +255,6 @@ int main(int argc, char **argv) {
                                            completionHandler:^(NSError *err){
                                            }];
         }
-        return challenge && login && count && notice && logout && reload && retained && latest && routes ? 0 : 1;
+        return challenge && login && count && notice && logout && reload && retained && latest && routes && lifecycle && unicode ? 0 : 1;
     }
 }

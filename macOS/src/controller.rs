@@ -1,24 +1,32 @@
+#[path = "alerts.rs"]
+pub mod alerts;
 #[path = "conversation.rs"]
 pub mod conversation;
-#[path = "meeting.rs"] pub mod meeting;
-#[path="jira_people.rs"] pub mod jira_people;
+#[cfg(test)]
+#[path = "delivery_checks.rs"]
+mod delivery_checks;
+#[path = "jira_people.rs"]
+pub mod jira_people;
 #[path = "links.rs"]
 pub(crate) mod links;
+#[path = "meeting.rs"]
+pub mod meeting;
 #[path = "navigation.rs"]
 pub mod navigation;
 #[path = "planner.rs"]
 pub mod planner;
 #[path = "previews.rs"]
 mod previews;
-#[path="alerts.rs"] pub mod alerts;
 #[path = "quick.rs"]
 pub mod quick;
 #[path = "quote.rs"]
 pub mod quote;
-#[path="split.rs"] pub mod split;
+#[path = "read_sync.rs"]
+mod read_sync;
 #[path = "reading.rs"]
 mod reading;
-#[path="read_sync.rs"] mod read_sync;
+#[path = "split.rs"]
+pub mod split;
 use planner::*;
 #[path = "actions.rs"]
 mod actions;
@@ -109,9 +117,18 @@ pub enum Delivery {
     Retry,
     Failed(Error),
     Unknown,
+    Recovered(bool),
+    Cancelled,
+}
+
+#[derive(Clone, Copy)]
+pub enum RecoveryQuote {
+    Earlier,
+    Current,
 }
 #[derive(Clone)]
 pub struct Attachment {
+    pub selected: Option<matterflow::files::Selection>,
     pub(crate) _lease: Option<std::sync::Arc<crate::ui::relay::Lease>>,
     pub id: u64,
     pub path: std::path::PathBuf,
@@ -205,7 +222,8 @@ impl TailEvents {
 #[derive(Default)]
 pub struct ThreadUi {
     check: reading::TailCheck,
-    range_edge: Option<i64>,
+    range_edge: Option<(i64, String)>,
+    cursor_id: String,
     pub received_page: bool,
     pub smooth_tail:bool,
     pub fetching_tail:bool,
@@ -306,7 +324,9 @@ pub struct Chat {
     recovered_drafts: HashMap<String, Vec<HeldDraft>>,
     // True only when the newly displayed content was restored automatically.
     restored_editors: HashMap<String, bool>,
+    checkpoint: matterflow::drafts::Checkpoint,
     pub outbox: HashMap<String, Pending>,
+    work_teams: HashMap<String, String>,
     pub epoch: u64,
     reading: reading::Reading,
     preview: previews::Store,
@@ -334,6 +354,125 @@ pub struct Chat {
     pub smooth_tail: bool,
 }
 impl Chat {
+    pub(crate) fn draft_storage_blocked(&self) -> bool {
+        self.checkpoint.blocked
+    }
+    fn work_scope(&self) -> HashMap<String, String> {
+        let keys: HashSet<&str> = self
+            .drafts
+            .entries()
+            .map(|(key, _)| key)
+            .chain(self.drafts.1.keys())
+            .chain(self.attached.keys())
+            .chain(self.outbox.keys())
+            .chain(self.held_drafts.keys())
+            .chain(self.recovered_drafts.keys())
+            .map(|k| k.split(':').next().unwrap_or_default())
+            .collect();
+        let mut teams: HashMap<_, _> = self
+            .work_teams
+            .iter()
+            .filter(|(k, _)| keys.contains(k.as_str()))
+            .map(|(k, t)| (k.clone(), t.clone()))
+            .collect();
+        if !keys.is_empty() {
+            for ch in &self.channels {
+                if keys.contains(ch.id.as_str())
+                    && (!ch.team_id.is_empty() || matches!(ch.kind.as_str(), "D" | "G"))
+                {
+                    teams.insert(ch.id.clone(), ch.team_id.clone());
+                }
+            }
+        }
+        teams
+    }
+    fn draft_snapshot(&self) -> matterflow::drafts::Snapshot {
+        let mut pending: HashMap<_, _> = self
+            .outbox
+            .iter()
+            .map(|(slot, p)| {
+                (
+                    slot.clone(),
+                    matterflow::drafts::Unconfirmed {
+                        key: p.key.clone(),
+                        text: p.text.clone(),
+                        quote: p.quote.clone(),
+                        had_files: p.file.is_some() || p.state == Delivery::Recovered(true),
+                    },
+                )
+            })
+            .collect();
+        // Empty attempt key marks an unsent local attachment, not an actual
+        // delivery. Keep its warning without persisting paths or file bytes.
+        for (slot, files) in &self.attached {
+            if !files.is_empty() {
+                pending
+                    .entry(slot.clone())
+                    .and_modify(|p| p.had_files = true)
+                    .or_insert_with(|| matterflow::drafts::Unconfirmed {
+                        key: String::new(),
+                        text: String::new(),
+                        quote: None,
+                        had_files: true,
+                    });
+            }
+        }
+        for (key, held) in &self.held_drafts {
+            if self.occupied(key) {
+                continue;
+            }
+            if let Some(p) = &held.pending {
+                pending.insert(
+                    key.clone(),
+                    matterflow::drafts::Unconfirmed {
+                        key: p.key.clone(),
+                        text: p.text.clone(),
+                        quote: p.quote.clone(),
+                        had_files: p.file.is_some()
+                            || p.state == Delivery::Recovered(true)
+                            || held.files.is_some(),
+                    },
+                );
+            } else if held.files.as_ref().is_some_and(|files| !files.is_empty()) {
+                pending.insert(
+                    key.clone(),
+                    matterflow::drafts::Unconfirmed {
+                        key: String::new(),
+                        text: String::new(),
+                        quote: None,
+                        had_files: true,
+                    },
+                );
+            }
+        }
+        let mut data = matterflow::drafts::Snapshot::capture(&self.local_drafts(), pending);
+        data.teams = self.work_scope();
+        data
+    }
+    fn restore_drafts(&mut self, data: matterflow::drafts::Snapshot) {
+        self.checkpoint.loaded(&data);
+        self.work_teams = data.teams;
+        self.drafts.1 = data.quotes;
+        for (key, value) in data.values {
+            *self.drafts.text(&key) = value;
+        }
+        for (slot, p) in data.pending {
+            let root = slot.split_once(':').map_or("", |(_, r)| r).to_owned();
+            self.outbox.insert(
+                slot,
+                Pending {
+                    key: p.key,
+                    text: p.text,
+                    quote: p.quote,
+                    root,
+                    wire: String::new(),
+                    file: None,
+                    started: Instant::now(),
+                    state: Delivery::Recovered(p.had_files),
+                },
+            );
+        }
+    }
     fn capture_thread_event(&mut self, p: &Post, new: bool, loading: bool) {
         if (self.thread_ui.fetching_newer || self.thread_ui.fetching_tail || (!new && loading))
             && p.delete_at == 0
@@ -346,7 +485,13 @@ impl Chat {
     fn thread_cursor_before_gap(&self, root: &str) -> Option<&Post> {
         // Live arrivals beyond an unresolved gap must not advance fromPost.
         self.results.iter().rev().find(|p| {
-            p.root_id == root && self.thread_ui.check.allows_cursor(p.create_at)
+            let view = &self.thread_ui;
+            p.root_id == root
+                && view.check.allows_cursor(p.create_at)
+                && (!view.check.blocked()
+                    || p.create_at < view.check.confirmed
+                    || view.cursor_id.is_empty()
+                    || p.id == view.cursor_id)
         })
     }
 
@@ -380,6 +525,46 @@ impl Chat {
         }
     }
 
+    // A collapsed discussion has its own read cursor. A channel /view
+    // must not withdraw a reply, and an older topic cannot cover a new alert.
+    pub(crate) fn notice_seen(&self, channel: &str, root: &str, at: i64) -> bool {
+        if at <= 0 {
+            return false;
+        }
+        if !root.is_empty() && self.extra.crt && !self.inline(channel) {
+            if let Some(t) = self.extra.topic(root) {
+                if t.post.as_ref().is_some_and(|p| p.channel_id != channel) {
+                    return false;
+                }
+                if t.last_viewed_at > at
+                    || (t.last_reply_at >= at && t.unread_replies == 0 && t.unread_mentions == 0)
+                {
+                    return true;
+                }
+            }
+            return self.extra.thread_notices.covers(root, at);
+        }
+        self.members
+            .get(channel)
+            .is_some_and(|m| m.last_viewed_at >= at)
+    }
+    pub(crate) fn volatile_work(&self) -> bool {
+        self.attached.values().any(|v| !v.is_empty())
+            || self
+                .outbox
+                .values()
+                .any(|v| v.file.as_ref().is_some_and(|files| !files.is_empty()))
+            || self
+                .held_drafts
+                .values()
+                .any(|v| v.files.is_some() || v.pending.as_ref().is_some_and(|p| p.file.is_some()))
+            || !self.recovered_drafts.is_empty()
+            || self
+                .desk
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.post.message != d.original)
+    }
     pub fn unread_count(&self, ch: &Channel) -> i64 {
         self.members.get(&ch.id).map_or(0, |m| self.unread_values(ch, m).0)
     }
@@ -589,6 +774,7 @@ impl Chat {
                 p.state = match p.state {
                     Delivery::Uploading => Delivery::Failed(Error::Network),
                     Delivery::Failed(e) => Delivery::Failed(e),
+                    Delivery::Recovered(_) | Delivery::Cancelled => p.state,
                     _ => Delivery::Unknown,
                 };
             }
@@ -635,28 +821,45 @@ impl Chat {
     }
 
     fn remove(&mut self, id: &str) {
-        self.discard_channel(id, true);
+        self.evict_channel(id, true);
     }
-    fn discard_channel(&mut self, id: &str, confirmed: bool) {
-        if self.peek.as_ref().is_some_and(|p| p.id == id) { self.peek = None; }
+    fn purge_work(&mut self, id: &str) {
+        let prefix = format!("{id}:");
+        self.work_teams.remove(id);
+        self.restored_editors
+            .retain(|k, _| k != id && !k.starts_with(&prefix));
+        self.held_drafts
+            .retain(|k, _| k != id && !k.starts_with(&prefix));
+        self.recovered_drafts
+            .retain(|k, _| k != id && !k.starts_with(&prefix));
+        // Schedule a fresh protected snapshot at the next tick.
+        self.checkpoint.next = None;
+        self.drafts.clear_threads(&prefix);
+        self.outbox
+            .retain(|key, _| key != id && !key.starts_with(&prefix));
+        self.attached
+            .retain(|key, _| key != id && !key.starts_with(&prefix));
+        self.drafts.clear(id);
+    }
+    fn evict_channel(&mut self, id: &str, access_lost: bool) {
         self.evidence.remove(id);
- self.removals.forget(id);
+        if self.split.id == id {
+            self.split = Default::default();
+        }
+        if self.peek.as_ref().is_some_and(|peek| peek.id == id) {
+            self.peek = None;
+        }
+        self.removals.forget(id);
         self.parked_threads.remove(id);
         self.reminder = None;
         self.pending_edit = None;
         self.quotes = Default::default();
         self.retired_alerts.push((id.into(), None));
-        let prefix = format!("{id}:");
-        self.restored_editors.retain(|k, _| k != id && !k.starts_with(&prefix));
-        if confirmed {
-            self.held_drafts.retain(|k, _| k != id && !k.starts_with(&prefix));
-            self.recovered_drafts.retain(|k, _| k != id && !k.starts_with(&prefix));
+        if access_lost {
+            self.purge_work(id);
         } else {
             self.hold_drafts(Some(id));
         }
-        self.drafts.clear_threads(&prefix);
-        self.outbox.retain(|key, _| !key.starts_with(&prefix));
-        self.attached.retain(|key, _| !key.starts_with(&prefix));
         self.desk.drafts.retain(|p| p.channel_id != id);
         self.desk.planned.retain(|p| p.channel_id != id);
         self.desk.last_channels.retain(|ch| ch != id);
@@ -683,9 +886,6 @@ impl Chat {
         self.channels.retain(|c| c.id != id);
         self.members.remove(id);
         self.results.retain(|p| p.channel_id != id);
-        self.attached.remove(id);
-        self.drafts.clear(id);
-        self.outbox.remove(id);
         if self.current == id {
             self.reset_feed()
         }
@@ -704,7 +904,7 @@ impl Chat {
         }
         for p in posts {
             if p.user_id == self.me.id && !p.id.is_empty() && !p.pending_post_id.is_empty() {
-                self.confirm(&slot(&p.channel_id, &p.root_id), &p.pending_post_id)
+                self.confirm(&slot(&p.channel_id, &p.root_id), &p.pending_post_id, p)
             }
         }
     }
@@ -723,9 +923,27 @@ impl Chat {
             || self.extra.seen.contains(&p.id){return}
         self.arrival_motion[usize::from(thread)]=Some((p.id.clone(),Instant::now()));
     }
-    fn confirm(&mut self, ch: &str, key: &str) {
+    fn confirm(&mut self, ch: &str, key: &str, post: &Post) {
+        if key.is_empty() {
+            return;
+        }
+        let complete = |p: &mut Pending| {
+            if p.key != key {
+                return false;
+            }
+            if p.file.iter().flatten().any(|file| {
+                file.uploaded.as_ref().is_none_or(|id| {
+                    !post.file_ids.as_ref().is_some_and(|ids| ids.contains(id))
+                        && !post.files().iter().any(|meta| &meta.id == id)
+                })
+            }) {
+                p.state = Delivery::Unknown;
+                return false;
+            }
+            true
+        };
         let keep = |held: &mut HeldDraft| {
-            if held.pending.as_ref().is_some_and(|p| p.key == key) {
+            if held.pending.as_mut().is_some_and(complete) {
                 held.pending = None;
             }
             held.pending.is_some() || !held.text.is_empty() || held.quote.is_some()
@@ -738,7 +956,7 @@ impl Chat {
         if self.held_drafts.get_mut(ch).is_some_and(|held| !keep(held)) {
             self.held_drafts.remove(ch);
         }
-        if self.outbox.get(ch).is_some_and(|p| p.key == key) {
+        if self.outbox.get_mut(ch).is_some_and(complete) {
             self.outbox.remove(ch);
             if ch == self.split.id && ch != self.current { self.split.tail=true; }
             if ch == self.current {
@@ -866,12 +1084,17 @@ const LOOKUPS: [&str; 4] = [
     "lookup-files",
 ];
 enum Reply {
-    ReadSync(String,HashMap<String,read_sync::Edge>,Result<Vec<Membership>>),
-    Evidence(String,String,Option<Vec<Post>>),
-    RoomStats(String,u64,Option<u64>),
-    UnreadTail(String,Membership),
-    RemovedSince(String,i64,Option<Vec<matterflow::removals::Position>>),
-    JiraBatch(u64,Vec<String>,Result<Vec<User>>),
+    CatchNotices(String, Vec<(i64, Post)>),
+    ReadSync(
+        String,
+        HashMap<String, read_sync::Edge>,
+        Result<Vec<Membership>>,
+    ),
+    Evidence(String, String, Option<Vec<Post>>),
+    RoomStats(String, u64, Option<u64>),
+    UnreadTail(String, Membership),
+    RemovedSince(String, i64, Option<Vec<matterflow::removals::Position>>),
+    JiraBatch(u64, Vec<String>, Result<Vec<User>>),
     JiraPerson(String, u64, bool, Box<Result<User>>),
     Groups(String, Vec<GroupRef>, HashSet<String>),
     GroupPeople(String, Option<Vec<User>>),
@@ -916,7 +1139,7 @@ enum Reply {
     Placed(String, String, Channel),
     Checked,
     Picked(String, Option<Vec<std::path::PathBuf>>),
-    Uploaded(String, String, Result<Vec<String>>),
+    Uploaded(String, String, Vec<String>, Result<()>),
     Saved(Option<matterflow::downloads::Record>),
 }
 type Envelope = (&'static str, u64, Result<Reply>);
@@ -944,6 +1167,8 @@ pub struct Controller {
     tx: mpsc::Sender<Envelope>,
     rx: mpsc::Receiver<Envelope>,
     jobs: HashMap<&'static str, (u64, JoinHandle<()>)>,
+    // Independent of the dialog, which is dismissed during reconnects.
+    work_owner: Option<(String, std::sync::Arc<()>)>,
     serial: u64,
     page_session: u64,
     live: Option<(mpsc::Receiver<Event>, JoinHandle<()>)>,
@@ -992,6 +1217,7 @@ impl Controller {
             tx,
             rx,
             jobs: Default::default(),
+            work_owner: None,
             serial: 0,
             page_session: 0,
             form: Form {
@@ -1024,6 +1250,15 @@ impl Controller {
         work: impl Future<Output = Result<Reply>> + Send + 'static,
     ) {
         self.cancel(key);
+        if key == "worksave" {
+            let Some(plan) = self.chat.desk.dialog.as_mut() else {
+                return;
+            };
+            self.work_owner = Some((
+                plan.post.channel_id.clone(),
+                std::mem::take(&mut plan.permit),
+            ));
+        }
         if key == "page" {
             self.page_session = self.serial_session;
         }
@@ -1055,6 +1290,9 @@ impl Controller {
             }
         }
 
+        if key == "worksave" {
+            self.work_owner = None;
+        }
         if let Some((_, job)) = self.jobs.remove(key) {
             job.abort()
         }
@@ -1227,6 +1465,7 @@ impl Controller {
             .unwrap_or_default()
     }
     fn connected(&mut self, api: Api, me: User, journal: matterflow::peer_progress::Journal) {
+        self.cancel("worksave");
         self.form = Form::default();
         self.api = Some(api.clone());
         self.reset_receipts();
@@ -1243,17 +1482,27 @@ impl Controller {
                 matterflow::downloads::History::restore(self.slot, &self.chat.dm_scope)
                     .unwrap_or_default();
         }
-        if self.saved_ok
-            && !self.isolated
-            && let Some(drafts) =
-                matterflow::drafts::restore(self.slot, &api.base, &self.chat.me.id)
-        {
-            self.chat.drafts = drafts;
-            // A shutdown may have happened halfway through a permissions check.
-            self.chat.hold_drafts(None);
-        }
         self.error = None;
-        self.transfer.cancel();self.relay.cancel();
+        if self.saved_ok && !self.isolated {
+            match self
+                .chat
+                .checkpoint
+                .open(self.slot, &api.base, &self.chat.me.id)
+            {
+                Some(snapshot) => {
+                    self.chat.restore_drafts(snapshot);
+                    self.chat.hold_drafts(None);
+                }
+                None => {
+                    // A locked file, another user or a failed storage read is not
+                    // an empty profile. Do not overwrite that file on shutdown.
+                    self.chat.checkpoint.blocked = true;
+                    self.error = Some(Error::DraftStorage);
+                }
+            }
+        }
+        self.transfer.cancel();
+        self.relay.cancel();
         self.serial_session += 1;
         self.settings();
         self.start_live();
@@ -1300,16 +1549,27 @@ impl Controller {
             self.chat.dict_dirty=!matterflow::dictionary::save_words(self.slot,&self.chat.dm_scope,&self.chat.dictionary);
         }
     }
-    fn store_drafts(&self) {
+    fn store_drafts(&mut self, final_write: bool) {
         if self.saved_ok
             && !self.isolated
+            && !self.chat.checkpoint.blocked
             && let Some(api) = &self.api
+            && (final_write || self.chat.checkpoint.ready(Instant::now()))
         {
-            let _ =
-                matterflow::drafts::save(self.slot, &api.base, &self.chat.me.id, &self.chat.local_drafts());
+            let snapshot = self.chat.draft_snapshot();
+            if !self.chat.checkpoint.write(
+                self.slot,
+                &api.base,
+                &self.chat.me.id,
+                snapshot,
+                final_write,
+            ) {
+                self.error.get_or_insert(Error::DraftStorage);
+            }
         }
     }
     fn stop(&mut self) {
+        self.cancel("worksave");
         self.flush_local();
         self.history_writer.flush();
         if let Some((_, job)) = self.live.take() {
@@ -1332,8 +1592,16 @@ impl Controller {
         // UI caches are invalidated for this session only by the window owner.
     }
     pub fn logout(&mut self, reason: Option<Error>) {
-        self.ad=Default::default();
+        self.cancel("worksave");
+        self.ad = Default::default();
         self.paused = false;
+        // A server-side session timeout is not a request to discard local
+        // work. The snapshot can only be opened by the same Windows identity,
+        // Mattermost server, user and slot after reauthentication.
+        let reauth = matches!(reason, Some(Error::Expired | Error::Terms));
+        if reauth {
+            self.store_drafts(true);
+        }
         let api = self.api.take();
         let address = api.as_ref().map(|a| a.base.clone()).unwrap_or_default();
         let slot = self.slot;
@@ -1343,7 +1611,11 @@ impl Controller {
             self.chat.removals=Default::default();self.chat.dict_dirty=false;matterflow::dictionary::clear(self.slot);
             matterflow::downloads::clear(self.slot);
             matterflow::directory::clear(self.slot);
-            matterflow::drafts::clear(self.slot)
+            if !reauth {
+                self.chat
+                    .checkpoint
+                    .clear_owned(self.slot, &self.chat.me.id);
+            }
         }
         if self.running("exit") {
             return;
@@ -1376,8 +1648,15 @@ impl Controller {
         }
     }
     pub fn team(&mut self, id: String) {
-        self.unpin_side();self.close_peek();
- self.cancel("alert-evidence");if self.chat.team!=id{self.chat.evidence=Default::default();}else{self.chat.evidence.reconnect();}
+        self.chat.work_teams = self.chat.work_scope();
+        self.unpin_side();
+        self.close_peek();
+        self.cancel("alert-evidence");
+        if self.chat.team != id {
+            self.chat.evidence = Default::default();
+        } else {
+            self.chat.evidence.reconnect();
+        }
         self.close_invite();
         for key in ["restorepoint", "room-stats", "photo", "callstate", "older-unread", "removed-since"] {
             self.cancel(key);
@@ -1406,6 +1685,7 @@ impl Controller {
         self.cancel("suggest");
         self.cancel("presence");
         self.chat.reset_feed();
+        self.cancel("catch-notices");
         self.chat.extra.team_reset();
         self.chat.forward=None;
         self.chat.keep_unread=false;
@@ -1437,6 +1717,7 @@ impl Controller {
             self.tracked()
         }
         self.chat.listing = true;
+        self.read_sync.during_list.clear();
         self.run("channels", async move {
             let (list, members) = tokio::join!(a.channels(&team), a.members(&team));
             let members = match members {
@@ -1656,6 +1937,7 @@ impl Controller {
         let crt = !self.chat.inline(&ch);
         if !older {
             self.chat.check_main_tail(0);
+            self.chat.reading.check.begin();
             self.chat.feed.begin_refresh();
             self.chat.reading.fetching = self.chat.activity(&ch);
         }
@@ -1691,6 +1973,7 @@ impl Controller {
             let v = self.chat.attached.entry(ch).or_default();
             if v.len() < 10 && !v.iter().any(|f| f.path == path) {
                 v.push(Attachment {
+                    selected: Some(matterflow::files::Selection::begin(path.clone(), &self.rt)),
                     _lease: None,
                     id: rand::random(),
                     path,
@@ -1761,6 +2044,9 @@ impl Controller {
             } else {
                 "send"
             });
+            if let Some(p) = self.chat.outbox.get_mut(&ch) {
+                p.state = Delivery::Cancelled;
+            }
             self.recover(ch)
         }
     }
@@ -1837,8 +2123,8 @@ impl Controller {
                 self.thread_progress.reset()
             };
             self.run(lane, async move {
+                let mut ids = Vec::new();
                 let result = async {
-                    let mut ids = Vec::new();
                     for file in files {
                         let progress = status.clone();
                         let id = if let Some(id) = file.uploaded {
@@ -1855,15 +2141,20 @@ impl Controller {
                             )
                             .await?
                         } else {
-                            a.upload_path(&channel, &file.path, move |n, m| progress.set(n, m))
-                                .await?
+                            a.upload_selected(
+                                &channel,
+                                &file.path,
+                                file.selected.as_ref(),
+                                move |n, m| progress.set(n, m),
+                            )
+                            .await?
                         };
                         ids.push(id)
                     }
-                    Ok(ids)
+                    Ok(())
                 }
                 .await;
-                Ok(Reply::Uploaded(ch, key, result))
+                Ok(Reply::Uploaded(ch, key, ids, result))
             })
         } else {
             self.submit(ch, a)
@@ -1901,10 +2192,32 @@ impl Controller {
             },
         )
     }
+    pub fn recovery_needs_quote(&self, ch: &str) -> bool {
+        self.chat
+            .outbox
+            .get(ch)
+            .and_then(|p| p.quote.as_ref())
+            .zip(self.chat.drafts.1.get(ch))
+            .is_some_and(|(earlier, current)| earlier != current)
+    }
+
     pub fn recover(&mut self, ch: String) {
+        self.recover_with_quote(ch, None)
+    }
+
+    pub fn recover_with_quote(&mut self, ch: String, choice: Option<RecoveryQuote>) {
+        // One draft supports one reply target. Preserve both records until
+        // the user explicitly picks the target of the combined text.
+        if self.recovery_needs_quote(&ch) && choice.is_none() {
+            return;
+        }
         if let Some(p) = self.chat.outbox.remove(&ch) {
             if let Some(id) = p.quote {
-                self.chat.drafts.1.entry(ch.clone()).or_insert(id);
+                if matches!(choice, Some(RecoveryQuote::Earlier)) {
+                    self.chat.drafts.1.insert(ch.clone(), id);
+                } else {
+                    self.chat.drafts.1.entry(ch.clone()).or_insert(id);
+                }
             }
             if let Some(file) = p.file {
                 self.chat
@@ -1913,11 +2226,13 @@ impl Controller {
                     .or_default()
                     .extend(file);
             }
-            let draft = self.chat.drafts.text(&ch);
-            if !draft.is_empty() {
-                draft.insert(0, '\n')
+            if !p.text.is_empty() {
+                let draft = self.chat.drafts.text(&ch);
+                if !draft.is_empty() && !p.text.ends_with('\n') && !draft.starts_with('\n') {
+                    draft.insert(0, '\n')
+                }
+                draft.insert_str(0, &p.text);
             }
-            draft.insert_str(0, &p.text);
         }
     }
     pub fn edit(&mut self, id: String, text: String) {
@@ -2291,6 +2606,7 @@ impl Controller {
                 self.chat.loading = false;
                 if matches!(e, Error::Forbidden | Error::Missing) {
                     let id = self.chat.current.clone();
+                    self.stop_delivery(Some(&id));
                     self.chat.remove(&id);
                     self.cancel("download");
                     self.cancel("jump");
@@ -2306,8 +2622,10 @@ impl Controller {
                     self.read_sync.list_error = None;
                 }
                 if matches!(e, Error::Forbidden | Error::Missing) {
+                    self.stop_delivery(None);
                     self.invalidate();
                     self.chat.reset_feed();
+                    self.chat.work_teams = self.chat.work_scope();
                     self.chat.channels.clear();
                     self.cancel("page");
                     self.cancel("panel");
@@ -2335,6 +2653,13 @@ impl Controller {
                 view.opening = true;
                 view.smooth_tail = false;
                 view.jump = None;
+            }
+            "panel"
+                if (e.uncertain() || matches!(e, Error::Rate(_)))
+                    && matches!(self.chat.panel, Panel::Info | Panel::Search | Panel::Saved) =>
+            {
+                // Paging doesn't commit the new index until success. Keep the
+                // previous page visible and the pager usable on transport errors.
             }
             "panel" => {
                 let retryable = e.uncertain() || matches!(e, Error::Rate(_));
@@ -2494,8 +2819,13 @@ impl Controller {
             }
             Reply::Teams(teams) => {
                 self.chat.teams = teams;
-                if !self.chat.team.is_empty()
-                    && self.chat.teams.iter().any(|t| t.id == self.chat.team)
+                // An account with DMs only can reconnect to the same empty
+                // team. Calling team("") here would discard the saved gap.
+                let same_dm_scope = self.chat.team.is_empty()
+                    && self.chat.teams.is_empty()
+                    && !self.read_sync.gap.is_empty();
+                if same_dm_scope || (!self.chat.team.is_empty()
+                    && self.chat.teams.iter().any(|t| t.id == self.chat.team))
                 {
                     self.channels()
                 } else {
@@ -2508,11 +2838,24 @@ impl Controller {
                     self.team(id)
                 }
             }
-            Reply::ReadSync(team,pending,rows)=>self.apply_reads(team,pending,rows),
+            Reply::CatchNotices(team, posts) => {
+                if self.chat.team == team && !self.paused {
+                    for (after, p) in posts {
+                        self.recover_notice(after, &p);
+                    }
+                }
+            }
+            Reply::ReadSync(team, pending, rows) => self.apply_reads(team, pending, rows),
             Reply::Channels(team, mut channels, members) => {
                 if self.chat.team != team {
                     return;
                 }
+                // A foreign membership is not proof of either access or revocation.
+                let members = members.filter(|rows| {
+                    let mut unique = HashSet::new();
+                    rows.iter()
+                        .all(|m| m.valid_for(&self.chat.me.id) && unique.insert(&m.channel_id))
+                });
                 self.chat.listing = false;
                 channels.retain(|c| {
                     c.delete_at == 0
@@ -2523,7 +2866,6 @@ impl Controller {
                 // /channels and /members are concurrent. A newer websocket
                 // message can be delivered before the older response arrives.
                 let mut lagging = HashSet::new();
-                let mut delayed_totals = HashSet::new();
                 {
                     let prior: HashMap<_, _> = self
                         .chat
@@ -2545,11 +2887,7 @@ impl Controller {
                                 .get(&ch.id)
                                 .is_some_and(|p| p.create_at >= old.last_post_at)
                         {
-                            // Keep the socket witness through one extra retry for
-                            // equal timestamps. A later list must still settle deletions.
-                            if old.last_post_at == ch.last_post_at {
-                                delayed_totals.insert(ch.id.clone());
-                            }
+                            // Keep a bounded record of live IDs across overlapping list responses.
                             ch.last_post_at = old.last_post_at;
                             ch.last_root_post_at = old.last_root_post_at;
                             ch.total_msg_count = old.total_msg_count;
@@ -2561,16 +2899,18 @@ impl Controller {
                 channels.sort_by_cached_key(|ch| {
                     (std::cmp::Reverse(self.chat.row_time(ch)), ch.id.clone())
                 });
+                self.chat.work_teams = self.chat.work_scope();
                 let valid: HashSet<_> = channels.iter().map(|c| c.id.as_str()).collect();
-                let members = members.map(|mut rows| {
-                    rows.retain(|row| row.user_id.is_empty() || row.user_id == self.chat.me.id);
-                    rows
-                });
-                let joined: HashSet<_> = members.iter().flatten()
-                    .map(|row| row.channel_id.clone()).collect();
-                let mut inconsistent = members.is_none() || !lagging.is_empty()
-                    || (!team.is_empty() && (joined.iter().any(|id| !valid.contains(id.as_str()))
-                        || channels.iter().any(|ch| !joined.contains(ch.id.as_str()))));
+                let joined: HashSet<_> = members
+                    .iter()
+                    .flatten()
+                    .map(|row| row.channel_id.clone())
+                    .collect();
+                let mut inconsistent = members.is_none()
+                    || !lagging.is_empty()
+                    || (!team.is_empty()
+                        && (joined.iter().any(|id| !valid.contains(id.as_str()))
+                            || channels.iter().any(|ch| !joined.contains(ch.id.as_str()))));
                 // Reconnect clears the visible list. Retain only IDs, never stale permissions.
                 let mut known = std::mem::take(&mut self.read_sync.previous_channels);
                 if !known.is_empty() {
@@ -2593,15 +2933,31 @@ impl Controller {
                 {
                     removed.push(self.chat.current.clone());
                 }
+                // A failed /members response hid these chats on the previous
+                // pass. Revisit their local work on the next authoritative pair.
+                if members.is_some() {
+                    for (ch, owner) in &self.chat.work_teams {
+                        if (owner.is_empty() || owner == &team || team.is_empty())
+                            && !valid.contains(ch.as_str())
+                            && !joined.contains(ch.as_str())
+                            && !removed.contains(ch)
+                        {
+                            removed.push(ch.clone());
+                        }
+                    }
+                }
                 for id in removed {
                     let confirmed = members.is_some() && !joined.contains(id.as_str());
                     inconsistent |= !confirmed;
-                    if !confirmed { known.insert(id.clone()); }
+                    if !confirmed {
+                        known.insert(id.clone());
+                    }
+                    self.stop_delivery(Some(&id));
                     if self.chat.current == id {
                         self.cancel("panel");
                         self.cancel("page")
                     }
-                    self.chat.discard_channel(&id, confirmed);
+                    self.chat.evict_channel(&id, confirmed);
                 }
                 self.chat.room_stats.retain(|id,_|valid.contains(id.as_str()));
                 self.chat.members.retain(|id, _| valid.contains(id.as_str()));
@@ -2611,18 +2967,22 @@ impl Controller {
                         .filter(|m| valid.contains(m.channel_id.as_str()))
                         .map(|m| (m.channel_id.clone(), m))
                         .collect();
+                    lagging.extend(self.read_sync.during_list.drain());
+                    // A missing membership on the team endpoint can be temporary.
+                    // An account without a team uses its own paginated endpoint.
+                    if !team.is_empty() {
+                        for (id, old) in &self.chat.members {
+                            incoming.entry(id.clone()).or_insert_with(|| old.clone());
+                        }
+                    }
                     for id in lagging {
-                        // Only the activity counters depend on the older channel
-                        // snapshot. Roles and mute settings belong to /members.
-                        if let Some(old) = self.chat.members.get(&id)
-                            && let Some(m) = incoming.get_mut(&id)
-                            && m.last_viewed_at <= old.last_viewed_at
+                        if let Some(previous) = self.chat.members.get(&id)
+                            && let Some(next) = incoming.get_mut(&id)
+                            && next.last_viewed_at <= previous.last_viewed_at
                         {
-                            m.msg_count = old.msg_count;
-                            m.msg_count_root = old.msg_count_root;
-                            m.mention_count = old.mention_count;
-                            m.mention_count_root = old.mention_count_root;
-                            m.last_viewed_at = old.last_viewed_at;
+                            // Only the counters are stale. A changed role, mute or
+                            // notification policy still belongs to the new snapshot.
+                            read_sync::Edge::from(previous).write_to(next);
                         }
                     }
                     // A late list response cannot roll back an acknowledged /view.
@@ -2688,16 +3048,35 @@ impl Controller {
                 }
                 self.read_sync.previous_channels = known;
                 self.read_sync.membership_result(!inconsistent);
-                if self.read_sync.list_error.take().is_some_and(|e| self.error == Some(e)) {
+                if !inconsistent && !joined.is_empty() {
+                    self.read_sync.last_check = Some(Instant::now());
+                }
+                if self
+                    .read_sync
+                    .list_error
+                    .take()
+                    .is_some_and(|e| self.error == Some(e))
+                {
                     self.error = None;
                 }
                 self.chat.channels = channels;
+                if !inconsistent {
+                    self.recover_notices();
+                }
                 self.chat.check_main_tail(0);
                 self.chat.check_side_tail(0);
-                self.chat.counted_posts.retain(|(id, _, _, _)| {
-                    delayed_totals.contains(id) && !self.read_sync.delayed_totals.contains(id)
-                });
-                self.read_sync.delayed_totals = delayed_totals;
+                // Future incremental counts are relative to this server list.
+                if !self.chat.counted_posts.is_empty() {
+                    let totals: HashMap<_, _> = self
+                        .chat
+                        .channels
+                        .iter()
+                        .map(|ch| (&ch.id, ch.total_msg_count))
+                        .collect();
+                    self.chat.counted_posts.retain(|(id, _, _, total)| {
+                        totals.get(id).is_some_and(|current| total >= current)
+                    });
+                }
                 self.recover_previews();
                 self.group_profiles();
                 if !self.chat.current.is_empty()
@@ -2780,9 +3159,19 @@ impl Controller {
                     c.feed.before = w.before;
                 }
                 c.reconcile(&w.posts);
+                let arrived = w
+                    .posts
+                    .iter()
+                    .map(|p| p.create_at)
+                    .max()
+                    .unwrap_or_default();
                 if c.feed.merge_window(w.posts, !forward) && !forward {
                     c.extra.after = c.feed.posts.last().map(|p| p.id.clone());
                     c.extra.context = true;
+                }
+                if forward && !c.extra.context {
+                    // An empty &after response may be from a lagging replica.
+                    c.check_main_tail(arrived);
                 }
                 self.receipts.progress.wake(false);
                 self.replay_reactions();
@@ -2825,12 +3214,20 @@ impl Controller {
                 }
                 self.chat.loading = false;
                 self.chat.history_failed = window.before.is_some() && posts.is_empty();
+                self.chat
+                    .reading
+                    .check
+                    .guard_refresh(&mut self.chat.feed, &posts);
                 self.chat.feed.prepare_recent(&posts, window.before);
                 self.chat.reconcile(&posts);
                 for p in &posts{self.chat.track_signal(p);}
                 let delivered = posts.iter().map(|p| p.create_at).max().unwrap_or_default();
                 self.chat.feed.page(posts);
                 self.chat.check_main_tail(delivered);
+                self.chat
+                    .reading
+                    .check
+                    .finish_page(delivered, !self.chat.history_failed);
                 self.receipts.progress.wake(false);
                 self.replay_reactions();
                 self.profiles()
@@ -2838,6 +3235,7 @@ impl Controller {
             Reply::Sent(ch, key, result) => match result {
                 Ok(p) => {
                     if p.id.is_empty()
+                        || (!p.pending_post_id.is_empty() && p.pending_post_id != key)
                         || p.user_id != self.chat.me.id
                         || (!p.pending_post_id.is_empty() && p.pending_post_id != key)
                         || slot(&p.channel_id, &p.root_id) != ch
@@ -2847,9 +3245,11 @@ impl Controller {
                         }
                         return;
                     }
-                    self.chat.arriving_motion(&p,Some(&key));
-                    self.chat.confirm(&ch, &key);
-                    if self.chat.removals.contains(&p.id){return}
+                    self.chat.arriving_motion(&p, Some(&key));
+                    self.chat.confirm(&ch, &key, &p);
+                    if self.chat.removals.contains(&p.id) {
+                        return;
+                    }
 
                     if self.chat.current == p.channel_id && p.root_id.is_empty() {
                         self.receipts.progress.wake(true)
@@ -2983,6 +3383,12 @@ impl Controller {
                 }
                 posts.retain(|p| p.delete_at == 0);
                 posts.reverse();
+                if self
+                    .error
+                    .is_some_and(|e| e.uncertain() || matches!(e, Error::Rate(_)))
+                {
+                    self.error = None;
+                }
                 self.chat.extra.result_page = page;
                 self.chat.extra.result_next = next;
                 self.chat.extra.result_term = term;
@@ -3027,17 +3433,19 @@ impl Controller {
                     }
                 }
             }
-            Reply::Uploaded(ch, key, result) => {
+            Reply::Uploaded(ch, key, ids, result) => {
                 let Some(p) = self.chat.outbox.get_mut(&ch).filter(|p| p.key == key) else {
                     return;
                 };
+                // Retain every successful part even when the next one fails.
+                // A manual retry must never reopen an already uploaded path.
+                if let Some(files) = &mut p.file {
+                    for (file, id) in files.iter_mut().zip(ids) {
+                        file.uploaded = Some(id);
+                    }
+                }
                 match result {
-                    Ok(id) => {
-                        if let Some(f) = &mut p.file {
-                            for (file, k) in f.iter_mut().zip(id) {
-                                file.uploaded = Some(k)
-                            }
-                        }
+                    Ok(()) => {
                         if let Some(a) = self.api.clone() {
                             self.submit(ch, a)
                         }
@@ -3078,7 +3486,9 @@ impl Controller {
                     self.cancel("read-sync");
                     let mut known = std::mem::take(&mut self.read_sync.previous_channels);
                     known.extend(self.chat.channels.iter().map(|ch| ch.id.clone()));
+                    let gap = std::mem::take(&mut self.read_sync.gap);
                     self.read_sync = Default::default();
+                    self.read_sync.gap = gap;
                     self.read_sync.previous_channels = known;
                     self.chat.listing = false;
                     self.chat.removals.reconnect();
@@ -3098,6 +3508,7 @@ impl Controller {
                     self.chat.extra.crt = crt;
                     self.settings();
                     self.chat.reset_feed();
+                    self.chat.work_teams = self.chat.work_scope();
                     self.chat.channels.clear();
                     self.chat.members.clear();
                     self.chat.current = id;
@@ -3107,6 +3518,8 @@ impl Controller {
                 }
             }
             Event::Offline(e, d) => {
+                self.cancel("catch-notices");
+                self.remember_gap();
                 // Discard requests from the lost connection. HTTP may still
                 // work when the websocket cannot reconnect during first login.
                 if self.running("channels") || self.running("teams") {
@@ -3124,6 +3537,7 @@ impl Controller {
                 if matches!(e, Error::Expired | Error::Terms) {
                     self.logout(Some(e))
                 } else if matches!(e, Error::Unauthorized | Error::Forbidden) {
+                    self.stop_delivery(None);
                     self.cancel("panel");
                     self.cancel("page");
                     self.chat.reset_feed();
@@ -3204,7 +3618,7 @@ impl Controller {
                 }
                 if !p.id.is_empty() && p.user_id == self.chat.me.id {
                     self.chat
-                        .confirm(&slot(&p.channel_id, &p.root_id), &p.pending_post_id)
+                        .confirm(&slot(&p.channel_id, &p.root_id), &p.pending_post_id, &p)
                 }
                 if new && !p.system_notice() {
                     if let Some(i) = self.chat.channels.iter().position(|c| c.id == p.channel_id) {
@@ -3310,6 +3724,7 @@ impl Controller {
                 }
             }
             Event::Removed(ch) => {
+                self.stop_delivery(Some(&ch));
                 self.receipts.progress.remove(&ch);
                 if self.saved_ok && !self.isolated {
                     self.history_writer.schedule(
@@ -3336,7 +3751,53 @@ impl Controller {
                 self.flush_local();
                 self.channels()
             }
+            Event::Permissions => {
+                // A role update is an invalidation, not proof of revocation.
+                self.reload_me();
+                self.list_at
+                    .get_or_insert(Instant::now() + Duration::from_millis(300));
+            }
+            Event::TeamRemoved(team) => {
+                if !team.is_empty() {
+                    let lost: HashSet<_> = self
+                        .chat
+                        .channels
+                        .iter()
+                        .filter(|ch| ch.team_id == team)
+                        .map(|ch| ch.id.clone())
+                        .chain(
+                            self.chat
+                                .work_teams
+                                .iter()
+                                .filter(|(_, t)| **t == team)
+                                .map(|(ch, _)| ch.clone()),
+                        )
+                        .collect();
+                    for id in lost {
+                        self.stop_delivery(Some(&id));
+                        if team == self.chat.team {
+                            self.chat.remove(&id);
+                        } else {
+                            self.chat.purge_work(&id);
+                        }
+                    }
+                }
+                if !team.is_empty() && team == self.chat.team {
+                    self.cancel("worksave");
+                    self.cancel("page");
+                    self.cancel("panel");
+                    self.cancel("channels");
+                    self.close_peek();
+                    self.flush_local();
+                }
+                self.teams();
+            }
             Event::Revoked => {
+                // A policy broadcast invalidates access decisions, not all
+                // drafts. Stop in-flight transfers and hide server content
+                // until channels and memberships have been refreshed.
+                self.chat.work_teams = self.chat.work_scope();
+                self.stop_delivery(None);
                 self.close_peek();
                 self.unpin_side();
                 self.cancel("read-sync");
@@ -3377,17 +3838,41 @@ impl Controller {
                     self.list_at.get_or_insert(Instant::now() + Duration::from_millis(650));
                 }
             }
+            Event::ExplicitUnread(id, at, count) => {
+                if self.chat.members.contains_key(&id) {
+                    if self.chat.current == id {
+                        self.cancel("view");
+                        self.chat.reading.last = None;
+                    }
+                    let now = Instant::now();
+                    self.read_sync.confirm.remove(&id);
+                    self.read_sync
+                        .explicit
+                        .insert(id, (at, count, now + Duration::from_secs(15)));
+                    self.cancel("read-sync");
+                    // Expedite an explicit user action, never a server retry limit.
+                    if let Some(t) = &mut self.read_sync.throttle {
+                        *t = (*t).min(now + Duration::from_secs(1));
+                    }
+                    self.read_sync.invalidate(now);
+                    self.ctx.request_repaint_after(Duration::from_millis(310));
+                } else {
+                    self.list_at
+                        .get_or_insert(Instant::now() + Duration::from_millis(650));
+                }
+            }
             Event::Viewed(id) if id.is_empty() || self.chat.members.contains_key(&id) => {
                 if !id.is_empty() && self.chat.current==id {self.receipts.progress.wake(false);}
                 // A websocket event only invalidates our own view of the counters.
                 // Never assume a channel was read on the basis of its ID alone.
-                if id.is_empty() || self.chat.channels.iter().any(|ch|ch.id==id && self.chat.unread_count(ch)>0) {
-                    self.read_sync.invalidate(Instant::now());
-                }
+                self.read_sync.invalidate(Instant::now());
+                self.ctx.request_repaint_after(Duration::from_millis(310));
             }
             Event::Reload | Event::Viewed(_) => {
                 self.list_at
                     .get_or_insert(Instant::now() + Duration::from_millis(650));
+                self.chat.reading.check.wait_list = self.list_at;
+                self.chat.split.check.wait_list = self.list_at;
             }
             Event::Dialog(v) => self.dialog_event(v),
             Event::Reaction(r, remove) => self.reaction(&r, remove),
@@ -3443,7 +3928,21 @@ impl Controller {
                 }
             }
             Event::Settings => self.settings(),
-            Event::Threads => self.tracked(),
+            Event::ThreadCursors(team) => {
+                if team.is_empty() || team == self.chat.team {
+                    self.read_sync.topics_dirty = true;
+                    self.read_sync.invalidate(Instant::now());
+                    self.ctx.request_repaint_after(Duration::from_millis(310));
+                }
+            }
+            Event::Threads => {
+                if self.running("more_discussions") || self.running("readthread") {
+                    self.read_sync.topics_dirty = true;
+                    self.read_sync.invalidate(Instant::now());
+                } else {
+                    self.tracked()
+                }
+            }
             Event::ThreadFollow(root, yes) => self.set_following(&root, yes),
             Event::Mention(p) => {
                 // The server hint also covers ordinary direct messages.
@@ -3451,12 +3950,53 @@ impl Controller {
             }
         }
     }
+    pub(crate) fn delivery_busy(&self) -> bool {
+        self.running("send")
+            || self.running("thread-send")
+            || self.chat.outbox.values().any(|p| {
+                matches!(
+                    p.state,
+                    Delivery::Sending | Delivery::Uploading | Delivery::Retry
+                )
+            })
+    }
+    fn stop_delivery(&mut self, channel: Option<&str>) {
+        if channel.is_none_or(|id| {
+            self.work_owner
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == id)
+        }) {
+            self.cancel("worksave");
+        }
+        let (mut main, mut thread) = (false, false);
+        for (slot, pending) in &mut self.chat.outbox {
+            if channel.is_some_and(|id| slot.split(':').next() != Some(id)) {
+                continue;
+            }
+            match pending.state {
+                Delivery::Uploading => pending.state = Delivery::Failed(Error::Forbidden),
+                Delivery::Sending | Delivery::Retry => pending.state = Delivery::Unknown,
+                _ => continue,
+            }
+            if pending.root.is_empty() {
+                main = true
+            } else {
+                thread = true
+            }
+        }
+        if main {
+            self.cancel("send");
+        }
+        if thread {
+            self.cancel("thread-send");
+        }
+    }
     pub fn suspend_native(&mut self) -> bool {
         if self.paused {
             return true;
         }
         if self.form.busy
-            || !self.chat.outbox.is_empty()
+            || self.delivery_busy()
             || [
                 "worksave",
                 "change",
@@ -3489,6 +4029,8 @@ impl Controller {
         self.cancel_reports();
         self.close_peek();
         self.chat.reaction_queue.clear();
+        // A paused account will not run another periodic checkpoint.
+        self.store_drafts(true);
         self.paused = true;
         true
     }
@@ -3506,12 +4048,15 @@ impl Controller {
         }
     }
     pub fn erase_local(&mut self) {
+        self.cancel("worksave");
         if !self.isolated {
             self.history_writer.clear(self.slot);
             self.chat.removals=Default::default();self.chat.dict_dirty=false;matterflow::dictionary::clear(self.slot);
             matterflow::downloads::clear(self.slot);
             matterflow::directory::clear(self.slot);
-            matterflow::drafts::clear(self.slot)
+            self.chat
+                .checkpoint
+                .clear_owned(self.slot, &self.chat.me.id);
         }
         self.paused = false;
         self.stop();
@@ -3532,12 +4077,29 @@ impl Controller {
         self.chat
             .downloads
             .tick(&self.rt, move || ctx.request_repaint());
-        if self.saved_ok&&!self.isolated&&self.chat.dict_dirty{
-            let due=*self.chat.dict_flush.get_or_insert_with(||Instant::now()+Duration::from_secs(2));
-            if Instant::now()>=due{self.flush_local();self.chat.dict_flush=None}
-            else{self.ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))}
+        if self.saved_ok && !self.isolated && self.chat.dict_dirty {
+            let due = *self
+                .chat
+                .dict_flush
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+            if Instant::now() >= due {
+                self.flush_local();
+                self.chat.dict_flush = None
+            } else {
+                self.ctx
+                    .request_repaint_after(due.saturating_duration_since(Instant::now()))
+            }
         }
-        if self.saved_ok && !self.isolated && let Some(delay)=self.chat.removals.flush(self.slot,&self.chat.dm_scope,false){self.ctx.request_repaint_after(delay);}
+        if self.saved_ok
+            && !self.isolated
+            && let Some(delay) = self
+                .chat
+                .removals
+                .flush(self.slot, &self.chat.dm_scope, false)
+        {
+            self.ctx.request_repaint_after(delay);
+        }
+        self.store_drafts(false);
         self.check_mentions();
  if self.chat.online&&!self.running("removed-since")&&!self.chat.current.is_empty()
             && let Some(a)=self.api.clone() && let Some(at)=self.chat.removals.since(&self.chat.current){
@@ -3564,6 +4126,9 @@ impl Controller {
                 continue;
             }
             self.jobs.remove(key);
+            if key == "worksave" {
+                self.work_owner = None;
+            }
             // A delayed HTTP result from before reconnect cannot establish
             // freshness (or an error) for the newly authenticated session.
             if key == "page" && self.page_session != self.serial_session {
@@ -3625,7 +4190,7 @@ impl Controller {
 }
 impl Drop for Controller {
     fn drop(&mut self) {
-        self.store_drafts();
+        self.store_drafts(true);
         self.stop()
     }
 }
@@ -3706,9 +4271,17 @@ mod tests {
         chat.members.insert("room".into(), Membership::default());
         *chat.drafts.text("room") = "original".into();
         chat.drafts.1.insert("room".into(), "quote".into());
-        chat.attached.insert("room".into(), vec![Attachment {
-            _lease: None, id: 1, path: "old.txt".into(), image: None, uploaded: None,
-        }]);
+        chat.attached.insert(
+            "room".into(),
+            vec![Attachment {
+                selected: None,
+                _lease: None,
+                id: 1,
+                path: "old.txt".into(),
+                image: None,
+                uploaded: None,
+            }],
+        );
         chat.hold_drafts(Some("room"));
         *chat.drafts.text("room") = "new".into();
         chat.restore_confirmed_drafts(&HashSet::from(["room"]), &HashSet::from(["room".into()]));
@@ -3735,9 +4308,17 @@ mod tests {
         };
         *c.drafts.text("room") = "original".into();
         c.drafts.1.insert("room".into(), "quote".into());
-        c.attached.insert("room".into(), vec![Attachment {
-            _lease: None, id: 1, path: "old.txt".into(), image: None, uploaded: None,
-        }]);
+        c.attached.insert(
+            "room".into(),
+            vec![Attachment {
+                selected: None,
+                _lease: None,
+                id: 1,
+                path: "old.txt".into(),
+                image: None,
+                uploaded: None,
+            }],
+        );
         c.hold_drafts(Some("room"));
         restore(&mut c);
         assert!(c.begin_editor_frame("room", true));
@@ -4724,6 +5305,35 @@ mod tests {
         assert!(c.chat.feed.posts.is_empty());
     }
     #[test]
+    fn drafts27_ambiguous_snapshot_hides_server_content_but_preserves_local_work() {
+        for members in [
+            None,
+            Some(vec![Membership {
+                channel_id: "room".into(),
+                ..Default::default()
+            }]),
+        ] {
+            let mut s = create();
+            s.chat.current = "room".into();
+            s.chat.channels.push(Channel {
+                id: "room".into(),
+                ..Default::default()
+            });
+            s.chat.feed.upsert(Post {
+                id: "post".into(),
+                message: "cached".into(),
+                ..Default::default()
+            });
+            *s.chat.drafts.text("room:thread") = "draft".into();
+            s.apply(Reply::Channels(s.chat.team.clone(), vec![], members));
+            assert!(s.chat.current.is_empty() && s.chat.feed.posts.is_empty());
+            assert!(!s.chat.drafts.has("room:thread"));
+            assert_eq!(s.chat.local_drafts().get("room:thread"), "draft");
+            s.live_event(Event::Removed("room".into()));
+            assert!(!s.chat.local_drafts().has("room:thread"));
+        }
+    }
+    #[test]
     fn revoked_channel_forgets_text() {
         let mut c = create();
         c.chat.current = "channel".into();
@@ -4754,6 +5364,98 @@ mod tests {
         assert!(!c.chat.drafts.has("abc"));
         assert!(!c.chat.drafts.has("abc:thread1"))
     }
+    #[test]
+    fn drafts27_restores_unconfirmed_text_without_replaying() {
+        let mut c = create();
+        let k = "room:thread";
+        *c.chat.drafts.text(k) = "next".into();
+        c.chat.outbox.insert(
+            k.into(),
+            Pending {
+                key: "key".into(),
+                root: "thread".into(),
+                text: "previous".into(),
+                wire: "must not be saved".into(),
+                file: Some(Vec::new()),
+                started: Instant::now(),
+                state: Delivery::Sending,
+                quote: None,
+            },
+        );
+        let data = c.chat.draft_snapshot();
+        let mut other = create();
+        other.chat.restore_drafts(data);
+        let p = &other.chat.outbox[k];
+        assert!(p.state == Delivery::Recovered(true) && p.wire.is_empty() && p.file.is_none());
+        assert_eq!(other.chat.drafts.get(k), "next");
+        other.recover(k.into());
+        assert_eq!(other.chat.drafts.get(k), "previous\nnext");
+    }
+    #[test]
+    fn recover27_keeps_both_reply_targets_until_explicit_choice() {
+        for (choice, target) in [
+            (RecoveryQuote::Earlier, "first"),
+            (RecoveryQuote::Current, "second"),
+        ] {
+            let mut s = create();
+            let ch = "room:thread";
+            *s.chat.drafts.text(ch) = "next".into();
+            s.chat.drafts.1.insert(ch.into(), "second".into());
+            s.chat.outbox.insert(
+                ch.into(),
+                Pending {
+                    key: "attempt".into(),
+                    root: "thread".into(),
+                    text: "previous".into(),
+                    wire: String::new(),
+                    file: None,
+                    quote: Some("first".into()),
+                    started: Instant::now(),
+                    state: Delivery::Recovered(false),
+                },
+            );
+            s.recover(ch.into());
+            assert!(s.recovery_needs_quote(ch));
+            assert_eq!(s.chat.outbox[ch].text, "previous");
+            assert_eq!(s.chat.drafts.get(ch), "next");
+            assert_eq!(s.chat.drafts.1[ch], "second");
+            s.recover_with_quote(ch.into(), Some(choice));
+            assert_eq!(s.chat.drafts.get(ch), "previous\nnext");
+            assert_eq!(s.chat.drafts.1[ch], target);
+            assert!(!s.chat.outbox.contains_key(ch));
+            assert!(!s.running("thread-send"));
+        }
+    }
+
+    #[test]
+    fn recover27_cancel_upload_without_blank_line_or_lost_reply() {
+        let mut s = create();
+        let ch = "room";
+        *s.chat.drafts.text(ch) = "keep".into();
+        s.chat.drafts.1.insert(ch.into(), "second".into());
+        s.chat.outbox.insert(
+            ch.into(),
+            Pending {
+                key: "k".into(),
+                root: String::new(),
+                text: String::new(),
+                wire: String::new(),
+                file: Some(Vec::new()),
+                quote: Some("first".into()),
+                started: Instant::now(),
+                state: Delivery::Uploading,
+            },
+        );
+        s.cancel_upload(ch.into());
+        assert!(s.chat.outbox[ch].state == Delivery::Cancelled);
+        s.chat.drafts.1.remove(ch);
+        s.recover(ch.into());
+        assert_eq!(s.chat.drafts.get(ch), "keep");
+        assert_eq!(s.chat.drafts.1[ch], "first");
+        assert!(s.chat.attached.contains_key(ch));
+        assert!(!s.running("send"));
+    }
+
     #[test]
     fn pending_text_survives_timeout_and_second_draft() {
         let mut c = create();
@@ -5204,6 +5906,14 @@ mod tests {
         ));
         assert_eq!(c.chat.extra.result_page, 1);
         assert!(!c.chat.extra.more_tracked);
+        c.chat.extra.tracked[PAGE].unread_replies = 2;
+        c.update_extra(Update::Tracked("team".into(), None, batch(0, PAGE)));
+        assert_eq!(c.chat.extra.result_page, 1);
+        assert_eq!(c.chat.extra.tracked[PAGE].unread_replies, 2);
+        c.update_extra(Update::UnreadTopics("team".into(), Vec::new()));
+        assert_eq!(c.chat.extra.tracked[PAGE].unread_replies, 0);
+        assert_eq!(c.chat.extra.result_page, 1);
+        assert_eq!(c.chat.extra.unread_threads, 0);
         c.chat.extra.tracked.pop();
         c.chat.clamp_tracked_page();
         assert_eq!(c.chat.extra.result_page, 0);

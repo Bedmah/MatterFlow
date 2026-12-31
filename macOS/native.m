@@ -543,7 +543,7 @@ void mf_attach(void *ptr) {
         center.delegate = events;
         NSMutableSet *categories = [NSMutableSet set];
         for (NSString *language in @[@"en",@"ru"]) {
-            NSString *title = [language isEqual:@"en"] ? @"Mark chat as read" : @"Прочитать чат";
+            NSString *title = [language isEqual:@"en"] ? @"Mark as read" : @"Отметить прочитанным";
             UNNotificationAction *read = [UNNotificationAction actionWithIdentifier:@"read-chat"
                 title:title options:UNNotificationActionOptionAuthenticationRequired];
             [categories addObject:[UNNotificationCategory categoryWithIdentifier:[@"chat-" stringByAppendingString:language]
@@ -967,6 +967,7 @@ static NSString *origin(NSURL *url) {
         if (![msg isEqual:@"terminated"] && self.choices[0].intValue < 0)
             [self.view evaluateJavaScript:@"window.mfDiscardRequests?.()" completionHandler:nil];
     }
+    if ([msg isEqual:@"mf:discard-ask"]) [self.messages removeObject:@"ask:0"];
     if ([msg hasPrefix:@"ask:"] && [self.messages containsObject:msg]) return;
     if ([msg hasPrefix:@"mf:unread:"]) {
         NSUInteger index = [self.messages indexOfObjectPassingTest:^BOOL(NSString *value, NSUInteger i, BOOL *stop){
@@ -978,7 +979,7 @@ static NSString *origin(NSURL *url) {
     // Keep lifecycle events and permission callbacks even when a background
     // tab posts a burst of messages between two Rust polls.
     if (self.messages.count >= 256) {
-        BOOL critical = [msg hasPrefix:@"access:"] || [msg hasPrefix:@"ask:"] ||
+        BOOL critical = [msg isEqual:@"mf:discard-ask"] || [msg hasPrefix:@"access:"] || [msg hasPrefix:@"ask:"] ||
             [msg hasPrefix:@"mf:unread:"] || [msg hasPrefix:@"mf:close:"] ||
             [msg hasPrefix:@"loaded:"] || [msg isEqual:@"document"] ||
             [msg isEqual:@"mf:logout"] || [msg hasPrefix:@"mf:login"] ||
@@ -988,6 +989,13 @@ static NSString *origin(NSURL *url) {
             (void)i; (void)stop;
             return [value hasPrefix:@"notice:"] || [value hasPrefix:@"mf:size:"];
         }];
+        // Prefer dropping a redundant cancellation over losing the login
+        // boundary, the latest badge, or a pending permission callback.
+        if (i == NSNotFound) i = [self.messages indexOfObjectPassingTest:^BOOL(NSString *value, NSUInteger idx, BOOL *stop) {
+            (void)idx; (void)stop;
+            return [value hasPrefix:@"mf:close:"];
+        }];
+        if (i == NSNotFound && [msg hasPrefix:@"mf:close:"]) return;
         [self.messages removeObjectAtIndex:i == NSNotFound ? 0 : i];
     }
     [self.messages addObject:msg];
@@ -1187,15 +1195,17 @@ void *mf_web(const char *url, const char *origins, const char *script, const uns
         @"const send=x=>window.webkit.messageHandlers.mf.postMessage(x);"
          "window.mfAllow=n=>{perm=n===1?'granted':n===0?'denied':'default';wait.splice(0).forEach(f=>f(perm))"
          "};"
-         "window.mfDiscardRequests=()=>wait.splice(0).forEach(f=>f('default'));"
+         "window.mfDiscardRequests=()=>{if(wait.length)send('mf:discard-ask');wait.splice(0).forEach(f=>f('default'))};"
+         "const clip=(v,n)=>{let x=String(v).slice(0,n),c=x.charCodeAt(x.length-1);"
+         "return c>=55296&&c<=56319?x.slice(0,-1):x};"
          "window.mfClick=k=>items.get(k)?.dispatchEvent(new Event('click'));"
          "class Alert extends EventTarget{static get permission(){return perm}static "
          "requestPermission(cb){if(perm!=='default'){cb?.(perm);return "
          "Promise.resolve(perm)}send('ask:0');return new Promise(f=>wait.push(p=>{cb?.(p);f(p)}))}"
          "constructor(title,opt={}){super();if(perm!=='granted')return;this.id=doc+'-'+(++seq);items.set(this.id,this);if("
          "items.size>32)items.delete(items.keys().next().value);"
-         "send('notice:'+JSON.stringify({title:String(title).slice(0,200),text:String(opt.body||'').slice(0,"
-         "512),id:this.id,silent:!!opt.silent,tag:String(opt.tag||'').slice(0,200)}));this.addEventListener('click',"
+         "send('notice:'+JSON.stringify({title:clip(title,200),text:clip(opt.body||'',"
+         "512),id:this.id,silent:!!opt.silent,tag:clip(opt.tag||'',200)}));this.addEventListener('click',"
          "e=>this.onclick?.(e))}close(){if(this.id){items.delete(this.id);send('mf:close:'+this.id);this.id=null}}}"
          "Object.defineProperty(window,'Notification',{value:Alert,configurable:true})})();";
     NSString *js =

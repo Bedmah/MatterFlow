@@ -1,16 +1,18 @@
-# MatterFlow 0.0.5 Beta для macOS
+# MatterFlow 0.0.6 Beta для macOS
 
 Сборка Universal 2 для Apple Silicon и Intel x86_64. Целевая система — macOS 12 и новее. Для автозапуска нужна macOS 13, для сохранения изолированных профилей WebKit между запусками — macOS 14.
 
 ## Запуск
 
-[Скачать ZIP с установщиком и инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip) · [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) · [Изменения](CHANGELOG.md) · [Сборка и подпись следующих обновлений](RELEASE.md)
+[Скачать ZIP с установщиком и русской инструкцией](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/MatterFlow-0.0.6-universal.zip) · [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/SHA256SUMS.txt)
 
-При переходе с 0.0.4 настройки папок и уведомлений сохраняются. Резервная копия находится в папке настроек под именем `window.before-0.0.5.json`.
+Если у вас установлена версия 0.0.4 или 0.0.5, выберите «Проверить обновления» в MatterFlow. Для установки вручную выполните следующие шаги.
 
-1. Откройте скачанный ZIP двойным щелчком.
+[Изменения](CHANGELOG.md) · [Сборка и подпись следующих обновлений](RELEASE.md)
+
+1. Откройте ZIP двойным щелчком.
 2. Если MatterFlow запущен, закройте его клавишами ⌘Q.
-3. Откройте `MatterFlow-0.0.5-universal.pkg` и нажмите «Продолжить» → «Установить».
+3. Откройте `MatterFlow-0.0.6-universal.pkg` и нажмите «Продолжить» → «Установить».
 4. После установки откройте Finder → «Программы» → MatterFlow.
 
 **Если Mac не может проверить разработчика**
@@ -93,7 +95,7 @@
 ```sh
 xcrun --sdk macosx --show-sdk-version
 python3 --version
-git clone --branch macos-v0.0.5 --depth 1 https://github.com/Bedmah/MatterFlow.git
+git clone --branch macos-v0.0.6 --depth 1 https://github.com/Bedmah/MatterFlow.git
 cd MatterFlow
 export PATH="$HOME/.cargo/bin:$PATH"
 export MACOSX_DEPLOYMENT_TARGET=12.0

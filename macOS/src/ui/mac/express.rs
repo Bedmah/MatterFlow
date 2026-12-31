@@ -512,6 +512,7 @@ impl Express {
                 "blocked" => self.phase = Phase::Blocked,
                 "mf:visible" => self.site_visible = Some(true),
                 "mf:hidden" => self.site_visible = Some(false),
+                "mf:discard-ask" => self.pending_permissions.retain(|i| *i != 0),
                 "mf:login" => self.logged_in(),
                 "mf:logout" | "mf:login-required" => self.require_login(s == "mf:logout"),
                 code if code.starts_with("access:") => {

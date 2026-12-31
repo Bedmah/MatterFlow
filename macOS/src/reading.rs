@@ -35,35 +35,255 @@ impl Chat {
         })
     }
 }
-/// A channel summary can advance before the outstanding page, or a read
-/// replica can lag behind it. A later socket post is not evidence that the
-/// intervening range was loaded. Only a server page (or a known deletion
-/// at the missing edge) can certify it. Retry with backoff while visible.
+/// Socket arrivals and tombstones do not establish continuity. Freeze the
+/// confirmed cursor until the requested server page fills the missing range.
 #[derive(Default)]
 pub(super) struct TailCheck {
     missing: i64,
+    pub(super) confirmed: i64,
     due: Option<Instant>,
-    probes: u8,
+
     pub(super) retry_error: Option<Error>,
+    attempts: usize,
+    deleted: bool,
+    checking_deletion: i64,
+    anchor: Option<(i64, i64, i64)>, // timestamp, total, rows sharing the timestamp
+    target: (i64, i64),
+    short: bool,
+    initial_edge: i64,
+    thread_deletions: i64,
+    pub(super) wait_list: Option<Instant>,
 }
 
 impl TailCheck {
     pub(super) fn blocked(&self) -> bool { self.missing > 0 }
 
     pub(super) fn allows_cursor(&self, at: i64) -> bool {
-        !self.blocked() || at < self.missing
+        !self.blocked() || (at <= self.confirmed && at < self.missing)
+    }
+
+    // A summary may arrive *after* the one socket event that happens to
+    // have its timestamp. Compare the increase since a verified page with
+    // distinct rows in that range, including known deletions. Never compare
+    // an entire channel's lifetime count to a bounded local window.
+    fn track(
+        &mut self,
+        edge: i64,
+        total: i64,
+        page: i64,
+        posts: &[Post],
+        root: Option<&str>,
+        tombstones: impl Iterator<Item = i64> + Clone,
+    ) {
+        // Mattermost Post.ExcludesFromChannelMessageCount. Presence notices
+        // and silent posts can advance last_post_at without advancing totals.
+        let eligible = |p: &&Post| match root {
+            Some(id) => p.root_id == id,
+            None => {
+                !matches!(
+                    p.kind.as_str(),
+                    "system_join_leave"
+                        | "system_add_remove"
+                        | "system_join_channel"
+                        | "system_leave_channel"
+                        | "system_join_team"
+                        | "system_leave_team"
+                        | "system_add_to_channel"
+                        | "system_remove_from_channel"
+                        | "system_add_to_team"
+                        | "system_remove_from_team"
+                ) && (p.props["silent_notification"] != true
+                    || p.props["force_notification"] == true)
+            }
+        };
+        let same = |at: i64| {
+            posts
+                .iter()
+                .rev()
+                .skip_while(|p| p.create_at > at)
+                .take_while(|p| p.create_at == at)
+                .filter(eligible)
+                .count() as i64
+        };
+        let thread_removed = |at| {
+            if root.is_some() {
+                tombstones.clone().filter(|t| *t <= at).count() as i64
+            } else {
+                0
+            }
+        };
+        if self.anchor.is_none() && page > 0 && page >= edge.max(self.missing) {
+            if edge > 0 && total > 0 {
+                self.anchor = Some((edge, total, same(edge)));
+            } else if total == 0
+                && !posts
+                    .iter()
+                    .filter(|p| p.create_at <= page)
+                    .any(|p| eligible(&p))
+            {
+                // A page consisting of service events still establishes a
+                // baseline for subsequent counted arrivals.
+                self.anchor = Some((page, 0, 0));
+            } else if root.is_some() && posts.len() < PAGE {
+                // In a short thread the first response can precede /threads.
+                let n = posts
+                    .iter()
+                    .filter(eligible)
+                    .filter(|p| p.create_at <= page)
+                    .count();
+                self.anchor = Some((page, n as i64, same(page)));
+            }
+            if let Some((at, ..)) = self.anchor {
+                self.thread_deletions = thread_removed(at);
+            }
+        }
+        let Some((at, mut base, ties)) = self.anchor else {
+            return;
+        };
+        // A thread's reply_count counts live replies, unlike a channel's
+        // cumulative total. Deletion and subsequent replies may be coalesced
+        // into one summary. Remove old replies from the baseline exactly once.
+        if root.is_some() && !self.blocked() && (edge > at || total < base) {
+            let removed = thread_removed(at);
+            if removed > self.thread_deletions {
+                base = (base - (removed - self.thread_deletions)).max(0);
+                self.thread_deletions = removed;
+                self.anchor = Some((at, base, ties));
+                self.target = (0, 0);
+            }
+        }
+        if edge >= at && total > base && total >= self.target.1 {
+            self.target = (edge, total);
+        }
+        let (until, target) = self.target;
+        if target <= base {
+            return;
+        }
+        let end = if page > 0 && self.checking_deletion != 0 {
+            until.min(page)
+        } else {
+            until
+        };
+        let observed = posts
+            .iter()
+            .rev()
+            .take_while(|p| p.create_at >= at)
+            .filter(eligible)
+            .filter(|p| p.create_at <= end)
+            .count() as i64;
+        let (deleted, edge_deletions) = tombstones
+            .clone()
+            .filter(|t| *t >= at && *t <= until)
+            .fold((0, 0), |(n, last), t| (n + 1, last + i64::from(t == until)));
+        let want = target - base;
+        let covered = (observed + deleted - ties).max(0);
+        // A real, bounded page can legitimately roll past the old anchor.
+        // A socket burst alone is not evidence that the window rolled over.
+        let full = (page >= until || (page > 0 && self.checking_deletion == until))
+            && posts
+                .iter()
+                .rev()
+                .take_while(|p| p.create_at > at)
+                .filter(|p| p.create_at <= end && root.is_none_or(|id| p.root_id == id))
+                .take(PAGE)
+                .count()
+                >= PAGE - usize::from(root.is_some());
+        self.short = !full && covered < want;
+        if self.short {
+            self.require(until);
+        } else if page >= until || (!self.blocked() && until > at) {
+            self.anchor = Some((until, target, same(until) + edge_deletions));
+            self.thread_deletions = thread_removed(until);
+            self.target = (0, 0);
+        }
+    }
+
+    pub(super) fn guard_refresh(&mut self, feed: &mut Timeline, page: &[Post]) {
+        if !self.blocked()
+            && let Some(at) = feed.hold_live_tail(page)
+        {
+            self.require(at);
+        }
+    }
+
+    fn require(&mut self, at: i64) {
+        if at <= self.missing {
+            return;
+        }
+        if !self.blocked() {
+            self.due = Some(Instant::now() + Duration::from_millis(350));
+        }
+        self.missing = at;
+    }
+
+    fn recovered(&mut self, page: i64) {
+        self.confirmed = self.confirmed.max(page);
+        self.missing = 0;
+        self.due = None;
+        self.attempts = 0;
+        self.deleted = false;
+        self.checking_deletion = 0;
     }
 
     fn observe(&mut self, expected: i64, loaded: i64, page: i64, deleted: impl Fn(i64) -> bool) {
-        if self.blocked() && (page >= self.missing || deleted(self.missing)) {
-            *self = Self::default();
+        if page > 0 && (!self.short || page < self.missing) {
+            self.confirmed = self.confirmed.max(page);
         }
-        if self.blocked() && expected > self.missing && expected > loaded && !deleted(expected) {
-            self.missing = expected;
-        } else if !self.blocked() && expected > loaded && !deleted(expected) {
-            self.missing = expected;
-            self.due = Some(Instant::now() + Duration::from_millis(350));
+        // A live row can arrive while the very first HTTP page is still
+        // pending. There is no verified count baseline yet in this case.
+        self.initial_edge = if self.anchor.is_none() && expected > 0 && !deleted(expected) {
+            expected
+        } else {
+            0
+        };
+        if self.anchor.is_none()
+            && (page > 0 || self.blocked())
+            && expected > self.confirmed
+            && !deleted(expected)
+        {
+            self.require(expected);
         }
+        if self.blocked() && !self.short && page >= self.missing {
+            self.recovered(page);
+        }
+        if expected > loaded && !deleted(expected) {
+            self.require(expected);
+        }
+        self.deleted = self.blocked() && deleted(self.missing);
+    }
+
+    pub(super) fn begin(&mut self) {
+        self.checking_deletion = if self.deleted { self.missing } else { 0 };
+    }
+
+    // Only a new fetch started *after* learning about the deletion can
+    // certify the remaining tail. Never infer it from a cached tombstone.
+    pub(super) fn finish_page(&mut self, page: i64, terminal: bool) {
+        // Zero here means a completed empty page (or just the root of
+        // a thread), not a WebSocket notification or an in-flight fetch.
+        if terminal && page == 0 && self.anchor.is_none() && !self.blocked() {
+            if self.initial_edge > 0 {
+                // Both the socket tail and its summary can precede this first
+                // empty response. Only another fetch can confirm this window.
+                self.require(self.initial_edge);
+            } else {
+                self.anchor = Some((0, 0, 0));
+            }
+        }
+        let deleted = std::mem::take(&mut self.checking_deletion);
+        if terminal
+            && deleted > 0
+            && deleted == self.missing
+            && self.deleted
+            && !self.short
+            && (page >= self.confirmed || self.confirmed == 0)
+        {
+            self.recovered(page);
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.blocked() && self.due.is_none() && self.attempts >= 4
     }
 
     fn observe_page(&mut self, feed: &mut Timeline, inline: bool, expected: i64, page: i64) {
@@ -92,9 +312,10 @@ impl TailCheck {
             ctx.request_repaint_after(wait);
             return false;
         }
-        let seconds = match self.probes { 0 => 2, 1 => 5, 2 => 15, _ => 60 };
-        self.probes = self.probes.saturating_add(1);
-        self.due = Some(now + Duration::from_secs(seconds));
+        self.due = [2500, 3500, 6500]
+            .get(self.attempts)
+            .map(|&delay| now + Duration::from_millis(delay));
+        self.attempts += 1;
         true
     }
 }
@@ -117,7 +338,23 @@ impl Chat {
         let Some(ch) = self.active() else { return };
         let inline = self.inline_channel(ch);
         let edge = tail_edge(ch, inline);
-        self.reading.check.observe_page(&mut self.feed, inline, edge, page);
+        let feed = &self.feed;
+        let total = if inline {
+            ch.total_msg_count
+        } else {
+            ch.total_msg_count_root
+        };
+        self.reading.check.track(
+            edge,
+            total,
+            page,
+            &feed.posts,
+            None,
+            feed.markers(None, inline),
+        );
+        self.reading
+            .check
+            .observe_page(&mut self.feed, inline, edge, page);
     }
 
     pub(super) fn check_side_tail(&mut self, page: i64) {
@@ -126,8 +363,25 @@ impl Chat {
         let Some(ch) = self.channels.iter().find(|c| &c.id == id) else { return };
         let inline = self.inline_channel(ch);
         let edge = tail_edge(ch, inline);
-        let Some(feed) = self.extra.cache.get_mut(id) else { return };
-        if feed.newer.is_some() { return; }
+        let Some(feed) = self.extra.cache.get_mut(id) else {
+            return;
+        };
+        if feed.newer.is_some() {
+            return;
+        }
+        let total = if inline {
+            ch.total_msg_count
+        } else {
+            ch.total_msg_count_root
+        };
+        self.split.check.track(
+            edge,
+            total,
+            page,
+            &feed.posts,
+            None,
+            feed.markers(None, inline),
+        );
         self.split.check.observe_page(feed, inline, edge, page);
     }
 
@@ -136,11 +390,64 @@ impl Chat {
         let edge = self.extra.topic(id).map_or(0, |t| t.last_reply_at);
         let loaded = self.results.last().filter(|p| p.root_id == *id).map_or(0, |p| p.create_at);
         let feed = &self.feed;
-        self.thread_ui.check.observe(edge, loaded, page, |at| feed.markers(Some(id), false).any(|t| t == at));
+        let total = self
+            .extra
+            .topic(id)
+            .map_or(0, |t| t.reply_count.max(t.unread_replies));
+        self.thread_ui.check.track(
+            edge,
+            total,
+            page,
+            &self.results,
+            Some(id),
+            feed.markers(Some(id), false),
+        );
+        self.thread_ui.check.observe(edge, loaded, page, |at| {
+            feed.markers(Some(id), false).any(|t| t == at)
+        });
     }
 }
 
 impl Controller {
+    pub fn tail_retry(&self, thread: bool, side: bool) -> bool {
+        if side {
+            self.chat.split.check.exhausted() && !self.running("split-page")
+        } else if thread {
+            self.chat.thread_ui.check.exhausted()
+                && !self.running("panel")
+                && !self.chat.thread_ui.after
+        } else {
+            (self.chat.reading.check.exhausted()
+                || (self.chat.history_failed
+                    && !self.chat.reading.loaded
+                    && self.chat.feed.has_page()))
+                && !self.chat.loading
+                && !self.chat.extra.context
+        }
+    }
+    pub fn retry_missing_tail(&mut self, thread: bool, side: bool) {
+        if !thread && !side && self.chat.history_failed && !self.chat.reading.loaded {
+            self.page(false);
+            return;
+        }
+        let check = if side {
+            &mut self.chat.split.check
+        } else if thread {
+            &mut self.chat.thread_ui.check
+        } else {
+            &mut self.chat.reading.check
+        };
+        check.attempts = 0;
+        check.due = Some(Instant::now());
+        if thread {
+            self.chat.thread_ui.failed = false;
+        } else if side {
+            self.chat.split.error = None;
+        } else {
+            self.chat.history_failed = false;
+        }
+        self.ctx.request_repaint();
+    }
     pub(super) fn probe_missing_tails(&mut self, now: Instant) {
         if !self.chat.online || self.paused || self.api.is_none() { return; }
         if !self.chat.loading && !self.chat.extra.context
@@ -148,6 +455,13 @@ impl Controller {
                 || self.chat.reading.check.retry_error.is_some())
             && self.chat.reading.check.probe(now, &self.ctx)
         {
+            // A deletion also schedules a normal refresh. One GET covers both.
+            if self
+                .refresh_at
+                .is_some_and(|at| at <= now + Duration::from_millis(50))
+            {
+                self.refresh_at = None;
+            }
             self.page(false);
         }
         if ((self.chat.split.loaded && self.chat.split.error.is_none())
@@ -202,14 +516,27 @@ impl Controller {
             Ok(Reply::UnreadTail(team,m))
         })
     }
-    pub(super) fn finish_unread(&mut self,team:String,m:Membership){
-        if self.chat.team!=team{return}
-        let Some(old)=self.chat.members.get_mut(&m.channel_id)else{return};
-        old.msg_count=m.msg_count;
-        old.msg_count_root=m.msg_count_root;
-        old.mention_count=m.mention_count;
-        old.mention_count_root=m.mention_count_root;
-        old.last_viewed_at=m.last_viewed_at;
+    pub(super) fn finish_unread(&mut self, team: String, m: Membership) {
+        if self.chat.team != team {
+            return;
+        }
+        let Some(old) = self.chat.members.get_mut(&m.channel_id) else {
+            return;
+        };
+        self.read_sync.confirm.remove(&m.channel_id);
+        if self
+            .read_sync
+            .explicit
+            .get(&m.channel_id)
+            .is_some_and(|&(at, count, _)| at == m.last_viewed_at && count == m.msg_count)
+        {
+            self.read_sync.explicit.remove(&m.channel_id);
+        }
+        old.msg_count = m.msg_count;
+        old.msg_count_root = m.msg_count_root;
+        old.mention_count = m.mention_count;
+        old.mention_count_root = m.mention_count_root;
+        old.last_viewed_at = m.last_viewed_at;
         self.chat.desk.anchors.remove(&m.channel_id);
         if self.chat.pinned(&m.channel_id)
             && let Some(ch) = self.chat.channels.iter().find(|c| c.id == m.channel_id)
@@ -218,22 +545,56 @@ impl Controller {
         }
         if self.chat.current==m.channel_id{
             self.cancel("view");
-            self.chat.reading.last=None;
-            self.chat.keep_unread=true;
-            self.chat.extra.unread=m.last_viewed_at;
-            self.chat.feed.version+=1;
+            self.chat.reading.last = None;
+            self.chat.keep_unread = true;
+            self.chat.extra.unread = m.last_viewed_at;
+            self.chat.feed.version += 1;
         }
-        self.list_at=Some(Instant::now()+Duration::from_millis(650));
+        self.list_at = Some(Instant::now() + Duration::from_millis(650));
     }
-    pub fn read_chat(&mut self, id: &str) {self.queue_read(id,true)}
-    pub fn read_side(&mut self,id:&str){
-        if !self.chat.pinned(id) || !self.foreground || self.paused || !self.chat.online ||
-            self.running("sidebar-read") || self.running("sidebar-unread") {return}
-        let Some(ch)=self.chat.channels.iter().find(|c|c.id==id) else{return};
-        let stamp=ch.last_post_at;
-        if self.chat.manual_side_unread.is_some_and(|(token, at)| {
-            token == self.chat.split.token && stamp <= at
-        }) {
+    pub fn read_chat(&mut self, id: &str) {
+        self.read_sync.confirm.remove(id);
+        self.read_sync.explicit.remove(id);
+        self.queue_read(id, true)
+    }
+    pub(crate) fn read_channel_notice(&mut self, id: &str) {
+        self.read_sync.confirm.remove(id);
+        self.read_sync.explicit.remove(id);
+        self.queue_read(id, false);
+    }
+    // Only the invalidation which requested a reload may defer a read.
+    // A routine refresh after a read in another lane isn't such a signal.
+    fn awaiting_summary(&self, check: &TailCheck) -> bool {
+        self.running("teams")
+            || self.running("channels")
+            || check.wait_list.is_some_and(|at| {
+                Some(at) == self.list_at && at <= Instant::now() + Duration::from_secs(1)
+            })
+    }
+
+    pub fn read_side(&mut self, id: &str) {
+        if self.awaiting_summary(&self.chat.split.check) {
+            return;
+        }
+        if self.read_sync.explicit.contains_key(id)
+            || !self.chat.pinned(id)
+            || !self.foreground
+            || self.paused
+            || !self.chat.online
+            || self.running("sidebar-read")
+            || self.running("sidebar-unread")
+        {
+            return;
+        }
+        let Some(ch) = self.chat.channels.iter().find(|c| c.id == id) else {
+            return;
+        };
+        let stamp = ch.last_post_at;
+        if self
+            .chat
+            .manual_side_unread
+            .is_some_and(|(token, at)| token == self.chat.split.token && stamp <= at)
+        {
             return;
         }
         let inline = self.chat.inline_channel(ch);
@@ -284,21 +645,20 @@ impl Controller {
             return;
         }
         let Some(a) = self.api.clone() else { return };
-        let uid = self.chat.me.id.clone();
         while let Some(item) = self.chat.pending_reads.pop_front() {
             if item.team != self.chat.team || !self.chat.members.contains_key(&item.stamp.channel) {
                 continue;
             }
             self.run("sidebar-read", async move {
                 let id = &item.stamp.channel;
-                let result = match a
-                    .command(&item.team, &uid, &Command::ReadChannels(vec![id.clone()]))
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    Err(Error::Missing | Error::Rejected(405)) => a.view_time(id).await.map(|_| ()),
-                    Err(e) => Err(e),
-                };
+                // Don't read dependent threads on an older replica's acknowledgement.
+                let result = a.read_channel_time(id).await.and_then(|at| {
+                    if at.is_some_and(|at| at < item.stamp.at) {
+                        Err(Error::Protocol)
+                    } else {
+                        Ok(())
+                    }
+                });
                 let mut threads = Ok(());
                 if result.is_ok() {
                     for (root, at) in &item.threads {
@@ -320,7 +680,11 @@ impl Controller {
         threads: Result<()>,
     ) {
         let stamp = item.stamp;
-        if item.team == self.chat.team {
+        if item.team == self.chat.team && !self.read_sync.explicit.contains_key(&stamp.channel) {
+            if result == Err(Error::Protocol) {
+                self.read_sync.invalidate(Instant::now());
+                self.ctx.request_repaint_after(Duration::from_millis(310));
+            }
             if let Err(e) = result {
                 self.error("sidebar-read", e)
             } else {
@@ -335,6 +699,11 @@ impl Controller {
                     }
                 }
                 if !item.threads.is_empty() {
+                    if threads.is_ok() {
+                        for (root, tail) in &item.threads {
+                            self.chat.extra.apply_thread_read(root, actions::thread_cursor(*tail, false));
+                        }
+                    }
                     self.tracked();
                 }
                 self.viewed(stamp, Ok(None));
@@ -359,7 +728,13 @@ impl Controller {
     pub(super) fn mark_read(&mut self, bottom_seen: bool) {
         let Some(a) = self.api.clone() else { return };
         let c = &self.chat;
-        if !self.foreground || c.keep_unread || self.running("sidebar-unread")
+        if !bottom_seen
+            || c.ws_error.is_some()
+            || self.awaiting_summary(&c.reading.check)
+            || !self.foreground
+            || c.keep_unread
+            || self.read_sync.explicit.contains_key(&c.current)
+            || self.running("sidebar-unread")
             || c.parked_chat
             || c.guard_read
             || c.extra.context
@@ -399,18 +774,6 @@ impl Controller {
             return;
         }
         stamp.at = stamp.at.max(tail);
-        // Do not mark new arrivals above a restored scroll position or after
-        // a background load. /view cannot be backdated to a previous snapshot.
-        if !bottom_seen
-            && !c
-                .reading
-                .opened
-                .as_ref()
-                .is_some_and(|s| s.epoch == stamp.epoch && s.at >= stamp.at
-                    && s.total >= stamp.total && s.roots >= stamp.roots)
-        {
-            return;
-        }
         let unread = c.unread_count(ch) > 0;
         let r = &mut self.chat.reading;
         if r.last.as_ref().is_some_and(|known| {
@@ -623,6 +986,9 @@ mod tests {
         }
         s.chat.feed.mark("one", 100, "");
         s.chat.check_main_tail(0);
+        assert!(s.chat.reading.check.blocked());
+        s.chat.reading.check.begin();
+        s.chat.reading.check.finish_page(0, true);
         assert!(!s.chat.reading.check.blocked());
     }
 
@@ -646,6 +1012,24 @@ mod tests {
         assert!(reopened.probe(at + Duration::from_secs(3), &ctx));
         reopened.observe_page(&mut page, false, 3, 3);
         assert!(!reopened.blocked() && page.missing_tail == 0);
+    }
+
+    #[test]
+    fn read27_probe_budget_and_manual_retry() {
+        let mut s = session();
+        let check = &mut s.chat.reading.check;
+        check.observe(8, 2, 2, |_| false);
+        let mut now = Instant::now();
+        for n in 0..4 {
+            now += Duration::from_secs(8);
+            assert!(check.probe(now, &s.ctx));
+            check.observe(8 + n, 2, 2, |_| false);
+        }
+        assert!(!check.probe(now + Duration::from_secs(60), &s.ctx));
+        assert!(s.tail_retry(false, false));
+        s.retry_missing_tail(false, false);
+        assert!(s.chat.reading.check.blocked());
+        assert!(s.chat.reading.check.probe(now, &s.ctx));
     }
 
     #[test]
@@ -676,7 +1060,424 @@ mod tests {
         assert!(!s.chat.thread_ui.check.blocked() && s.chat.split.check.blocked());
         s.chat.extra.cache.get_mut(&id).unwrap().mark("gone", 8, "");
         s.chat.check_side_tail(0);
+        assert!(s.chat.split.check.blocked());
+        s.chat.split.check.begin();
+        s.chat.split.check.finish_page(7, true);
         assert!(!s.chat.split.check.blocked());
+    }
+
+    fn short_history() -> Controller {
+        let mut s = session();
+        s.foreground = true;
+        s.chat.online = true;
+        let c = &mut s.chat.channels[0];
+        c.kind = "O".into();
+        c.total_msg_count_root = 2;
+        c.last_root_post_at = 2;
+        c.last_post_at = 2;
+        c.total_msg_count = 2;
+        s.began_reading();
+        s.apply(Reply::RawPage("room".into(), history_page(2)));
+        s
+    }
+    fn history_page(to: i64) -> WindowPage {
+        WindowPage {
+            posts: (1..=to).map(|k| item(&k.to_string(), k, "")).collect(),
+            ..Default::default()
+        }
+    }
+    fn announce_eight(s: &mut Controller) {
+        let mut ch = s.chat.channels[0].clone();
+        ch.last_post_at = 8;
+        ch.last_root_post_at = 8;
+        ch.total_msg_count_root = 8;
+        ch.total_msg_count = 8;
+        s.apply(Reply::Channels(s.chat.team.clone(), vec![ch], None));
+    }
+
+    #[test]
+    fn history27_socket_before_list_needs_continuous_range() {
+        for complete in [false, true] {
+            let mut s = short_history();
+            let from = if complete { 3 } else { 8 };
+            for at in from..=8 {
+                push(&mut s, item(&at.to_string(), at, ""));
+            }
+            announce_eight(&mut s);
+            assert_eq!(s.chat.reading.check.blocked(), !complete);
+            s.apply(Reply::RawPage("room".into(), history_page(8)));
+            assert!(!s.chat.reading.check.blocked());
+        }
+    }
+
+    #[test]
+    fn history27_cold_open_before_first_verified_page() {
+        let mut s = short_history();
+        s.chat.reading.check = TailCheck::default();
+        s.chat.feed = Timeline::default();
+        s.chat.check_main_tail(0);
+        push(&mut s, item("8", 8, ""));
+        announce_eight(&mut s);
+        s.apply(Reply::RawPage("room".into(), history_page(2)));
+        assert!(s.chat.reading.check.blocked());
+        s.apply(Reply::RawPage("room".into(), history_page(8)));
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_service_posts_do_not_mask_missing_rows() {
+        let mut s = short_history();
+        for at in 3..=8 {
+            let mut p = item(&at.to_string(), at, "");
+            if at == 4 {
+                p.kind = "system_join_channel".into();
+            }
+            if at == 5 {
+                p.props = serde_json::json!({"silent_notification": true});
+            }
+            push(&mut s, p);
+        }
+        announce_eight(&mut s);
+        assert!(s.chat.reading.check.blocked());
+        push(&mut s, item("missing1", 4, ""));
+        let mut forced = item("missing2", 5, "");
+        forced.props = serde_json::json!({"silent_notification": true, "force_notification": true});
+        push(&mut s, forced);
+        s.chat.check_main_tail(8);
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_real_page_required_to_roll_past_large_socket_gap() {
+        let mut s = short_history();
+        for at in 41..=100 {
+            push(&mut s, item(&at.to_string(), at, ""));
+        }
+        let ch = &mut s.chat.channels[0];
+        ch.last_post_at = 100;
+        ch.last_root_post_at = 100;
+        ch.total_msg_count_root = 100;
+        ch.total_msg_count = 100;
+        s.chat.check_main_tail(0);
+        assert!(s.chat.reading.check.blocked());
+        s.chat.check_main_tail(100);
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_replica_after_deletion_must_fill_middle() {
+        for deleted_first in [false, true] {
+            let mut s = short_history();
+            if !deleted_first {
+                announce_eight(&mut s);
+            }
+            s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(
+                &item("8", 8, ""),
+            )));
+            if deleted_first {
+                announce_eight(&mut s);
+            }
+            for n in [2, 4, 7] {
+                s.chat.reading.check.begin();
+                s.apply(Reply::RawPage("room".into(), history_page(n)));
+                assert_eq!(s.chat.reading.check.blocked(), n < 7);
+            }
+        }
+    }
+
+    #[test]
+    fn history27_shared_millisecond_does_not_cover_missing_row() {
+        let mut s = short_history();
+        announce_eight(&mut s);
+        let mut w = history_page(7);
+        w.posts[6].create_at = 8;
+        s.apply(Reply::RawPage("room".into(), w));
+        assert!(s.chat.reading.check.blocked());
+        let mut w = history_page(8);
+        w.posts[6].create_at = 8;
+        s.apply(Reply::RawPage("room".into(), w));
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_forward_empty_then_socket_preserves_gap() {
+        let mut s = short_history();
+        let mut w = history_page(2);
+        w.after = Some("2".into());
+        s.chat.install_window(w);
+        announce_eight(&mut s);
+        s.apply(Reply::Window("room".into(), true, WindowPage::default()));
+        push(&mut s, item("9", 9, ""));
+        assert!(s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_auto_view_needs_visible_tail_and_connection() {
+        let mut s = short_history();
+        s.api = Some(Api::new("http://127.0.0.1:1").unwrap());
+        s.visible_posts(false, &[0], true, false, Some(1));
+        assert!(!s.running("view"));
+        s.live_event(Event::Offline(Error::Network, 1));
+        s.mark_read(true);
+        assert!(!s.running("view"));
+    }
+
+    #[test]
+    fn history27_thread_root_only_after_deleting_last_missing_reply() {
+        let mut s = short_history();
+        s.chat.panel = Panel::Thread("1".into());
+        s.chat.results.clear();
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), item("r", 2, "1")],
+        ));
+        s.chat.extra.tracked.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"1","last_reply_at":3,"reply_count":2,"unread_replies":1
+            }))
+            .unwrap(),
+        );
+        s.chat.check_thread_tail(0);
+        assert!(s.chat.thread_ui.check.blocked());
+        s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(
+            &item("gone", 3, "1"),
+        )));
+        s.chat.thread_ui.fetching_newer = true;
+        s.chat.thread_ui.check.begin();
+        s.update_extra(Update::ThreadRange(
+            "1".into(),
+            false,
+            vec![item("1", 1, "")],
+        ));
+        assert!(!s.chat.thread_ui.check.blocked());
+        assert_eq!(s.chat.thread_ui.check.confirmed, 2);
+    }
+
+    #[test]
+    fn history27_pinned_view_keeps_its_own_range() {
+        let mut s = short_history();
+        let mut other = s.chat.channels[0].clone();
+        other.id = "side".into();
+        s.chat.channels.push(other);
+        s.chat.split.id = "side".into();
+        let rows = |ns: &[i64]| {
+            ns.iter()
+                .map(|&at| {
+                    let mut p = item(&format!("side-{at}"), at, "");
+                    p.channel_id = "side".into();
+                    p
+                })
+                .collect::<Vec<_>>()
+        };
+        s.chat
+            .extra
+            .cache
+            .entry("side".into())
+            .or_default()
+            .page(rows(&[1, 2]));
+        s.chat.check_side_tail(2);
+        s.chat.extra.cache.get_mut("side").unwrap().page(rows(&[8]));
+        let c = &mut s.chat.channels[1];
+        c.total_msg_count_root = 8;
+        c.last_root_post_at = 8;
+        s.chat.check_side_tail(0);
+        assert!(s.chat.split.check.blocked());
+        assert!(!s.chat.reading.check.blocked());
+        s.chat
+            .extra
+            .cache
+            .get_mut("side")
+            .unwrap()
+            .page(rows(&[3, 4, 5, 6, 7]));
+        s.chat.check_side_tail(8);
+        assert!(!s.chat.split.check.blocked());
+        s.chat.split.loaded = true;
+        s.api = Some(Api::new("http://127.0.0.1:1").unwrap());
+        s.live_event(Event::Offline(Error::Network, 1));
+        s.read_side("side");
+        assert!(s.chat.split.read_attempt.is_none());
+        assert!(s.chat.pending_reads.is_empty());
+    }
+
+    #[test]
+    fn history27_live_thread_reply_cannot_bridge_deleted_tail() {
+        let mut s = short_history();
+        s.chat.panel = Panel::Thread("1".into());
+        let reply = |at| item(&format!("r{at}"), at, "1");
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), reply(2)],
+        ));
+        s.chat.extra.tracked.push(
+            serde_json::from_value(serde_json::json!({
+                "id":"1","last_reply_at":8,"reply_count":7,"unread_replies":6
+            }))
+            .unwrap(),
+        );
+        s.chat.check_thread_tail(0);
+        s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(
+            &reply(8),
+        )));
+        s.chat.results.push(reply(7));
+        for n in [3, 5] {
+            s.chat.thread_ui.fetching_newer = true;
+            s.chat.thread_ui.check.begin();
+            let mut rows = vec![item("1", 1, ""), reply(n), reply(n + 1)];
+            if n == 5 {
+                rows.push(reply(7));
+            }
+            s.update_extra(Update::ThreadRange("1".into(), false, rows));
+            if n == 3 {
+                assert!(s.chat.thread_ui.check.blocked());
+                assert_eq!(s.chat.thread_cursor_before_gap("1").unwrap().create_at, 4);
+            }
+        }
+        assert!(!s.chat.thread_ui.check.blocked());
+    }
+
+    #[test]
+    fn history27_empty_and_notice_pages_anchor_the_first_batch() {
+        for notice in [false, true] {
+            let mut s = session();
+            s.chat.channels[0].kind = "O".into();
+            let mut first = WindowPage::default();
+            if notice {
+                let mut p = item("join", 1, "");
+                p.kind = "system_join_channel".into();
+                first.posts.push(p);
+            }
+            s.apply(Reply::RawPage("room".into(), first));
+            push(&mut s, item("8", 8, ""));
+            announce_eight(&mut s);
+            assert!(s.chat.reading.check.blocked());
+            s.apply(Reply::RawPage("room".into(), history_page(8)));
+            assert!(!s.chat.reading.check.blocked());
+        }
+    }
+
+    #[test]
+    fn history27_first_socket_burst_stays_visible_during_stale_refresh() {
+        let mut s = session();
+        s.chat.channels[0].kind = "O".into();
+        s.apply(Reply::RawPage("room".into(), WindowPage::default()));
+        push(&mut s, item("1", 1, ""));
+        s.chat.check_main_tail(0);
+        s.chat.feed.begin_refresh();
+        push(&mut s, item("2", 2, ""));
+        s.apply(Reply::RawPage("room".into(), WindowPage::default()));
+        assert_eq!(
+            s.chat
+                .feed
+                .posts
+                .iter()
+                .map(|p| p.create_at)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(s.chat.reading.check.blocked());
+        s.apply(Reply::RawPage("room".into(), history_page(2)));
+        assert!(!s.chat.reading.check.blocked());
+    }
+
+    #[test]
+    fn history27_thread_tail_after_server_decrements_reply_count() {
+        let mut s = short_history();
+        s.chat.panel = Panel::Thread("1".into());
+        let reply = |at| item(&format!("r{at}"), at, "1");
+        s.chat.results.clear();
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), reply(2), reply(3)],
+        ));
+        s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(
+            &reply(3),
+        )));
+        let summary = |s: &mut Controller, at, n| {
+            s.chat.extra.tracked = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id":"1","last_reply_at":at,"reply_count":n
+                }))
+                .unwrap(),
+            ];
+            s.chat.check_thread_tail(0);
+        };
+        summary(&mut s, 2, 1);
+        s.chat.results.push(reply(5));
+        summary(&mut s, 5, 3);
+        assert!(s.chat.thread_ui.check.blocked());
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), reply(2), reply(4), reply(5)],
+        ));
+        assert!(!s.chat.thread_ui.check.blocked());
+    }
+
+    #[test]
+    fn history27_reload_waits_through_team_and_channel_queries() {
+        let mut s = active_room();
+        s.live_event(Event::Reload);
+        s.mark_read(true);
+        assert!(!s.running("view"));
+        s.list_at = None;
+        for key in ["teams", "channels"] {
+            s.run(key, std::future::pending());
+            s.mark_read(true);
+            assert!(!s.running("view"));
+            s.cancel(key);
+        }
+        s.mark_read(true);
+        assert!(s.running("view"));
+    }
+
+    #[test]
+    fn history27_thread_coalesced_deletion_and_arrivals() {
+        let mut s = short_history();
+        s.chat.panel = Panel::Thread("1".into());
+        let reply = |at| item(&format!("r{at}"), at, "1");
+        s.chat.results.clear();
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), reply(2), reply(3)],
+        ));
+        s.live_event(Event::DeletedAt(matterflow::removals::Position::from_post(
+            &reply(3),
+        )));
+        let summary = |s: &mut Controller, at, n| {
+            s.chat.extra.tracked = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id":"1","last_reply_at":at,"reply_count":n
+                }))
+                .unwrap(),
+            ];
+            s.chat.check_thread_tail(0);
+        };
+        s.chat.results.push(reply(5));
+        summary(&mut s, 5, 3);
+        assert!(s.chat.thread_ui.check.blocked());
+        s.update_extra(Update::Thread(
+            "1".into(),
+            false,
+            vec![item("1", 1, ""), reply(2), reply(4), reply(5)],
+        ));
+        assert!(!s.chat.thread_ui.check.blocked());
+    }
+
+    #[test]
+    fn history27_first_empty_get_after_live_tail_and_summary() {
+        let mut s = session();
+        s.chat.channels[0].kind = "O".into();
+        s.chat.feed.begin_refresh();
+        push(&mut s, item("8", 8, ""));
+        announce_eight(&mut s);
+        s.apply(Reply::RawPage("room".into(), WindowPage::default()));
+        assert!(s.chat.reading.check.blocked());
+        s.apply(Reply::RawPage("room".into(), history_page(8)));
+        assert!(!s.chat.reading.check.blocked());
     }
 
     fn active_room()->Controller{
@@ -825,6 +1626,25 @@ fn push(s: &mut Controller, p: Post) {
         assert_eq!(s.chat.preview_post(&s.chat.channels[0]).unwrap().id, "A");
         s.chat.remove("room");
         assert!(s.chat.extra.snippets.is_empty());
+    }
+    #[test]
+    fn audit_sidebar_only_confirms_successful_thread_writes() {
+        let mut s = session();
+        s.chat.extra.crt = true;
+        s.chat.inline_dm = false;
+        push(&mut s, item("one", 10, ""));
+        let stamp = s.chat.activity("room").unwrap();
+        let read = || ManualRead {
+            team: String::new(),
+            stamp: stamp.clone(),
+            threads: vec![("root".into(), 9)],
+        };
+        s.finish_manual_read(read(), Ok(()), Err(Error::Network));
+        assert!(!s.chat.notice_seen("room", "root", 9));
+        s.finish_manual_read(read(), Ok(()), Ok(()));
+        assert!(s.chat.notice_seen("room", "root", 9));
+        assert!(!s.chat.notice_seen("room", "root", 10));
+        assert!(!s.chat.notice_seen("room", "another", 9));
     }
     #[test]
     fn sidebar_manual_failure_and_concurrent_post() {

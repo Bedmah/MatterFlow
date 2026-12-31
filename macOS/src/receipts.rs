@@ -673,10 +673,14 @@ impl Controller {
         progress.leave();
         let edges = std::mem::take(&mut self.receipts.edges);
         let counts = std::mem::take(&mut self.receipts.counts);
+        let seen = std::mem::take(&mut self.chat.extra.seen);
+        let thread_notices = std::mem::take(&mut self.chat.extra.thread_notices);
         let held = std::mem::take(&mut self.chat.extra.snippets);
         let crt = self.chat.extra.crt;
         self.invalidate();
         self.chat.extra.crt = crt;
+        self.chat.extra.seen = seen;
+        self.chat.extra.thread_notices = thread_notices;
         self.chat.preview.held = held;
         self.receipts.progress = progress;
         self.receipts.edges = edges;
@@ -873,6 +877,7 @@ impl Controller {
         // independently focused replies viewport is at its real tail.
         let current = ch == c.current && (thread || !c.parked_chat && !c.extra.context && !c.guard_read);
         let active = focused
+            && c.ws_error.is_none()
             && self.foreground
             && current
             && !self.paused
@@ -883,7 +888,7 @@ impl Controller {
             && (c.desk.page == Shelf::Chat || thread && c.desk.page==Shelf::Discussion);
         let dm_idle = !self.running("receipt-dm");
         let lists_idle = !self.running("receipt-read");
-        let panel_ready=!self.running("panel");
+        let panel_ready = !self.running("panel") && (!thread || !self.running("tracked"));
         let mark_idle = !self.running("receipt-mark");
         let seen_idle = !self.running("receipt-seen");
         let b = &mut self.receipts;
@@ -994,7 +999,8 @@ impl Controller {
                 .reported
                 .as_ref()
                 .is_some_and(|(key, t)| *key == ch && *t >= tail);
-        let view = active && !thread && (ready || c.reading.opened.is_some());
+        // Opening a conversation does not show messages below its viewport.
+        let view = active && !thread && ready;
         let read_thread = if thread
             && !c.thread_ui.after && !c.thread_ui.opening && panel_ready && c.navigator.pending.is_none()
             && ready
@@ -1237,11 +1243,31 @@ mod contract {
                 assert!(start.elapsed()<Duration::from_secs(5));
                 if let Ok((mut stream,_))=listener.accept(){
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                    let mut buf=[0;4096];let len=stream.read(&mut buf).unwrap();
-                    let req=String::from_utf8_lossy(&buf[..len]);
-                    assert!(req.starts_with("POST /api/v4/channels/members/me/view "),"{req}");
-                    if left==1{
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut buf = [0; 4096];
+                    let len = stream.read(&mut buf).unwrap();
+                    let req = String::from_utf8_lossy(&buf[..len]);
+                    assert!(
+                        req.starts_with("POST /api/v4/channels/members/me/view "),
+                        "{req}"
+                    );
+                    let mut raw = buf[..len].to_vec();
+                    let view = loop {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                            && let Ok(v) =
+                                serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            break v;
+                        }
+                        let n = stream.read(&mut buf).unwrap();
+                        assert!(n > 0 && raw.len() < 16384);
+                        raw.extend_from_slice(&buf[..n]);
+                    };
+                    assert_eq!(view["collapsed_threads_supported"], true);
+                    assert_eq!(view["channel_id"], id);
+                    if left == 1 {
                         // Isolate ancillary profile and receipt lookups from the /view fixture.
                         let api=s.api.take();
                         s.live_event(incoming('q',200));

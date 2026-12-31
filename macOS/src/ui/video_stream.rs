@@ -24,6 +24,13 @@ fn media_before_index(mut prefix: &[u8]) -> bool {
         match &prefix[4..8] {
             b"moov" | b"moof" => return false,
             b"mdat" => return true,
+            // A legal padding box can fill the entire inspection window.
+            // With HTTP 200 there is no seek to the unseen index.
+            b"free" | b"skip" | b"wide"
+                if u32::from_be_bytes(prefix[..4].try_into().unwrap()) >= prefix.len() as u32 =>
+            {
+                return true;
+            }
             _ => {}
         }
         let size = u32::from_be_bytes(prefix[..4].try_into().unwrap());
@@ -43,7 +50,13 @@ fn media_before_index(mut prefix: &[u8]) -> bool {
 
 #[test]
 fn sequential_movie_index_order() {
-    assert!(media_before_index(b"\0\0\0\x08ftyp\0\0\0\x08free\0\0\0\x20mdat"));
+    let mut padded = vec![0u8; START as usize];
+    padded[..4].copy_from_slice(&(160u32 << 10).to_be_bytes());
+    padded[4..8].copy_from_slice(b"free");
+    assert!(media_before_index(&padded));
+    assert!(media_before_index(
+        b"\0\0\0\x08ftyp\0\0\0\x08free\0\0\0\x20mdat"
+    ));
     assert!(!media_before_index(b"\0\0\0\x08moov\0\0\0\x08mdat"));
     assert!(!media_before_index(b"\0\0\0\x01wide\xff\xff\xff\xff\xff\xff\xff\xff"));
     assert!(!media_before_index(b"\0\0\0\0free"));
