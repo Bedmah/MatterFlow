@@ -3,9 +3,30 @@ use super::*;
 use crate::controller::alerts;
 use std::collections::VecDeque;
 use std::time::Instant;
+struct Displayed {
+    token: u64,
+    target: Target,
+    // Dropping the sender asks the original bus connection to withdraw the banner.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+// Switching teams keeps the session alive but changes the active membership
+// list and the team used by thread read requests.
+#[derive(Clone, PartialEq, Eq)]
+struct NoticeScope {
+    session: u64,
+    team: String,
+}
+impl NoticeScope {
+    fn new(v: &Controller) -> Self {
+        Self { session: v.serial_session, team: v.chat.team.clone() }
+    }
+    fn matches(&self, v: &Controller) -> bool {
+        self.session == v.serial_session && self.team == v.chat.team
+    }
+}
 enum Target {
     Jira(u64, usize, usize),
-    Native(Page, u64, String, crate::controller::Alert),
+    Native(Page, NoticeScope, String, crate::controller::Alert),
     Test,
 }
 use serde::{Deserialize, Serialize};
@@ -114,9 +135,12 @@ pub(super) struct Desktop {
     error: bool,
     testing: bool,
     accepted: Option<bool>,
+    read_status: (Option<Instant>, bool),
     shown: bool,
     registered: bool,
     queue: VecDeque<Target>,
+    displayed: VecDeque<Displayed>,
+    next_token: u64,
 
     since: Instant,
     tray: Option<tray::Control>,
@@ -142,8 +166,11 @@ impl Desktop {
             error: false,
             testing: false,
             accepted: None,
+            read_status: (None, false),
             shown: false,
             queue: VecDeque::new(),
+            displayed: VecDeque::new(),
+            next_token: 0,
 
             since: Instant::now() - Duration::from_secs(5),
             tray: None,
@@ -330,23 +357,7 @@ impl Desktop {
             }
         }
         IN_TRAY.set(self.hidden || v.minimized == Some(true));
-        while let Ok(event) = self.events.1.try_recv() {
-            match event {
-                banner::Event::Accepted(ok) => self.accepted = Some(ok),
-                banner::Event::Jump(page, rev, post) => {
-                    if let Some(dest) = dock
-                        .controller_mut(s, page)
-                        .filter(|v| v.serial_session == rev && !v.paused && v.api.is_some())
-                    {
-                        self.hidden = false;
-                        protocol::restore(ctx);
-                        self.switch = Some(page);
-                        dest.chat.parked_chat = false;
-                        dest.jump(post);
-                    }
-                }
-            }
-        }
+        self.read_status = s.read_diagnostics();
         let stale = |t: &Target| {
             let Target::Native(p, rev, id, a) = t else {
                 return false;
@@ -354,19 +365,46 @@ impl Desktop {
             !dock.notify(*p)
                 || dock.controller(s, *p).is_none_or(|v| {
                     v.paused
-                        || v.serial_session != *rev
+                        || !rev.matches(v)
                         || dock.cfg.signals.thread_quiet(&v.chat.dm_scope, &a.root)
                         || v.api.is_none()
                         || v.chat.retired_alerts.iter().any(|(channel, post)| {
                             channel == &a.channel && post.as_ref().is_none_or(|q| q == id)
                         })
-                        || v.chat
-                            .members
-                            .get(&a.channel)
-                            .is_some_and(|m| m.last_viewed_at >= a.at)
+                        || v.chat.notice_seen(&a.channel, if a.reply { &a.root } else { "" }, a.at)
                 })
         };
         self.queue.retain(|t| !stale(t));
+        self.displayed.retain(|d| !stale(&d.target));
+        while let Ok(event) = self.events.1.try_recv() {
+            match event {
+                banner::Event::Accepted(ok) => self.accepted = Some(ok),
+                banner::Event::Finished(token) => self.displayed.retain(|d| d.token != token),
+                banner::Event::Action(token, read) => {
+                    let Some(index) = self.displayed.iter().position(|d| d.token == token) else { continue };
+                    let Some(Displayed {target: Target::Native(page,rev,post,a), ..}) =
+                        self.displayed.remove(index) else { continue };
+                    if let Some(dest) = dock
+                        .controller_mut(s, page)
+                        .filter(|v| rev.matches(v) && !v.paused && v.api.is_some())
+                    {
+                        if read {
+                            if a.reply && !a.root.is_empty() && dest.chat.extra.crt && !dest.chat.inline(&a.channel) {
+                                dest.read_discussion(a.root, a.at, false);
+                            } else {
+                                dest.read_channel_notice(&a.channel);
+                            }
+                            continue;
+                        }
+                        self.hidden = false;
+                        protocol::restore(ctx);
+                        self.switch = Some(page);
+                        dest.chat.parked_chat = false;
+                        dest.jump_notice(post, a.channel);
+                    }
+                }
+            }
+        }
         s.chat.retired_alerts.clear();
         for n in dock.natives.values_mut() {
             n.state.chat.retired_alerts.clear()
@@ -435,6 +473,7 @@ impl Desktop {
         if quiet || level >= 3 {
             self.testing = false;
             self.queue.clear();
+            self.displayed.clear();
         }
         if let Some((id, n, c)) = dock.jira.notice.take()
             && dock.cfg.signals.rules[alerts::JIRA] > 0
@@ -451,6 +490,8 @@ impl Desktop {
         for p in dock.cfg.order.clone() {
             let allow = !quiet && level < 3 && dock.notify(p);
             if let Some(v) = dock.controller_mut(s, p) {
+                if v.chat.extra.alerts.is_empty() { continue; }
+                let origin = NoticeScope::new(v);
                 let rules = &v.chat.signals;
                 for (_, id, mut payload) in v.chat.extra.alerts.drain(..) {
                     if rules.thread_quiet(&v.chat.dm_scope, &payload.root) {
@@ -469,11 +510,11 @@ impl Desktop {
                     }
                     payload.audible = delivery == 2;
                     if rules.burst {
-                        self.queue.retain(|t|!matches!(t,Target::Native(k,rev,_,a) if *k==p&&*rev==v.serial_session&&a.channel==payload.channel&&a.enqueued.elapsed()<Duration::from_secs(3)&&(!a.explicit||payload.explicit)));
+                        self.queue.retain(|t|!matches!(t,Target::Native(k,rev,_,a) if *k==p&&*rev==origin&&a.channel==payload.channel&&a.enqueued.elapsed()<Duration::from_secs(3)&&(!a.explicit||payload.explicit)));
                     }
 
-                    if allow && !v.paused && !self.queue.iter().any(|t| matches!(t,Target::Native(k,rev,post,_) if *k==p&&*rev==v.serial_session&&post==&id)){
-                        self.queue.push_back(Target::Native(p,v.serial_session,id,payload));
+                    if allow && !v.paused && !self.queue.iter().any(|t| matches!(t,Target::Native(k,rev,post,_) if *k==p&&*rev==origin&&post==&id)){
+                        self.queue.push_back(Target::Native(p,origin.clone(),id,payload));
                     }
                 }
             }
@@ -487,7 +528,7 @@ impl Desktop {
                     && dock.jira.valid(*id)
             }
             Target::Native(p, rev, _, a) => dock.controller(s, *p).is_some_and(|v| {
-                v.serial_session == *rev
+                rev.matches(v)
                     && !v.chat.signals.thread_quiet(&v.chat.dm_scope, &a.root)
                     && dock.notify(*p)
                     && v.chat.signals.delivery(
@@ -497,25 +538,22 @@ impl Desktop {
                         scheduled,
                         alerts::now(),
                     ) > 0
-                    && (v.chat.signals.active
-                        || !v.foreground
-                        || v.chat.current != a.channel
-                        || v.chat.parked_chat
-                        || a.reply)
+                    && !v.open_chat_suppresses(&a.channel, if a.reply { &a.root } else { "" })
+                    && !v.chat.notice_seen(&a.channel, if a.reply { &a.root } else { "" }, a.at)
                     && v.chat
                         .extra
                         .presence
                         .get(&v.chat.me.id)
                         .is_none_or(|v| v != "dnd")
                     && v.chat.members.get(&a.channel).is_none_or(|m| {
-                        m.last_viewed_at < a.at
-                            && m.notify_props["mark_unread"] != "mention"
+                        m.notify_props["mark_unread"] != "mention"
                             && m.notify_props["desktop"] != "none"
                     })
             }),
             _ => true,
         };
         self.queue.retain(unread);
+        self.displayed.retain(|d| unread(&d.target));
         while self.queue.len() > 20 {
             self.queue.pop_front();
         }
@@ -538,19 +576,22 @@ impl Desktop {
             let locked = dock.cfg.level(true);
             let hidden = notice_body(&t, chat, *lang, locked);
             let sound = if sound { self.opts.sound } else { 2 };
-            let jump = match t {
-                Target::Native(page, rev, post, _) => Some((page, rev, post)),
-                _ => None,
-            };
+            self.next_token = self.next_token.wrapping_add(1);
+            let token = self.next_token;
+            let (cancel, receiver) = tokio::sync::oneshot::channel();
             let note = banner::Banner {
                 title,
                 body,
                 locked_body: hidden,
                 locked,
                 sound,
-                jump,
+                token,
+                interactive: matches!(&t, Target::Native(..)),
+                read_label: lang.t("Прочитано", "Mark as read"),
             };
-            s.rt.spawn(note.send(ctx.clone(), self.events.0.clone()));
+            self.displayed.push_back(Displayed { token, target: t, _cancel: cancel });
+            while self.displayed.len() > 32 { self.displayed.pop_front(); }
+            s.rt.spawn(note.send(ctx.clone(), self.events.0.clone(), receiver));
             self.testing = false;
             self.since = Instant::now();
             ctx.request_repaint_after(Duration::from_secs(2));
@@ -927,7 +968,15 @@ impl Desktop {
                         }));
                     }
                     ui.collapsing(t("Диагностика","Diagnostics"),|ui|{
- let ready=self.registered;
+ let status = if self.read_status.1 {
+     t("Прочтения · ожидается повторная сверка", "Reads · retry pending").to_string()
+ } else if let Some(at) = self.read_status.0 {
+     format!("{} {} {}", t("Прочтения · сверка", "Reads · checked"), at.elapsed().as_secs(), t("с назад", "s ago"))
+ } else {
+     t("Прочтения · ещё нет подтверждения от сервера", "Reads · awaiting server confirmation").to_string()
+ };
+ ui.label(small(status));
+ let ready=self.accepted == Some(true);
  for (name,ok) in [("Mattermost",online),("Linux Shell",ready),(t("Разрешён показ вне режима тишины","Alerts allowed outside quiet mode"),!self.opts.quiet&&level<3)]{
  ui.label(small(format!("{}    {}",name,if ok{t("Готово","Ready")}else{t("Отключено или нет подтверждения","Off or unconfirmed")})));}
  ui.label(small(t("Доступность оболочки не гарантирует показ баннера. Проверьте раздел уведомлений Linux и разрешения сайта.","Check Linux notifications and site permissions. Shell readiness does not confirm display.")));
@@ -947,4 +996,17 @@ impl Desktop {
             )));
         }
     }
+}
+
+#[test]
+fn notification_actions_require_the_original_team_and_session() {
+    let mut account = Controller::new(Context::default(), false);
+    account.chat.team = "first".into();
+    let scope = NoticeScope::new(&account);
+    assert!(scope.matches(&account));
+    account.chat.team = "second".into();
+    assert!(!scope.matches(&account));
+    account.chat.team = "first".into();
+    account.serial_session += 1;
+    assert!(!scope.matches(&account));
 }

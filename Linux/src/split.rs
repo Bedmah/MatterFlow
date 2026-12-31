@@ -27,6 +27,7 @@ pub struct Pin {
     pub focus: bool,
     pub closing: bool,
     pub preview: bool,
+    pub last_visible_frame: Option<u64>,
     pub read_attempt: Option<(i64, Instant)>,
 }
 
@@ -115,6 +116,7 @@ impl Controller {
         if !older && !forward {
             c.extra.cache.entry(id.clone()).or_default();
             c.check_side_tail(0);
+            c.split.check.begin();
         }
         let t = c.extra.cache.entry(id.clone()).or_default();
         if !older && !forward {
@@ -153,16 +155,26 @@ impl Controller {
         let mut page = match result {
             Err(e @ (Error::Forbidden | Error::Missing | Error::Unauthorized | Error::Expired)) => {
                 c.extra.cache.remove(&id);
+                c.extra.snippets.remove(&id);
+                c.preview.forget(&id);
                 c.split = Default::default();
+                if c.peek.as_ref().is_some_and(|p| p.id == id) {
+                    self.close_peek();
+                }
+                self.cancel("previews");
                 self.error = Some(e);
                 return;
             }
             Err(e) => {
+                if !older && !c.split.advancing { c.split.check.failed(e); }
                 c.split.error = Some(e);
                 return;
             }
             Ok(p) => p,
         };
+        if !older && !c.split.advancing {
+            c.split.check.retry_error = None;
+        }
         let delivered = page.posts.iter().filter(|p| p.channel_id == id
             && (p.root_id.is_empty() || c.inline(&id))).map(|p| p.create_at).max().unwrap_or_default();
         let at_tail = c.split.advancing && page.after.is_none();
@@ -185,6 +197,7 @@ impl Controller {
         } else if c.split.advancing {
             t.newer = page.after.filter(|edge| Some(edge) != t.newer.as_ref());
         } else {
+            c.split.check.guard_refresh(t, &page.posts);
             t.prepare_recent(&page.posts, page.before);
         }
         for pos in c.removals.for_channel(&id) {
@@ -195,7 +208,11 @@ impl Controller {
         }
         c.split.advancing = false;
         c.split.loaded = true;
-        if !older { c.check_side_tail(delivered); }
+        if !older {
+            let terminal = t.newer.is_none() && (delivered > 0 || t.before.is_none());
+            c.check_side_tail(delivered);
+            c.split.check.finish_page(delivered, terminal);
+        }
         c.split.error = None;
         self.replay_reactions();
         self.profiles();
@@ -278,10 +295,11 @@ impl Controller {
             live,
             edits: Vec::new(),
         });
+        let crt = !c.inline(&id);
+        self.peek_profiles();
         if fresh {
             return;
         }
-        let crt = !c.inline(&id);
         if let Some(api) = self.api.clone() {
             self.run("peek", async move {
                 let result = api.window_page(&id, None, false, crt).await;
@@ -289,6 +307,19 @@ impl Controller {
             })
         }
     }
+    fn peek_profiles(&mut self) {
+        let c = &mut self.chat;
+        if let Some(peek) = &c.peek {
+            c.pending_profiles.extend(peek.posts.iter()
+                .map(|p| &p.user_id)
+                .filter(|id| id.len() == 26 && !c.users.contains_key(*id))
+                .cloned());
+        }
+        if !self.chat.pending_profiles.is_empty() {
+            self.profiles();
+        }
+    }
+
     pub(super) fn finish_peek(&mut self, token: u64, id: String, result: Result<WindowPage>) {
         let c = &mut self.chat;
         if !c.side_candidate(&id) {
@@ -325,6 +356,7 @@ impl Controller {
                 }
                 let start = batch.posts.len().saturating_sub(PAGE);
                 p.posts = batch.posts.split_off(start);
+                self.peek_profiles();
             }
             Err(e) => {
                 p.live.clear();
@@ -335,6 +367,22 @@ impl Controller {
                     Error::Missing | Error::Unauthorized | Error::Forbidden | Error::Expired
                 ) {
                     p.posts.clear();
+                    // A retry must never paint a denied snapshot, even for
+                    // one frame while the next request is in flight.
+                    c.extra.cache.remove(&id);
+                    c.extra.snippets.remove(&id);
+                    c.preview.forget(&id);
+                    if c.current == id {
+                        c.feed = Timeline::default();
+                        c.reading = Default::default();
+                        c.history_failed = true;
+                        c.loading = false;
+                        self.cancel("page");
+                    }
+                    self.cancel("previews");
+                    if self.chat.split.id == id {
+                        self.unpin_side();
+                    }
                 }
             }
         }
@@ -343,6 +391,26 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn denied_preview_cannot_reopen_from_cache() {
+        let mut s = Controller::new(egui::Context::default(), false);
+        s.isolated = true;
+        let id = "b".repeat(26);
+        s.chat.channels.push(Channel { id: id.clone(), last_post_at: 2, ..Default::default() });
+        s.chat.members.insert(id.clone(), Membership { channel_id: id.clone(), ..Default::default() });
+        let post = Post { channel_id: id.clone(), user_id: "u".repeat(26),
+            create_at: 1, id: "x".repeat(26), ..Default::default() };
+        s.chat.extra.cache.entry(id.clone()).or_default().page(vec![post]);
+        s.start_peek(id.clone());
+        assert!(s.chat.pending_profiles.contains(&"u".repeat(26)));
+        let token = s.chat.peek.as_ref().unwrap().token;
+        s.finish_peek(token, id.clone(), Err(Error::Forbidden));
+        s.start_peek(id.clone());
+        assert!(s.chat.peek.as_ref().unwrap().posts.is_empty());
+        assert!(!s.chat.extra.cache.contains_key(&id));
+        assert!(s.suspend_native() && s.chat.peek.is_none());
+    }
+
     #[test]
     fn preview_merge_keeps_live_edits_and_never_resurrects_deletions() {
         let mut s = Controller::new(egui::Context::default(), false);
@@ -441,7 +509,10 @@ mod tests {
         assert_eq!(s.chat.extra.cache[&id].posts.len(), 1);
         s.accept_side(token, id.clone(), false, Err(Error::Network));
         assert!(s.chat.pinned(&id));
+        s.start_peek(id.clone());
+        assert_eq!(s.chat.peek.as_ref().unwrap().posts.len(), 1);
         s.accept_side(token, id.clone(), false, Err(Error::Forbidden));
+        assert!(s.chat.peek.is_none());
         assert!(!s.chat.extra.cache.contains_key(&id) && !s.chat.valid_slot(&id));
     }
 }

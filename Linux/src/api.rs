@@ -256,6 +256,7 @@ pub struct Api {
     pub embedded_root: bool,
     pub base: String,
     bound_base: Arc<str>,
+    permit: Option<std::sync::Weak<()>>,
     route_error: Option<Error>,
     tls_report: tls_root::Report,
     connect_failed: Arc<std::sync::atomic::AtomicBool>,
@@ -339,6 +340,7 @@ impl Api {
         })?;
         Ok(Self {
             bound_base: Arc::from(base.as_str()),
+            permit: None,
             route_error,
             tls_report,
             connect_failed: Default::default(),
@@ -416,7 +418,14 @@ impl Api {
     pub(crate) fn url(&self, path: &str) -> String {
         format!("{}/api/v4/{}", self.base, path)
     }
-    pub(crate) fn ready(&self) -> Result<()> {
+    pub fn scoped_to(mut self, permit: &Arc<()>) -> Self {
+        self.permit = Some(Arc::downgrade(permit));
+        self
+    }
+    pub fn ready(&self) -> Result<()> {
+        if self.permit.as_ref().is_some_and(|p| p.strong_count() == 0) {
+            return Err(Error::Forbidden);
+        }
         if self.base != self.bound_base.as_ref() {
             return Err(Error::Address);
         }
@@ -441,6 +450,7 @@ impl Api {
             return Ok(r);
         }
         if code == 429 {
+            let login = r.url().path().ends_with("/api/v4/users/login");
             let secs = r
                 .headers()
                 .get("retry-after")
@@ -449,8 +459,13 @@ impl Api {
                 .clamp(1, 86400);
             // Several requests can be in flight when the first 429 arrives.
             // A shorter Retry-After must not cancel an existing server pause.
-            let mut cooldown = self.cooldown.lock().unwrap();
+            { let mut cooldown = self.cooldown.lock().unwrap();
             *cooldown = (*cooldown).max(Some(Instant::now() + Duration::from_secs(secs)));
+            }
+            if login && let Ok(obj) = decode::<Value>(r).await
+                && matches!(obj["id"].as_str(),Some("api.user.check_user_login_attempts.too_many.app_error" | "api.user.check_user_login_attempts.too_many_ldap.app_error")) {
+                return Err(Error::LoginLocked);
+            }
             return Err(Error::Rate(secs));
         }
         let login = r.url().path().ends_with("/api/v4/users/login");
@@ -753,14 +768,39 @@ impl Api {
                 .await
         }
     }
-    pub async fn own_membership(&self, channel:&str, user:&str)->Result<Membership>{
-        let row:Membership=self.get(&format!("channels/{}/members/{}",id(channel)?,id(user)?)).await?;
-        if row.channel_id!=channel{return Err(Error::Protocol)}
+    pub async fn own_membership(&self, channel: &str, user: &str) -> Result<Membership> {
+        let row: Membership = self
+            .get(&format!("channels/{}/members/{}", id(channel)?, id(user)?))
+            .await?;
+        if row.channel_id != channel || !row.valid_for(user) {
+            return Err(Error::Protocol);
+        }
         Ok(row)
     }
     pub async fn members(&self, team: &str) -> Result<Vec<Membership>> {
         if team.is_empty() {
-            Ok(vec![])
+            // Explicit pagination avoids the streaming NDJSON variant of this API.
+            let mut rows = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for page in 0..100 {
+                let batch: Vec<Membership> = self
+                    .get(&format!(
+                        "users/me/channel_members?page={page}&per_page=100"
+                    ))
+                    .await?;
+                let count = batch.len();
+                if batch
+                    .iter()
+                    .any(|m| m.channel_id.is_empty() || !seen.insert(m.channel_id.clone()))
+                {
+                    return Err(Error::Protocol);
+                }
+                rows.extend(batch);
+                if count < 100 {
+                    return Ok(rows);
+                }
+            }
+            Err(Error::Protocol)
         } else {
             self.get(&format!("users/me/teams/{}/channels/members", id(team)?))
                 .await
@@ -790,13 +830,35 @@ impl Api {
         let r: Value = self
             .post(
                 "channels/members/me/view",
-                json!({"channel_id":id(channel)?}),
+                json!({"channel_id":id(channel)?, "collapsed_threads_supported":true}),
             )
             .await?;
+        Self::read_position(&r, channel)
+    }
+    pub async fn read_channel_time(&self, channel: &str) -> Result<Option<i64>> {
+        let r: Value = match self
+            .post("channels/members/me/mark_read", json!([id(channel)?]))
+            .await
+        {
+            Err(Error::Missing | Error::Rejected(405)) => return self.view_time(channel).await,
+            other => other?,
+        };
+        Self::read_position(&r, channel)
+    }
+    fn read_position(r: &Value, channel: &str) -> Result<Option<i64>> {
         if r["status"] != "OK" {
             return Err(Error::Protocol);
         }
-        Ok(r["last_viewed_at_times"][channel].as_i64())
+        // Older servers only returned status. An explicit but malformed
+        // timestamp must not be interpreted as a successful legacy response.
+        match r.get("last_viewed_at_times") {
+            None | Some(Value::Null) => Ok(None),
+            Some(times) => times[channel]
+                .as_i64()
+                .filter(|t| *t >= 0)
+                .map(Some)
+                .ok_or(Error::Protocol),
+        }
     }
     pub async fn latest_visible(&self, ch: &str, collapsed: bool) -> Result<Option<Post>> {
         let mut path = format!(

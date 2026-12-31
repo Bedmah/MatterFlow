@@ -2471,6 +2471,100 @@ pub(super) fn footer(
             });
         });
 }
+// Keep the recovery action visible even if the remaining draft accessories
+// need to scroll. A second quote must never silently replace the first.
+fn delivery_controls(ui: &mut Ui, s: &mut Controller, ch: &str, lang: Lang, compact: bool) {
+    use crate::controller::RecoveryQuote;
+    let Some(p) = s.chat.outbox.get(ch) else { return };
+    let t = |a, b| lang.t(a, b);
+    let status = match p.state {
+        Delivery::Failed(e) => format!("{} · {}", t("Не отправлено", "Not sent"), lang.error(e)),
+        Delivery::Reselect(n) => format!("{} {n}. {}", t("Вложений было", "Attachments"),
+            t("Проверьте историю и выберите файлы заново.", "Check history and reselect the files.")),
+        Delivery::Recovered(true) if p.key.is_empty() => t("В черновике были файлы. Прикрепите их заново.",
+            "This draft had attachments. Please reattach them.").to_owned(),
+        Delivery::Unknown if p.file.is_some() => t("Проверьте, все ли вложения дошли. Не повторяйте отправку до проверки.",
+            "Check that all attachments arrived before resending.").to_owned(),
+        Delivery::Recovered(true) => t("Проверьте отправку. Файлы нужно прикрепить заново.",
+            "Check delivery. Reattach files before sending.").to_owned(),
+        Delivery::Recovered(false) => t("Отправка не подтверждена. Проверьте чат.",
+            "Delivery unconfirmed. Check the conversation.").to_owned(),
+        Delivery::Unknown => t("Проверяем отправку. Сверьте историю перед повтором.",
+            "Checking delivery. Check history before resending.").to_owned(),
+        Delivery::Cancelled => t("Загрузка отменена", "Upload cancelled").to_owned(),
+        _ => return,
+    };
+    let preview = p.text.lines().next().unwrap_or_default();
+    if !compact {
+        if !preview.is_empty() {
+            ui.add(Label::new(small(preview)).truncate());
+        }
+        ui.colored_label(bad_color(), &status);
+    }
+    let conflict = s.recovery_needs_quote(ch);
+    let mut repick = false;
+    let (mut retry, mut recover, mut discard) = (false, false, false);
+    let mut choice = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        if compact {
+            let b = ui.allocate_response(vec2(26., 28.), Sense::click());
+            mark(ui, b.rect.center(), "circle-alert", 17., bad_color());
+            Popup::menu(&b).show(|ui| {
+                ui.set_width(245.);
+                ui.colored_label(bad_color(), &status);
+                if !preview.is_empty() {
+                    ui.add(Label::new(small(preview)).wrap());
+                }
+            });
+            b.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&status);
+            if p.key.is_empty() && p.state == Delivery::Recovered(true) {
+                ui.label(small(t("Прикрепите файлы заново", "Reattach files")));
+            }
+        }
+        if matches!(p.state, Delivery::Reselect(_)) {
+            repick = ui.add_enabled(!s.running("pick"),button(t("Выбрать файлы","Select files"))).clicked();
+        }
+        if matches!(p.state, Delivery::Failed(_)) {
+            retry = ui.add(button(t("Повторить", "Retry"))).clicked();
+        } else if p.state != Delivery::Cancelled {
+            discard = ui.add(button(t("Убрать", "Dismiss"))).clicked();
+        }
+        if !p.text.is_empty() || p.quote.is_some() || !matches!(p.state, Delivery::Recovered(_) | Delivery::Reselect(_)) {
+            let restore = ui.add(button(t("В черновик", "Restore draft")));
+            if conflict {
+                Popup::menu(&restore).id(restore.id.with(("choose-quote", &p.key, ch))).show(|ui| {
+                    ui.set_width(247.);
+                    ui.label(t("Два ответа с разными цитатами. Объединить тексты и оставить одну цитату?",
+                        "These replies quote different messages. Combine the text and keep one quote?"));
+                    if ui.button(t("Из неотправленного сообщения", "From unsent message")).clicked() {
+                        choice = Some(RecoveryQuote::Earlier);
+                        ui.close();
+                    }
+                    if ui.button(t("Из текущего черновика", "From current draft")).clicked() {
+                        choice = Some(RecoveryQuote::Current);
+                        ui.close();
+                    }
+                    if ui.button(t("Отмена", "Cancel")).clicked() {
+                        ui.close();
+                    }
+                });
+            } else {
+                recover = restore.clicked();
+            }
+        }
+    });
+    if repick { s.pick(ch.to_owned()) } else if retry {
+        s.send_to(ch.to_owned(), true)
+    } else if choice.is_some() {
+        s.recover_with_quote(ch.to_owned(), choice)
+    } else if recover {
+        s.recover(ch.to_owned())
+    } else if discard {
+        s.chat.outbox.remove(ch);
+    }
+}
+
 impl App {
     pub(super) fn feed(&mut self, ui: &mut Ui) {
         self.feed_view(ui, false)
@@ -2483,6 +2577,39 @@ impl App {
         let l = self.lang;
         let t = |a, b| l.t(a, b);
         let s = &mut self.state;
+        let mut retry_gutter = 0.;
+        if s.tail_retry(thread, side) {
+            let short = ui.available_height() < 90.;
+            let compact = short || ui.available_width() < 260.;
+            let text = if compact { t("Догрузить сообщения", "Load missing posts") }
+                else { t("История неполная · Повторить", "Incomplete history · Retry") };
+            let retry = if short {
+                // In a stacked view a top banner could leave less than a line
+                // of text. Reserve a separate gutter, keeping the scroll ID.
+                let bounds = ui.available_rect_before_wrap();
+                let icon = bounds.width() < 400. || bounds.height() < 38.;
+                let width = if icon { 32. } else { 86. };
+                let size = vec2(width, bounds.height().min(if icon { 32. } else { 44. }));
+                let button_rect = Rect::from_center_size(
+                    bounds.right_center() - vec2(width * 0.5 + 4., 0.), size);
+                let r = ui.interact(button_rect, ui.id().with(("retry-gap", thread, side)), Sense::click());
+                ui.painter().rect_filled(r.rect, 8, if r.hovered() { selected_color() } else { field_color() });
+                if icon {
+                    mark(ui, r.rect.center(), "refresh-cw", 16., acc_color());
+                } else {
+                    let label = ui.painter().layout(text.to_owned(), font(13.), acc_color(), width - 8.);
+                    ui.painter().galley(r.rect.center() - label.size() * 0.5, label, acc_color());
+                }
+                retry_gutter = width + 8.;
+                r.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(t("История неполная · Повторить", "Incomplete history · Retry"))
+            } else {
+                ui.add_sized(vec2(ui.available_width(), 30.), button(text))
+            };
+            if retry.clicked() {
+                s.retry_missing_tail(thread, side);
+            }
+        }
         if side && s.chat.split.tail && s.chat.split.error.is_none()
             && s.chat.extra.cache.get(&s.chat.split.id).is_some_and(|t| t.newer.is_some())
         {
@@ -2510,7 +2637,10 @@ impl App {
         } else {
             s.chat.loading
         };
-        let bounds = ui.available_rect_before_wrap();
+        // Shrink the feed itself. The parent may already span the full width
+        // because it also contains a pinned title or the thread root.
+        let mut bounds = ui.available_rect_before_wrap();
+        bounds.max.x -= retry_gutter;
         if thread {
             qa_rect(ui, s, "qa_replies_bounds", bounds);
         }
@@ -3764,6 +3894,17 @@ impl App {
         let lane = if thread { "thread-send" } else { "send" };
         let valid = s.chat.valid_slot(&ch) && !(side && s.chat.split.closing);
         let id = Id::new(("compose", &s.chat.dm_scope, &ch));
+        let editor_focused = ctx.memory(|m| m.has_focus(id)) || (if side {
+            s.chat.split.focus
+        } else if thread {
+            s.chat.thread_ui.editor_focus
+        } else {
+            self.focus
+        }) && ctx.memory(|m| m.focused().is_none());
+        let incoming = editor_focused && (ctx.input(|i| i.events.iter().any(|e| matches!(e,
+            Event::Text(_) | Event::Paste(_) | Event::Ime(egui::ImeEvent::Commit(_))
+        ))) || paste::requested());
+        let restored = s.chat.begin_editor_frame(&ch, incoming);
         let dock_id=id.with(("box",s.serial_session,ctx.viewport_id()));
         let formatting=ctx.data(|d|d.get_temp::<bool>(id.with("format")).unwrap_or_default());
         let downloading = !side && !thread && s.running("download");
@@ -3780,11 +3921,17 @@ impl App {
         let line = ctx.fonts_mut(|f| f.row_height(&font(self.dock.cfg.text_size.into()))).ceil();
         let bar=editor::bar_height(ctx,dock_id,formatting);
         let reserved=if formatting{32.}else{0.};
+        // An open thread needs room for its root and for both search rows.
+        // Leave this reserve intact even while changing window scale.
+        let min_history = if !thread { MIN_LANE_HISTORY }
+            else if s.chat.thread_ui.search { 154. } else { 110. };
+        let extras_limit = (available - min_history - 70. - reserved - line - 22. - 8.).max(32.);
+        let previous = previous.min(extras_limit + 8.);
         let goal=editor::editor_lift(ctx,s.chat.drafts.get(&ch),&s.chat.extra.emoji,field_width,buttons,self.dock.cfg.text_size,budget-previous-reserved,formatting);
         // A divider drag can reduce the available space in a single frame.
         // Clamp the animation, not the current text layout, so the controls
         // cannot trail behind the divider while the editor is shrinking.
-        let growth = (available - 70. - previous - MIN_LANE_HISTORY).max(goal + reserved);
+        let growth = (available - 70. - previous - min_history).max(goal + reserved);
         let bar = bar.min(growth - goal);
         let lift=motion::composer_lift(ctx,dock_id.with(previous.to_bits()),goal,field_width)
             .min(growth - bar);
@@ -3800,7 +3947,6 @@ impl App {
         let draw = |ui: &mut Ui| {
             let start_y = ui.cursor().top();
             let room_id=if side {ch.clone()}else{s.chat.current.clone()};
-            super::inbox::schedule_bar(ui, s, lang, root,&room_id);
             let mut focus = if side {std::mem::take(&mut s.chat.split.focus)}else if thread {
                 std::mem::take(&mut s.chat.thread_ui.editor_focus)
             } else {
@@ -3818,6 +3964,13 @@ impl App {
             let mut transfer_clicked = false;
             // Only a real file transfer owns a progress bar. A text POST
             // also uses "send", and the lane can retain the previous file's progress.
+            if s.chat.can_recover_draft(&ch)
+                && ui.small_button(t("Вернуть предыдущий черновик", "Restore previous draft")).clicked()
+            {
+                s.chat.recover_draft(&ch);
+                focus = true;
+                ctx.request_discard("Restored draft");
+            }
             let mut waiting = None;
             let mut uploading = false;
             if let Some(p) = s.chat.outbox.get(&ch) {
@@ -3862,97 +4015,25 @@ impl App {
                     acc_color(),
                 );
             }
-            if let Some(id) = s.chat.drafts.1.get(&ch).cloned() {
-                // In a short lane the file strip and a two-line quote can
-                // otherwise displace the last message when Aa is expanded.
-                let quote_h = if available < 396. && s.chat.attached.contains_key(&ch) {
-                    30.
-                } else {
-                    48.
-                };
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), quote_h), Sense::hover());
-                let (jump, clear) = quote_card(
-                    ui, &mut self.media,
-                    &s.chat,
-                    s.api.as_ref().map_or("", |a| &a.base),
-                    &id,
-                    lang,
-                    r,
-                    true,
-                );
-                if clear {
-                    s.chat.drafts.1.remove(&ch);
-                    focus = true
-                } else if jump && side {self.side_pending=Some((s.chat.split.token,Action::Quoted(id)));ctx.request_repaint()} else if jump {
-                    s.quote_jump(id)
+            let quoted = s.chat.drafts.1.contains_key(&ch);
+            let attached = s.chat.attached.contains_key(&ch);
+            let queued = s.chat.desk.queue(&room_id, root).next().is_some();
+            let pending = s.chat.outbox.get(&ch).filter(|p| {
+                matches!(p.state, Delivery::Failed(_) | Delivery::Unknown
+                    | Delivery::Recovered(_) | Delivery::Reselect(_) | Delivery::Cancelled)
+            });
+            let has_notice = pending.is_some();
+            let scroll_id = dock_id.with(("draft-extras", pending.map(|p| &p.key)));
+            let compact = extras_limit < 150. + if quoted { 56. } else { 0. }
+                + if attached { 80. } else { 0. }
+                + if queued { 38. } else { 0. };
+            let mut suggested = false;
+            let mut accepted = false;
+            let mut accessories = |ui: &mut Ui| {
+                let start_y = ui.cursor().top();
+                if has_notice {
+                    delivery_controls(ui, s, &ch, lang, compact);
                 }
-            }
-            let compact_files = thread && s.chat.thread_ui.search && available < 410.;
-            let invalid_files = self.uploads.strip(ui, s, &ch, lang, compact_files);
-            if uploading {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.label(small(t("Загрузка файла…", "Uploading…")));
-                    if ui.add(button(t("Отмена", "Cancel"))).clicked() {
-                        s.cancel_upload(ch.clone());
-                    }
-                });
-            } else if let Some(p) = s.chat.outbox.get(&ch)
-                && matches!(p.state, Delivery::Failed(_) | Delivery::Unknown | Delivery::Reselect(_))
-            {
-                let state = p.state;
-                let preview = p.text.lines().next().unwrap_or_default();
-                ui.add(Label::new(small(preview)).truncate());
-                let (mut retry, mut recover, mut discard, mut repick) = (false, false, false, false);
-                ui.horizontal_wrapped(|ui| {
-                    match state {
-                        Delivery::Sending | Delivery::Retry | Delivery::Uploading => return,
-                        Delivery::Failed(e) => {
-                            let (r, _) = ui.allocate_exact_size(Vec2::splat(18.), Sense::hover());
-                            mark(ui, r.center(), "circle-alert", 16., bad_color());
-                            ui.colored_label(
-                                bad_color(),
-                                format!("{} · {}", t("Не отправлено", "Not sent"), lang.error(e)),
-                            );
-                            if e != Error::FileChanged {
-                                retry = ui.add(button(t("Повторить", "Retry"))).clicked();
-                            }
-                        }
-                        Delivery::Reselect(count) => {
-                            ui.colored_label(bad_color(), format!("{} {count}. {}",
-                                t("Вложений было", "Attachments"),
-                                t("Проверьте историю и выберите файлы заново.", "Check history and reselect the files.")));
-                            repick=ui.add_enabled(!s.running("pick"),button(t("Выбрать файлы","Select files"))).clicked();
-                            if !p.text.is_empty() {
-                                recover=ui.add(button(t("Только текст в черновик","Restore text only"))).clicked();
-                            }
-                            discard=ui.add(button(t("Убрать","Dismiss"))).clicked();
-                        }
-                        Delivery::Unknown => {
-                            ui.colored_label(
-                                bad_color(),
-                                t(
-                                    "Доставка не подтверждена. Проверьте историю перед повтором.",
-                                    "Delivery unconfirmed. Check history before resending.",
-                                ),
-                            );
-                            discard = ui.add(button(t("Убрать", "Dismiss"))).clicked();
-                        }
-                    }
-                    if matches!(state, Delivery::Failed(_) | Delivery::Unknown) {
-                        recover = ui.add(button(t("В черновик", "Restore draft"))).clicked();
-                    }
-                });
-                if repick {
-                    s.pick(ch.clone())
-                } else if retry {
-                    s.send_to(ch.clone(), true)
-                } else if recover {
-                    s.recover(ch.clone())
-                } else if discard {
-                    s.chat.outbox.remove(&ch);
-                }
-            }
             if let Some(&count) = s.chat.drafts.2.get(&ch) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(bad_color(), format!("{} {count}",
@@ -3971,9 +4052,146 @@ impl App {
                     }
                 });
             }
-            let missing_files = s.chat.drafts.2.contains_key(&ch);
+                super::inbox::schedule_bar(ui, s, lang, root, &room_id);
+                if let Some(id) = s.chat.drafts.1.get(&ch).cloned() {
+                    // In a short lane the file strip and a two-line quote can
+                    // otherwise displace the last message when Aa is expanded.
+                    let quote_h = if compact && (attached || has_notice) || available < 396. && attached {
+                        30.
+                    } else {
+                        48.
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), quote_h), Sense::hover());
+                    let (jump, clear) = quote_card(
+                        ui, &mut self.media,
+                        &s.chat,
+                        s.api.as_ref().map_or("", |a| &a.base),
+                        &id,
+                        lang,
+                        r,
+                        true,
+                    );
+                    if clear {
+                        s.chat.drafts.1.remove(&ch);
+                        focus = true
+                    } else if jump && side {self.side_pending=Some((s.chat.split.token,Action::Quoted(id)));ctx.request_repaint()} else if jump {
+                        s.quote_jump(id)
+                    }
+                }
+                let short_files = extras_limit - (ui.cursor().top() - start_y) < 64.;
+                let invalid_files = self.uploads.strip(ui, s, &ch, lang, short_files);
+                if uploading {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(small(t("Загрузка файла…", "Uploading…")));
+                        if ui.add(button(t("Отмена", "Cancel"))).clicked() {
+                            s.cancel_upload(ch.clone());
+                        }
+                    });
+                }
+                let draft = s.chat.drafts.text(&ch);
+                let token = draft
+                    .split_whitespace()
+                    .next_back()
+                    .unwrap_or("")
+                    .to_string();
+                if !draft.ends_with(char::is_whitespace) && token.starts_with(['@', '#']) {
+                    let term = token[1..].to_lowercase();
+                    let options: Vec<_> = if token.starts_with('@') {
+                        let mut names = s
+                            .chat
+                            .users
+                            .values()
+                            .map(|u| u.username.as_str())
+                            .chain(s.chat.navigator.groups.keys().map(String::as_str))
+                            .chain(["channel", "here", "all"])
+                            .filter(|n| !n.is_empty() && n.contains(&term))
+                            .collect::<Vec<_>>();
+                        names.sort_unstable_by(|a, b| {
+                            (!a.starts_with(&term), *a).cmp(&(!b.starts_with(&term), *b))
+                        });
+                        names.dedup();
+                        names
+                            .into_iter()
+                            .take(6)
+                            .map(|name| format!("@{name}"))
+                            .collect()
+                    } else {
+                        s.chat
+                            .channels
+                            .iter()
+                            .filter(|c| matches!(c.kind.as_str(), "P" | "O") && c.name.contains(&term))
+                            .take(6)
+                            .map(|c| format!("#{}", c.name))
+                            .collect()
+                    };
+                    let hints = (budget - (ui.cursor().top() - start_y) - reserved - 48.)
+                        .clamp(34., 240.);
+                    ScrollArea::vertical()
+                        .id_salt(id.with("suggestions"))
+                        .min_scrolled_height(30.)
+                        .max_height(hints)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| ui.horizontal_wrapped(|ui| {
+                        suggested = !options.is_empty();
+                        let enter = suggested
+                            && ui.memory(|m| m.has_focus(Id::new(("compose", &s.chat.dm_scope, &ch))))
+                            && !Popup::is_any_open(ctx)
+                            && ui.input_mut(|i| {
+                                !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+                                    && i.consume_key(Modifiers::NONE, Key::Enter)
+                            });
+                        for (idx, v) in options.into_iter().enumerate() {
+                            if ui.add(button(&v)).clicked() || (idx == 0 && enter) {
+                                accepted = true;
+                                draft.truncate(draft.len() - token.len());
+                                draft.push_str(&v);
+                                draft.push(' ');
+                                focus = true
+                            }
+                        }
+                    }));
+                }
+                // Markdown duplicates the draft. Yield that space before losing
+                // the Aa toolbar, active mention suggestions or the editable row.
+                let preview_room = available - (ui.cursor().top() - start_y)
+                    - 70. - reserved - line - 22. - min_history - ui.spacing().item_spacing.y;
+                if preview && !draft.trim().is_empty() && preview_room >= 32. {
+                    ScrollArea::vertical()
+                        .id_salt("md-preview")
+                        .min_scrolled_height(32.)
+                        .max_height((budget - (ui.cursor().top() - start_y) - reserved - 48.)
+                            .clamp(32., 144.).min(preview_room))
+                        .show(ui, |ui| {
+                            let response = Frame::NONE.inner_margin(Margin::symmetric(10, 0))
+                                .show(ui, |ui| {
+                                    let b = rich::render(draft, ui.available_width())
+                                        .scaled(self.dock.cfg.text_size);
+                                    let r = ui.label(b.job.clone());
+                                    rich::paint(ui, &r, &b, &mut self.media, &s.chat.extra.emoji);
+                                }).response;
+                            let rect = response.rect;
+                            ui.painter().line_segment([rect.left_top(), rect.left_bottom()],
+                                Stroke::new(2_f32, dim_color()));
+                            response.on_hover_text(t("Предпросмотр Markdown", "Markdown preview"));
+                        });
+                }
+                invalid_files
+            };
+            // Content above the field can grow independently (retry, queue,
+            // files, quotes, suggestions). Only this part may scroll.
+            let invalid_files = if has_notice || quoted || attached || queued || uploading {
+                ScrollArea::vertical().id_salt(scroll_id)
+                    .max_height(extras_limit).min_scrolled_height(extras_limit)
+                    .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+                    .show(ui, &mut accessories).inner
+            } else {
+                accessories(ui)
+            };
             let locked = !valid
-                || invalid_files
+                || invalid_files.is_some()
                 || self.uploads.editing()
                 || s.running("clipboard")
                 || s.chat.outbox.contains_key(&ch)
@@ -3984,6 +4202,7 @@ impl App {
             let mut pick = false;
             let picking = s.running("pick");
             let mut emoji = false;
+            let missing_files = s.chat.drafts.2.contains_key(&ch);
             let mut paste = false;
             let mut typed = false;
             let scheduled = s.chat.enabled("ScheduledPosts");
@@ -3991,89 +4210,8 @@ impl App {
             let mut plan = None;
             let mut queue = false;
             let ctrl = self.dock.cfg.ctrl_enter;
-            let mut suggested = false;
-            let mut accepted = false;
             let planned = s.chat.desk.queue(&room_id, root).count();
             let draft = s.chat.drafts.text(&ch);
-            let token = draft
-                .split_whitespace()
-                .next_back()
-                .unwrap_or("")
-                .to_string();
-            if !draft.ends_with(char::is_whitespace) && token.starts_with(['@', '#']) {
-                let term = token[1..].to_lowercase();
-                let options: Vec<_> = if token.starts_with('@') {
-                    let mut names = s
-                        .chat
-                        .users
-                        .values()
-                        .map(|u| u.username.as_str())
-                        .chain(s.chat.navigator.groups.keys().map(String::as_str))
-                        .chain(["channel", "here", "all"])
-                        .filter(|n| !n.is_empty() && n.contains(&term))
-                        .collect::<Vec<_>>();
-                    names.sort_unstable_by(|a, b| {
-                        (!a.starts_with(&term), *a).cmp(&(!b.starts_with(&term), *b))
-                    });
-                    names.dedup();
-                    names
-                        .into_iter()
-                        .take(6)
-                        .map(|name| format!("@{name}"))
-                        .collect()
-                } else {
-                    s.chat
-                        .channels
-                        .iter()
-                        .filter(|c| matches!(c.kind.as_str(), "P" | "O") && c.name.contains(&term))
-                        .take(6)
-                        .map(|c| format!("#{}", c.name))
-                        .collect()
-                };
-                let hints = (budget - (ui.cursor().top() - start_y) - reserved - 48.)
-                    .clamp(34., 240.);
-                ScrollArea::vertical()
-                    .id_salt(id.with("suggestions"))
-                    .min_scrolled_height(30.)
-                    .max_height(hints)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| ui.horizontal_wrapped(|ui| {
-                    suggested = !options.is_empty();
-                    let enter = suggested
-                        && ui.memory(|m| m.has_focus(Id::new(("compose", &s.chat.dm_scope, &ch))))
-                        && !Popup::is_any_open(ctx)
-                        && ui.input_mut(|i| {
-                            !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
-                                && i.consume_key(Modifiers::NONE, Key::Enter)
-                        });
-                    for (idx, v) in options.into_iter().enumerate() {
-                        if ui.add(button(&v)).clicked() || (idx == 0 && enter) {
-                            accepted = true;
-                            draft.truncate(draft.len() - token.len());
-                            draft.push_str(&v);
-                            draft.push(' ');
-                            focus = true
-                        }
-                    }
-                }));
-            }
-            // Markdown duplicates the draft. Yield that space before losing
-            // the Aa toolbar, active mention suggestions or the editable row.
-            let preview_room = available - (ui.cursor().top() - start_y)
-                - 70. - reserved - line - 22. - MIN_LANE_HISTORY - ui.spacing().item_spacing.y;
-            if preview && !draft.trim().is_empty() && preview_room >= 32. {
-                ScrollArea::vertical()
-                    .id_salt("md-preview")
-                    .min_scrolled_height(32.)
-                    .max_height((budget - (ui.cursor().top() - start_y) - reserved - 48.)
-                        .clamp(32., 144.).min(preview_room))
-                    .show(ui, |ui| {
-                        let b = rich::render(draft, ui.available_width())
-                            .scaled(self.dock.cfg.text_size);
-                        let r = ui.label(b.job.clone());
-                        rich::paint(ui, &r, &b, &mut self.media, &s.chat.extra.emoji);
-                    });
-            }
             let has_focus = ui.memory(|m| m.has_focus(id));
             let overhead = (ui.cursor().top() - start_y).max(0.);
             let hint = if thread {
@@ -4178,6 +4316,8 @@ impl App {
                                 paste |= out.image;
                                 typed = out.response.changed();
                                 let can = !locked && !missing_files && (file || !draft.trim().is_empty());
+                                let file_error = waiting.is_none() && invalid_files.is_some_and(|issue|
+                                    issue != super::uploads::FileIssue::Checking);
                                 let (rect, r) =
                                     ui.allocate_exact_size(Vec2::splat(36.), Sense::click());
                                 ui.painter().rect_filled(
@@ -4196,9 +4336,15 @@ impl App {
                                 mark(
                                     ui,
                                     rect.center(),
-                                    if waiting.is_some() { "clock-3" } else { "send" },
+                                    if waiting.is_some() {
+                                        "clock-3"
+                                    } else if file_error {
+                                        "circle-alert"
+                                    } else {
+                                        "send"
+                                    },
                                     20.,
-                                    if can { Color32::WHITE } else { dim_color() },
+                                    if can { Color32::WHITE } else if file_error { bad_color() } else { dim_color() },
                                 );
                                 if s.isolated {
                                     ctx.data_mut(|d| {
@@ -4213,7 +4359,11 @@ impl App {
                                     });
                                 }
                                 send = can && (r.clicked() || enter);
-                                let tip = if let Some(status) = waiting { status } else if ctrl {
+                                let tip = if let Some(status) = waiting {
+                                    status
+                                } else if let Some(issue) = invalid_files {
+                                    issue.hint(lang)
+                                } else if ctrl {
                                     t("Отправить · Ctrl+Enter", "Send · Ctrl+Enter")
                                 } else {
                                     t("Отправить · Enter", "Send · Enter")
@@ -4362,6 +4512,23 @@ impl App {
                                     .clicked()
                                         && !locked
                                         && !picking;
+                                } else if ui.available_width() >= 36. {
+                                    let add = tool(ui, "plus", t("Вложения и эмодзи", "Files and emoji"), 36.);
+                                    if s.isolated {
+                                        ui.ctx().data_mut(|d| d.insert_temp(Id::new("qa_compact_add"), add.rect));
+                                    }
+                                    Popup::menu(&add).width(212.).show(|ui| {
+                                        if ui.add_enabled_ui(!locked && !picking, |ui| {
+                                            kit::command(ui, "paperclip", t("Прикрепить файлы", "Attach files"), false, false)
+                                        }).inner.clicked() {
+                                            pick = true;
+                                            ui.close();
+                                        }
+                                        if kit::command(ui, "smile", t("Эмодзи", "Emoji"), false, false).clicked() {
+                                            emoji = true;
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             });
                         },
@@ -4390,6 +4557,10 @@ impl App {
                 s.suggest(&ch);
                 if side{s.typing_in(ch.clone(),String::new())}else{s.typing(root.into())}
             }
+            if valid && (emoji || ui.memory(|m| m.has_focus(id))) {
+                let key = super::chats::last_composer(ctx, &s.chat);
+                ctx.data_mut(|d| d.insert_temp(key, ch.clone()));
+            }
             if emoji {
                 s.chat.extra.picker = Some(format!("draft/{ch}"));
                 s.chat.extra.picker_query.clear()
@@ -4397,7 +4568,7 @@ impl App {
             if paste && !locked {
                 s.paste_image(ch.clone())
             }
-            if send {
+            if send && !restored {
                 let msg = s.chat.drafts.text(&ch).clone();
                 if msg.starts_with('/') && !file && !s.chat.drafts.1.contains_key(&ch) {
                     s.command(Command::Slash(if side {ch.clone()}else{s.chat.current.clone()}, root.into(), msg))

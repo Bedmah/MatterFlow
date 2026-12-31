@@ -2,7 +2,7 @@
 
 ## Linux
 
-Устанавливайте [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) и [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm) из доверенного источника. Пакеты 0.0.2 Beta не подписаны. Сверяйте [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) по доверенному каналу. Только APT или DNF в терминале нужны права администратора. Запускайте клиент под своей учётной записью.
+Устанавливайте [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow_0.0.6_amd64.deb) и [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow-0.0.6-1.x86_64.rpm) из доверенного источника. Пакеты 0.0.6 Beta не подписаны. Сверяйте [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/SHA256SUMS.txt) по доверенному каналу. Только APT или DNF в терминале нужны права администратора. Запускайте клиент под своей учётной записью.
 
 Проверка обновлений читает только строку Linux в `versionall.txt`. Клиент показывает ссылку на выпуск. Сессии и ключ шифрования черновиков хранятся через Secret Service. Для корпоративных подключений администратор может ограничить список серверов и запретить дополнительный корневой сертификат в `/etc/matterflow/policy.json`.
 

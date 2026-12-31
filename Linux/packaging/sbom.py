@@ -41,7 +41,10 @@ for name, version, license_name in [
 ]:
     components[name] = dict(type="library", name=name, version=version,
                             licenses=[{"license": {"id": license_name}}])
-for f in sorted(Path("assets").rglob("*")):
+assets = Path("assets")
+if not (assets / "icons.png").is_file() or not (assets / "russian-trusted-root.der").is_file():
+    sys.exit("Missing Linux assets. Generate the SBOM from the complete Linux source tree.")
+for f in sorted(assets.rglob("*")):
     if f.is_file() and f.suffix in {".aff", ".dic", ".der", ".tsv", ".bin", ".txt", ".png", ".svg"}:
         components[str(f)] = dict(type="file", name=str(f),
             hashes=[{"alg": "SHA-256", "content": hashlib.sha256(f.read_bytes()).hexdigest()}])

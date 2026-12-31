@@ -1,4 +1,8 @@
 use super::*;
+pub(super) fn last_composer(ctx: &Context, chat: &crate::controller::Chat) -> Id {
+    Id::new(("last-composer", ctx.viewport_id(), &chat.dm_scope, chat.drag_nonce, chat.epoch))
+}
+
 pub(super) fn jira_header_width(available: f32) -> f32 {
     if available > 235. { 124. } else { 30. }
 }
@@ -120,6 +124,52 @@ impl App {
             c.parked_chat = true;
             c.list_focus = true;
             self.focus = false
+        }
+    }
+    pub(super) fn route_typing(&self, ctx: &Context, blocked: bool, side: bool) {
+        let c = &self.state.chat;
+        if !blocked
+            && !c.parked_chat
+            && !c.lookup.active
+            && !c.list_focus
+            && matches!(c.panel, Panel::Closed | Panel::Thread(_))
+            && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion)
+            && c.active().is_some()
+            && ctx.memory(|m| m.focused().is_none())
+            && ctx.input(|i| {
+                i.focused
+                    && (i.events.iter().any(|e| {
+                        matches!(e,Event::Text(v) if !v.is_empty()) || matches!(e, Event::Paste(_))
+                    }) || paste::requested())
+            })
+        {
+            // Route the first keystroke back to the last visible editor in this conversation.
+            let root = match &c.panel {
+                Panel::Thread(id)
+                    if !c.thread_ui.detached
+                        && (c.desk.page == Shelf::Discussion
+                            || c.thread_ui.expanded
+                            || ctx.available_rect().width() < 660.
+                            || c.thread_ui.editor_focus) =>
+                {
+                    id.as_str()
+                }
+                _ => "",
+            };
+            let previous = ctx.data(|d| d.get_temp::<String>(last_composer(ctx, c)));
+            let slot = previous.filter(|key| {
+                if self.focus || c.thread_ui.editor_focus || !root.is_empty() || !c.valid_slot(key) {
+                    return false;
+                }
+                if key.contains(':') { return !c.thread_ui.detached; }
+                key == &c.current || (!c.split.closing && !c.split.reconnecting
+                    && ctx.data(|d| d.get_temp::<(u64,u64)>(Id::new("visible-side")))
+                        .is_some_and(|(token, frame)| token == c.split.token && frame == ctx.cumulative_frame_nr()))
+            }).unwrap_or_else(|| crate::controller::slot(&c.current, root));
+            let pinned = slot != c.current && slot == c.split.id;
+            if side == pinned && c.valid_slot(&slot) {
+                ctx.memory_mut(|m| m.request_focus(Id::new(("compose", &c.dm_scope, &slot))));
+            }
         }
     }
     pub(super) fn workspace(&mut self, ctx: &Context) {
@@ -285,40 +335,7 @@ impl App {
         }
         self.preview_chat(ctx);
         if !full && !panel {self.side_panel(ctx,blocked || self.state.chat.peek.is_some());}
-        let c = &self.state.chat;
-        if !blocked
-            && !c.parked_chat
-            && !c.lookup.active
-            && !c.list_focus
-            && matches!(c.panel, Panel::Closed | Panel::Thread(_))
-            && matches!(c.desk.page, Shelf::Chat | Shelf::Discussion)
-            && c.active().is_some()
-            && ctx.memory(|m| m.focused().is_none())
-            && ctx.input(|i| {
-                i.focused
-                    && (i.events.iter().any(|e| {
-                        matches!(e,Event::Text(v) if !v.is_empty()) || matches!(e, Event::Paste(_))
-                    }) || paste::requested())
-            })
-        {
-            // Route before TextEdit reads the first event. A split view defaults to the main conversation.
-            let root = match &c.panel {
-                Panel::Thread(id)
-                    if !c.thread_ui.detached
-                        && (c.desk.page == Shelf::Discussion
-                            || c.thread_ui.expanded
-                            || ctx.available_rect().width() < 660.
-                            || c.thread_ui.editor_focus) =>
-                {
-                    id.as_str()
-                }
-                _ => "",
-            };
-            let slot = crate::controller::slot(&c.current, root);
-            if c.valid_slot(&slot) {
-                ctx.memory_mut(|m| m.request_focus(Id::new(("compose", &c.dm_scope, &slot))));
-            }
-        }
+        self.route_typing(ctx, blocked, false);
         if self.state.chat.desk.page == Shelf::Discussion {
             self.discussions(ctx);
             return;
@@ -1027,7 +1044,7 @@ impl App {
                                         acc_color(),
                                     );
                                 }
-                                if bw==0. && c.drafts.has(&ch.id){mark(ui,end,"pencil",16.,bad_color());}
+                                if bw==0. && (c.drafts.has(&ch.id) || c.attached.get(&ch.id).is_some_and(|v| !v.is_empty())){mark(ui,end,"pencil",16.,bad_color());}
  if ch.kind=="D" && ui.is_rect_visible(rect){receipt_rows.push(idx)}
                                 if let Some(d)=&mut carry{d.chat(ui,&r,s,&ch.id);}
                                 let peeking=peek::hold(&r,c,ch,center,14.);

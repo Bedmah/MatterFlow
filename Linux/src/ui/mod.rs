@@ -458,6 +458,9 @@ pub struct App {
 impl App {
     pub fn new(ctx: &Context, restore: bool) -> Self {
         theme(ctx);
+        // A DPI change and reflow of composer accessories can each invalidate
+        // a pass in the same frame. Extra passes run only on request_discard.
+        ctx.options_mut(|o| o.max_passes = 3usize.try_into().unwrap());
         if restore {
             icons::load_brand(ctx);
         }
@@ -539,6 +542,9 @@ impl App {
         let effective = desired.min(limit);
         if (effective - current).abs() > 0.002 {
             ctx.set_zoom_factor(effective);
+            // egui applies a new zoom at the start of the next pass. Skip
+            // painting one clipped frame when the window shrinks abruptly.
+            ctx.request_discard("fit window scale");
             ctx.request_repaint();
         }
     }
@@ -714,6 +720,8 @@ impl App {
 }
 impl App {
     fn check_drafts_before_close(&mut self, ctx: &Context) {
+        let volatile = |s: &Controller| s.chat.volatile_work()
+            || !s.saved_ok && s.chat.has_local_text();
         let prompt=Id::new("draft-close-question");
         let confirmed=prompt.with("explicit-discard");
         if ctx.input(|i|i.viewport().close_requested()) && !self.desktop.hidden {
@@ -722,7 +730,7 @@ impl App {
             }
             self.state.store_drafts();
             for native in self.dock.natives.values_mut() { native.state.store_drafts(); }
-            if self.state.draft_error || self.dock.natives.values().any(|n|n.state.draft_error) {
+            if self.state.draft_error || volatile(&self.state) || self.dock.natives.values().any(|n|n.state.draft_error || volatile(&n.state)) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.data_mut(|d| d.insert_temp(prompt,true));
             }
@@ -730,7 +738,8 @@ impl App {
         if !ctx.data(|d| d.get_temp::<bool>(prompt).unwrap_or(false)) { return; }
         // A periodic retry can succeed while the confirmation is still open.
         // Leave the user in the chat and never turn that retry into a quit.
-        if !self.state.draft_error && !self.dock.natives.values().any(|n| n.state.draft_error) {
+        let failed = self.state.draft_error || self.dock.natives.values().any(|n| n.state.draft_error);
+        if !failed && !volatile(&self.state) && !self.dock.natives.values().any(|n|volatile(&n.state)) {
             ctx.data_mut(|d| d.remove::<bool>(prompt));
             self.dock.quit = false;
             return;
@@ -738,14 +747,19 @@ impl App {
         let t=|ru,en| self.lang.t(ru,en);
         kit::modal("unsaved-drafts").show(ctx,|ui|{
             kit::sheet(ctx,ui,410.);
-            ui.heading(t("Есть несохранённый текст","Unsaved text"));
-            ui.label(self.lang.error(Error::DraftWrite));
+            ui.heading(t("Есть несохранённые данные","Unsaved changes"));
+            if failed {
+                ui.label(self.lang.error(Error::DraftWrite));
+            } else {
+                ui.label(t("После выхода файлы нужно будет выбрать заново. Предыдущие варианты черновиков, изменения в планировщике и текст временного сеанса могут быть потеряны.",
+                    "Files must be reselected after restart. Alternative drafts, unsaved schedule edits and temporary session text may be lost."));
+            }
             ui.horizontal_wrapped(|ui|{
                 if ui.button(t("Вернуться","Go back")).clicked() {
                     ctx.data_mut(|d|d.remove::<bool>(prompt));
                     self.dock.quit = false;
                 }
-                if ui.button(t("Выйти без сохранения","Quit without saving")).clicked() {
+                if ui.button(t("Всё равно выйти","Quit anyway")).clicked() {
                     ctx.data_mut(|d|{
                         d.remove::<bool>(prompt);
                         d.insert_temp(confirmed,true);
@@ -1182,6 +1196,9 @@ mod tests {
                     .unwrap()
                     .native_pixels_per_point = Some(dpi);
                 let _ = ctx.run(raw, |ctx| app.fit_window(ctx));
+                let painted = ctx.content_rect();
+                assert!(painted.width() >= 649. && painted.height() >= 489.,
+                    "first visible frame: {w} {h} {zoom} {painted:?}");
                 if frame >= 3 {
                     assert!(w / zoom >= 649. && h / zoom >= 489., "{w} {h} {zoom}");
                     assert_eq!(zoom, last);

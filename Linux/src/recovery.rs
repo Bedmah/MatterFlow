@@ -3,47 +3,75 @@
 use super::*;
 use matterflow::drafts::{Outbox, Unsent};
 
-#[derive(Default)]
-pub(super) struct Held {
-    pub drafts: Drafts,
-    pub outbox: HashMap<String, Pending>,
-    attached: HashMap<String, Vec<Attachment>>,
-}
+use matterflow::drafts::Snapshot;
 
-fn parent(key: &str) -> &str {
-    key.split_once(':').map_or(key, |(ch, _)| ch)
-}
-
-impl Held {
-    pub fn hold(&mut self, chat: &mut Chat) {
-        chat.drafts.move_matching(&mut self.drafts, |_| true);
-        self.attached.extend(chat.attached.drain());
-        for (k, mut p) in chat.outbox.drain() {
-            if matches!(
-                p.state,
-                Delivery::Sending | Delivery::Retry | Delivery::Uploading
-            ) {
-                // A cancelled POST may have reached the server. Never retry by itself.
-                p.state = Delivery::Unknown;
+impl Chat {
+    pub(super) fn draft_snapshot(&self) -> Snapshot {
+        let mut drafts = self.local_drafts();
+        let mut pending: Outbox = self
+            .outbox
+            .iter()
+            .map(|(k, p)| (k.clone(), p.snapshot()))
+            .collect();
+        let mut count = |key: &String, files: &[Attachment]| {
+            if !files.is_empty() {
+                let n = drafts.2.entry(key.clone()).or_default();
+                *n = n.saturating_add(files.len()).min(10);
             }
-            self.outbox.insert(k, p);
+        };
+        for (k, v) in &self.attached {
+            count(k, v);
+        }
+        for (key, held) in &self.held_drafts {
+            if self.occupied(key) {
+                continue;
+            }
+            if let Some(files) = &held.files {
+                count(key, files);
+            }
+            if let Some(p) = &held.pending {
+                pending.insert(key.clone(), p.snapshot());
+            }
+        }
+        Snapshot {
+            drafts,
+            pending,
+            teams: self.work_scope(),
         }
     }
 
-    pub fn allow(&mut self, chat: &mut Chat, ids: &HashSet<&String>) {
-        let allowed = |key: &str| ids.iter().any(|id| id.as_str() == parent(key));
-        self.drafts.move_matching(&mut chat.drafts, allowed);
-        chat.outbox
-            .extend(self.outbox.extract_if(|key, _| allowed(key)));
-        chat.attached
-            .extend(self.attached.extract_if(|key, _| allowed(key)));
-    }
-
-    pub fn remove(&mut self, channel: &str) {
-        self.drafts.clear(channel);
-        self.drafts.clear_threads(&format!("{channel}:"));
-        self.outbox.retain(|key, _| parent(key) != channel);
-        self.attached.retain(|key, _| parent(key) != channel);
+    pub(super) fn restore_drafts(&mut self, data: Snapshot) {
+        self.work_teams.extend(data.teams);
+        let mut loaded = Chat {
+            drafts: data.drafts,
+            ..Default::default()
+        };
+        for (ch, p) in data.pending {
+            let item = Pending::restored(&ch, p);
+            loaded.outbox.insert(ch, item);
+        }
+        loaded.hold_drafts(None);
+        for (key, mut held) in loaded.held_drafts {
+            held.team = self
+                .work_teams
+                .get(key.split(':').next().unwrap_or_default())
+                .cloned();
+            self.held_drafts.insert(key, held);
+        }
+        // No list yet at login. In particular, an empty team ID is also the
+        // legitimate owner of direct messages, not evidence of revocation.
+        if self.channels.is_empty() {
+            return;
+        }
+        let listed = self
+            .channels
+            .iter()
+            .map(|ch| ch.id.clone())
+            .collect::<Vec<_>>();
+        self.restore_confirmed_drafts(
+            &listed.iter().map(String::as_str).collect(),
+            &self.members.keys().cloned().collect(),
+        );
     }
 }
 
@@ -55,7 +83,7 @@ impl Pending {
             quote: self.quote.clone(),
             attachments: match self.state {
                 Delivery::Reselect(n) => n,
-                _ => self.file.as_ref().map_or(0, Vec::len),
+                _ => self.file.as_ref().map_or(0, |f| f.len().clamp(1, 10)),
             },
         }
     }
@@ -70,7 +98,7 @@ impl Pending {
             file: None,
             started: Instant::now(),
             state: if p.attachments == 0 {
-                Delivery::Unknown
+                Delivery::Recovered(false)
             } else {
                 Delivery::Reselect(p.attachments)
             },
@@ -84,55 +112,50 @@ impl Controller {
             return;
         }
         let Some(api) = &self.api else { return };
-        let result = matterflow::drafts::load_pending(self.slot, &api.base, &self.chat.me.id);
+        let result = matterflow::drafts::load_scoped(self.slot, &api.base, &self.chat.me.id);
         self.draft_conflict = false;
         self.drafts_unreadable = match result {
             Err(_) => true,
             Ok(None) => false,
-            Ok(Some((drafts, pending))) => !self.merge_drafts(drafts, pending),
+            Ok(Some(data)) => !self.merge_snapshot(data),
         };
     }
 
+    #[cfg(test)]
     fn merge_drafts(&mut self, drafts: Drafts, pending: Outbox) -> bool {
+        self.merge_snapshot(Snapshot {
+            drafts,
+            pending,
+            ..Default::default()
+        })
+    }
+
+    fn merge_snapshot(&mut self, data: Snapshot) -> bool {
+        let drafts = &data.drafts;
+        let pending = &data.pending;
         // Retry may happen after typing. Never replace either version of a
         // conflicting conversation or expose data before membership is known.
-        let occupied = |ch: &String| {
-            self.chat.drafts.has(ch) || self.held.drafts.has(ch)
-                || self.chat.attached.contains_key(ch) || self.held.attached.contains_key(ch)
-                || self.chat.outbox.contains_key(ch) || self.held.outbox.contains_key(ch)
-        };
-        if drafts.entries().map(|(ch, _)| ch).chain(drafts.1.keys())
-            .chain(drafts.2.keys()).chain(pending.keys()).any(occupied)
+        let occupied =
+            |ch: &String| self.chat.occupied(ch) || self.chat.held_drafts.contains_key(ch);
+        if drafts
+            .entries()
+            .map(|(ch, _)| ch)
+            .chain(drafts.1.keys())
+            .chain(drafts.2.keys())
+            .chain(pending.keys())
+            .any(occupied)
         {
             self.draft_conflict = true;
             return false;
         }
-        self.snapshot = (drafts.clone(), pending.clone());
-        let mut recovered = Held::default();
-        recovered.drafts = drafts;
-        for (ch, p) in pending {
-            let restored = Pending::restored(&ch,p);
-            recovered.outbox.insert(ch,restored);
-        }
-        let channels = self.chat.channels.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-        recovered.allow(&mut self.chat, &channels.iter().collect());
-        recovered.drafts.move_matching(&mut self.held.drafts, |_| true);
-        self.held.outbox.extend(recovered.outbox);
+        self.snapshot = data.clone();
+        self.chat.restore_drafts(data);
         true
     }
 
+    #[cfg(test)]
     fn draft_file_counts(&self) -> HashMap<String, usize> {
-        let mut counts = self.held.drafts.2.clone();
-        counts.extend(self.chat.drafts.2.iter().map(|(ch, n)| (ch.clone(), *n)));
-        for (ch, files) in self.chat.attached.iter().chain(&self.held.attached) {
-            if !files.is_empty() {
-                // Imported server drafts may come from a server with a higher
-                // limit. Never write a count this client cannot reselect.
-                let count = counts.entry(ch.clone()).or_default();
-                *count = count.saturating_add(files.len()).min(10);
-            }
-        }
-        counts
+        self.chat.draft_snapshot().drafts.2
     }
 
     pub(crate) fn store_drafts(&mut self) {
@@ -140,33 +163,8 @@ impl Controller {
             return;
         }
         let Some(api) = &self.api else { return };
-        let pending: Outbox = self
-            .held
-            .outbox
-            .iter()
-            .chain(&self.chat.outbox)
-            .map(|(ch, p)| (ch.clone(), p.snapshot()))
-            .collect();
-        let visible = &self.chat.drafts;
-        let held = &self.held.drafts;
-        let last = &self.snapshot.0;
-        let counts = self.draft_file_counts();
-        if self.snapshot.1 == pending
-            && last.2 == counts
-            && last.1.len() == visible.1.len() + held.1.len()
-            && visible
-                .1
-                .iter()
-                .chain(&held.1)
-                .all(|(k, v)| last.1.get(k) == Some(v))
-            && visible
-                .entries()
-                .chain(held.entries())
-                .all(|(k, v)| last.get(k) == v)
-            && last
-                .entries()
-                .all(|(k, v)| visible.get(k) == v || held.get(k) == v)
-        {
+        let data = self.chat.draft_snapshot();
+        if self.snapshot == data {
             self.draft_error = false;
             return;
         }
@@ -174,21 +172,19 @@ impl Controller {
             self.draft_error = true;
             return;
         }
-        let mut drafts = held.clone();
-        visible.clone().move_matching(&mut drafts, |_| true);
-        drafts.2 = counts;
-        self.draft_error = matterflow::drafts::save_pending(
+        self.draft_error = matterflow::drafts::save_scoped(
             self.slot,
             &api.base,
             &self.chat.me.id,
-            &drafts,
-            &pending,
+            &data.drafts,
+            &data.pending,
+            &data.teams,
         )
         .is_none();
         if self.draft_error {
             self.snapshot_at = Instant::now() + Duration::from_secs(5);
         } else {
-            self.snapshot = (drafts, pending);
+            self.snapshot = data;
         }
     }
 }
@@ -211,7 +207,10 @@ mod tests {
     #[test]
     fn unreadable_drafts_cannot_be_replaced_and_retry_merges_only_free_slots() {
         let mut c = Controller::new(egui::Context::default(), false);
-        c.chat.channels.push(Channel { id: "room".into(), ..Default::default() });
+        c.chat.channels.push(Channel {
+            id: "room".into(),
+            ..Default::default()
+        });
         *c.chat.drafts.text("other") = "new".into();
         let mut disk = Drafts::default();
         *disk.text("room") = "old".into();
@@ -220,13 +219,13 @@ mod tests {
         assert!(!c.merge_drafts(disk.clone(), Outbox::new()));
         assert!(c.draft_conflict);
         assert_eq!(c.chat.drafts.get("room"), "conflicting");
-        assert!(!c.held.drafts.has("hidden:thread"));
+        assert!(!c.chat.local_drafts().has("hidden:thread"));
         c.chat.drafts.clear("room");
         assert!(c.merge_drafts(disk, Outbox::new()));
         assert_eq!(c.chat.drafts.get("other"), "new");
         assert_eq!(c.chat.drafts.get("room"), "old");
         assert!(!c.chat.drafts.has("hidden:thread"));
-        assert_eq!(c.held.drafts.2["hidden:thread"], 1);
+        assert_eq!(c.chat.local_drafts().2["hidden:thread"], 1);
     }
 
     #[test]
@@ -242,9 +241,10 @@ mod tests {
         c.attach_to("a".into(), path);
         assert_eq!(c.chat.drafts.2["a"], 1);
         assert_eq!(c.draft_file_counts()["a"], 2);
-        c.held.hold(&mut c.chat);
+        c.chat.hold_drafts(None);
         assert_eq!(c.draft_file_counts()["a"], 2);
-        c.held.allow(&mut c.chat, &HashSet::from([&String::from("a")]));
+        c.chat
+            .restore_confirmed_drafts(&HashSet::from(["a"]), &HashSet::new());
         c.apply(Reply::Extra(Update::Clipboard(vec![0], "a".into())));
         assert!(!c.chat.drafts.2.contains_key("a"));
         assert_eq!(c.draft_file_counts()["a"], 2);
@@ -263,8 +263,9 @@ mod tests {
         c.chat.history_error = Some(Error::Server(503));
         c.error("download", Error::Protocol);
         assert_eq!(c.chat.download_error, Some(Error::Protocol));
-        let record = matterflow::downloads::Record::new(
-            "saved".into(), std::env::current_exe().unwrap()).unwrap();
+        let record =
+            matterflow::downloads::Record::new("saved".into(), std::env::current_exe().unwrap())
+                .unwrap();
         c.apply(Reply::Saved(Some(record)));
         assert!(c.chat.download_error.is_none());
         assert_eq!(c.error, Some(Error::Forbidden));
@@ -281,19 +282,17 @@ mod tests {
         let mut p = pending(0);
         p.state = Delivery::Sending;
         chat.outbox.insert("a:x".into(), p);
-        let mut held = Held::default();
-        held.hold(&mut chat);
-        held.hold(&mut chat);
+        chat.hold_drafts(None);
+        chat.hold_drafts(None);
         assert!(chat.outbox.is_empty() && !chat.drafts.has("a"));
-        let a = String::from("a");
-        held.allow(&mut chat, &HashSet::from([&a]));
+        chat.restore_confirmed_drafts(&HashSet::from(["a"]), &HashSet::new());
         assert_eq!(chat.drafts.get("a"), "one");
         assert_eq!(chat.drafts.get("a:x"), "two");
         assert_eq!(chat.drafts.1["a:x"], "reply");
         assert!(matches!(chat.outbox["a:x"].state, Delivery::Unknown));
         assert!(!chat.drafts.has("aa:x"));
-        held.remove("aa");
-        assert!(!held.drafts.has("aa:x"));
+        chat.purge_work("aa");
+        assert!(!chat.local_drafts().has("aa:x"));
     }
 
     #[test]
@@ -339,6 +338,25 @@ mod tests {
         assert!(c.chat.outbox.is_empty());
         assert_eq!(c.chat.attached["a"].len(), 2);
         assert!(!c.running("send"));
+    }
+
+    #[test]
+    fn teamless_direct_draft_survives_startup_before_channel_list() {
+        let mut c = Chat::default();
+        c.channels.push(Channel {
+            id: "dm".into(),
+            kind: "D".into(),
+            ..Default::default()
+        });
+        *c.drafts.text("dm") = "private".into();
+        let data = c.draft_snapshot();
+        assert_eq!(data.teams["dm"], "");
+        let mut restored = Chat::default();
+        restored.restore_drafts(data);
+        assert!(!restored.drafts.has("dm"));
+        assert_eq!(restored.local_drafts().get("dm"), "private");
+        restored.restore_confirmed_drafts(&HashSet::from(["dm"]), &HashSet::new());
+        assert_eq!(restored.drafts.get("dm"), "private");
     }
 
     #[test]

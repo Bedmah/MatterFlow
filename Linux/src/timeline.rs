@@ -21,6 +21,8 @@ pub struct Timeline {
     // A paged snapshot can trail live traffic already received before the
     // request. Track only actual arrivals, never rows from a cached page.
     live_tail: std::collections::HashSet<String>,
+    /// The first unresolved gap must survive moving this page between chat panes.
+    pub missing_tail: i64,
     /// Exclusive history edge travels with the cached posts. None means no older page.
     pub before: Option<String>,
     /// A bounded secondary lane can also have a newer page.
@@ -55,6 +57,24 @@ impl Timeline {
         }
     }
 
+    /// A replica can lag events which arrived immediately *before* a GET.
+    /// Keep that live suffix through one contradictory response while the
+    /// caller schedules a bounded follow-up. Never rescue mere cached rows.
+    pub fn hold_live_tail(&mut self, page: &[Post]) -> Option<i64> {
+        let arrivals = self.refreshing.as_mut()?;
+        let edge = page.last().map_or(0, |p| p.create_at);
+        let mut held = None;
+        for post in self.posts.iter().rev().take_while(|p| p.create_at >= edge) {
+            if self.live_tail.contains(&post.id)
+                && (post.create_at > edge || !page.iter().any(|row| row.id == post.id))
+                && arrivals.insert(post.id.clone())
+            {
+                held.get_or_insert(post.create_at);
+            }
+        }
+        held
+    }
+
     /// The server owns the returned range. Absence is not a deletion event:
     /// evict omitted cache rows, but never invent tombstones or discard events
     /// that arrived while this snapshot was in flight.
@@ -83,7 +103,7 @@ impl Timeline {
         self.posts.retain(|p| {
             returned.contains(p.id.as_str())
                 || arrivals.as_ref().is_some_and(|ids| ids.contains(&p.id))
-                || (partial && self.live_tail.contains(&p.id)
+                || ((partial || self.missing_tail > 0) && self.live_tail.contains(&p.id)
                     && page.last().is_some_and(|last| p.create_at >= last.create_at))
                 || (!self.received_page && page.last().is_none_or(|last| p.create_at >= last.create_at))
                 || (preserve_prefix && first.is_some_and(|f| (p.create_at, &p.id) < (f.create_at, &f.id)))
@@ -107,7 +127,7 @@ impl Timeline {
         &'a self,
         root: Option<&'a str>,
         inline: bool,
-    ) -> impl Iterator<Item = i64> + 'a {
+    ) -> impl Iterator<Item = i64> + Clone + 'a {
         let root = root.unwrap_or("");
         self.markers
             .iter()
@@ -259,7 +279,7 @@ impl Timeline {
         extra > 0
     }
 }
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Drafts(
     HashMap<String, String>,
     pub HashMap<String, String>,

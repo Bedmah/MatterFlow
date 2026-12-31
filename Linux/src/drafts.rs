@@ -75,12 +75,28 @@ pub struct Unsent {
     pub attachments: usize,
 }
 pub type Outbox = HashMap<String, Unsent>;
+#[derive(Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Snapshot {
+    pub drafts: Drafts,
+    pub pending: Outbox,
+    pub teams: HashMap<String, String>,
+}
 pub fn save_pending(
     slot: u8,
     server: &str,
     user: &str,
     drafts: &Drafts,
     pending: &Outbox,
+) -> Option<()> {
+    save_scoped(slot, server, user, drafts, pending, &HashMap::new())
+}
+pub fn save_scoped(
+    slot: u8,
+    server: &str,
+    user: &str,
+    drafts: &Drafts,
+    pending: &Outbox,
+    teams: &HashMap<String, String>,
 ) -> Option<()> {
     let data = drafts.entries().collect::<HashMap<_, _>>();
     if data.is_empty() && drafts.1.is_empty() && drafts.2.is_empty() && pending.is_empty() {
@@ -90,7 +106,9 @@ pub fn save_pending(
         }
         return Some(());
     }
-    let plain = Zeroizing::new(if !drafts.2.is_empty() {
+    let plain = Zeroizing::new(if !teams.is_empty() {
+        serde_json::to_vec(&(data, &drafts.1, pending, &drafts.2, teams)).ok()?
+    } else if !drafts.2.is_empty() {
         serde_json::to_vec(&(data, &drafts.1, pending, &drafts.2)).ok()?
     } else if pending.is_empty() {
         serde_json::to_vec(&(data, &drafts.1)).ok()?
@@ -105,8 +123,13 @@ pub fn save_pending(
     std::fs::create_dir_all(path.parent()?).ok()?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    if std::fs::OpenOptions::new().write(true).truncate(true).create(true)
-        .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
         .and_then(|mut f| f.write_all(&encrypted).and_then(|_| f.sync_data()))
         .and_then(|_| std::fs::rename(&tmp, path))
         .is_err()
@@ -125,8 +148,18 @@ pub fn restore_pending(slot: u8, server: &str, user: &str) -> Option<(Drafts, Ou
 
 /// Only a missing file is an empty profile. A read, authentication or decoding
 /// failure must not authorize the next autosave to replace the original.
-pub fn load_pending(slot: u8, server: &str, user: &str) -> std::io::Result<Option<(Drafts, Outbox)>> {
-    use std::{io::{ErrorKind, Read}, os::unix::fs::OpenOptionsExt};
+pub fn load_pending(
+    slot: u8,
+    server: &str,
+    user: &str,
+) -> std::io::Result<Option<(Drafts, Outbox)>> {
+    Ok(load_scoped(slot, server, user)?.map(|s| (s.drafts, s.pending)))
+}
+pub fn load_scoped(slot: u8, server: &str, user: &str) -> std::io::Result<Option<Snapshot>> {
+    use std::{
+        io::{ErrorKind, Read},
+        os::unix::fs::OpenOptionsExt,
+    };
     let path = file(slot).ok_or(ErrorKind::PermissionDenied)?;
     let f = match std::fs::OpenOptions::new()
         .read(true)
@@ -146,24 +179,45 @@ pub fn load_pending(slot: u8, server: &str, user: &str) -> std::io::Result<Optio
     if data.len() as u64 > MAX {
         return Err(ErrorKind::InvalidData.into());
     }
-    let bytes = protect(&data, scope(server, user).as_bytes(), false)
-        .ok_or(ErrorKind::InvalidData)?;
-    decode(&bytes).map(Some).ok_or_else(|| ErrorKind::InvalidData.into())
+    let bytes =
+        protect(&data, scope(server, user).as_bytes(), false).ok_or(ErrorKind::InvalidData)?;
+    decode_scoped(&bytes)
+        .map(Some)
+        .ok_or_else(|| ErrorKind::InvalidData.into())
 }
 
+#[cfg(test)]
 fn decode(bytes: &[u8]) -> Option<(Drafts, Outbox)> {
+    decode_scoped(bytes).map(|s| (s.drafts, s.pending))
+}
+fn decode_scoped(bytes: &[u8]) -> Option<Snapshot> {
     type Entries = HashMap<String, String>;
     type Counts = HashMap<String, usize>;
+    let mut teams = Entries::new();
     let (values, targets, pending, counts) =
-        serde_json::from_slice::<(Entries, Entries, Outbox, Counts)>(bytes)
-        .or_else(|_| serde_json::from_slice::<(Entries, Entries, Outbox)>(bytes)
-            .map(|(a,b,c)| (a,b,c,Counts::new())))
-        .or_else(|_| serde_json::from_slice::<(Entries, Entries)>(bytes)
-            .map(|(a,b)| (a,b,Outbox::new(),Counts::new())))
-        .or_else(|_| serde_json::from_slice::<Entries>(bytes)
-            .map(|m| (m,Entries::new(),Outbox::new(),Counts::new())))
-        .ok()?;
-    if counts.iter().any(|(key,n)| key.is_empty() || !(1..=10).contains(n)) {
+        serde_json::from_slice::<(Entries, Entries, Outbox, Counts, Entries)>(bytes)
+            .map(|(a, b, c, d, e)| {
+                teams = e;
+                (a, b, c, d)
+            })
+            .or_else(|_| serde_json::from_slice::<(Entries, Entries, Outbox, Counts)>(bytes))
+            .or_else(|_| {
+                serde_json::from_slice::<(Entries, Entries, Outbox)>(bytes)
+                    .map(|(a, b, c)| (a, b, c, Counts::new()))
+            })
+            .or_else(|_| {
+                serde_json::from_slice::<(Entries, Entries)>(bytes)
+                    .map(|(a, b)| (a, b, Outbox::new(), Counts::new()))
+            })
+            .or_else(|_| {
+                serde_json::from_slice::<Entries>(bytes)
+                    .map(|m| (m, Entries::new(), Outbox::new(), Counts::new()))
+            })
+            .ok()?;
+    if counts
+        .iter()
+        .any(|(key, n)| key.is_empty() || !(1..=10).contains(n))
+    {
         return None;
     }
     let mut drafts = Drafts::default();
@@ -172,20 +226,32 @@ fn decode(bytes: &[u8]) -> Option<(Drafts, Outbox)> {
     for (key, value) in values {
         *drafts.text(&key) = value
     }
-    Some((drafts, pending))
+    Some(Snapshot {
+        drafts,
+        pending,
+        teams,
+    })
 }
 #[test]
 fn older_drafts_and_attachment_only_snapshots() {
-    for old in [r#"{"a":"text"}"#, r#"[{"a":"text"},{}]"#, r#"[{"a":"text"},{},{}]"#] {
-        let (drafts,pending) = decode(old.as_bytes()).unwrap();
+    for old in [
+        r#"{"a":"text"}"#,
+        r#"[{"a":"text"},{}]"#,
+        r#"[{"a":"text"},{},{}]"#,
+    ] {
+        let (drafts, pending) = decode(old.as_bytes()).unwrap();
         assert_eq!(drafts.get("a"), "text");
         assert!(drafts.2.is_empty() && pending.is_empty());
     }
-    let (d,_) = decode(br#"[{},{},{},{"room:thread":2}]"#).unwrap();
+    let (d, _) = decode(br#"[{},{},{},{"room:thread":2}]"#).unwrap();
     assert!(d.has("room:thread"));
-    assert_eq!(d.2["room:thread"],2);
+    assert_eq!(d.2["room:thread"], 2);
     assert!(decode(br#"[{},{},{},{"room":11}]"#).is_none());
     assert!(decode(br#"[{},{},{},{"room":0}]"#).is_none());
+    let saved = decode_scoped(br#"[{"room":"draft"},{},{},{"room":2},{"room":"team"}]"#).unwrap();
+    assert_eq!(saved.teams["room"], "team");
+    assert_eq!(saved.drafts.get("room"), "draft");
+    assert_eq!(saved.drafts.2["room"], 2);
 }
 
 #[test]

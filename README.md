@@ -15,8 +15,8 @@
 </p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.2 Beta · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow_0.0.6_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.6/Assets/Badges/download-ru-linux-deb.svg" width="270" alt="Скачать DEB · Linux 0.0.6 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow-0.0.6-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.6/Assets/Badges/download-ru-linux-rpm.svg" width="270" alt="Скачать RPM · Linux 0.0.6 Beta · x86-64"></a>
 <br>
 <a href="#linux-x86-64"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/icon-linux.svg" width="22" height="22" align="absmiddle" alt="Установка для Linux"></a>&nbsp;<strong>Linux</strong> · DEB проверен на Ubuntu 24.04, RPM адаптирован для Fedora 33–35.<br>Работа в других дистрибутивах не гарантируется. <a href="#linux-x86-64">Установка и обновление</a>
 </p>
@@ -27,7 +27,7 @@
 Настройка доступна на экране входа в Mattermost. В Linux сначала проверяется системное хранилище. Устанавливать встроенный сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-006-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-027-beta">Windows</a> · <a href="#android-006-beta">Android</a> · <a href="#macos-006-beta">macOS</a> · <a href="#linux-006-beta">Linux</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Windows за все версии" title="Загрузки установочных пакетов Windows за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Android за все версии" title="Загрузки установочных пакетов Android за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -75,11 +75,13 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 ![MatterFlow for macOS](Docs/Screenshots/macOS/chat.png)
 
-## Linux 0.0.2 Beta
+## Linux 0.0.6 Beta
+
+Прочитали сообщение на телефоне? После синхронизации в Linux исчезнут счётчик и уведомление об этом сообщении. В поддерживаемых оболочках можно открыть чат или нажать «Прочитано» прямо в уведомлении.
 
 Откройте два чата рядом или удерживайте аватар для предпросмотра без отметки о прочтении. Работают папки, обсуждения, поиск, уведомления и вставка изображений из буфера обмена. При перезапуске клиент напомнит о файлах в черновике и попросит выбрать их заново.
 
-Выберите [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) или [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Обе сборки для x86-64 поддерживают X11 и Wayland. [Установка и обновление](#linux-x86-64) выполняются из терминала. Приложение запускается без sudo.
+Выберите [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow_0.0.6_amd64.deb) или [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow-0.0.6-1.x86_64.rpm). Обе сборки для x86-64 поддерживают X11 и Wayland. [Установка и обновление](#linux-x86-64) выполняются из терминала. Приложение запускается без sudo.
 
 ![MatterFlow для Linux](Docs/Screenshots/Linux/chat.png)
 
@@ -90,7 +92,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 | Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
 | Android 9+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.6) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SBOM.json) |
 | macOS 12+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.6) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/SHA256SUMS.txt) |
-| Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
+| Linux x86-64 | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.6) | [Rust](Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/SBOM.json) |
 
 ### Windows x64
 
@@ -135,16 +137,16 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 **Ubuntu 24.04**
 
 ```bash
-sudo apt install ./matterflow_0.0.2_amd64.deb
+sudo apt install ./matterflow_0.0.6_amd64.deb
 ```
 
 **Fedora 33–35**
 
 ```bash
-sudo dnf install ./matterflow-0.0.2-1.x86_64.rpm
+sudo dnf install ./matterflow-0.0.6-1.x86_64.rpm
 ```
 
-Для обновления скачайте новый пакет и замените имя файла в команде. Если уже установлена тестовая 0.0.2, используйте [переустановку](Linux/README.md#установка-и-обновление). Запустите MatterFlow из меню приложений или командой `matterflow`.
+Для обновления скачайте новый пакет и замените имя файла в команде. Если уже установлена тестовая 0.0.6, используйте [переустановку](Linux/README.md#установка-и-обновление). Запустите MatterFlow из меню приложений или командой `matterflow`.
 
 Пакеты Beta не подписаны. Сверьте SHA-256 по таблице выше. Fedora 33–35 требуется доступ к архивному зеркалу с обновлениями. Для Fedora 33 нужна Mesa 20.3.5 или новее.
 

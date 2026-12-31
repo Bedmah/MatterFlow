@@ -42,6 +42,8 @@ pub enum Operation {
     Now,
 }
 pub struct Plan {
+    token: u64,
+    pub(super) permit: std::sync::Arc<()>,
     pub zone: jiff::tz::TimeZone,
     pub post: WorkingPost,
     pub scheduled: bool,
@@ -133,6 +135,8 @@ impl Plan {
             now() + 3600000
         });
         Self {
+            token: rand::random(),
+            permit: Default::default(),
             zone: when.time_zone().clone(),
             original: post.message.clone(),
             quote: None,
@@ -177,9 +181,29 @@ impl Chat {
         self.desk.dialog = Some(plan)
     }
 }
+pub(super) struct DraftRevision {
+    key: String,
+    text: String,
+    quote: Option<String>,
+    attachments: Vec<u64>,
+}
+impl DraftRevision {
+    fn unchanged(&self, chat: &Chat) -> bool {
+        chat.drafts.get(&self.key) == self.text
+            && chat.drafts.1.get(&self.key) == self.quote.as_ref()
+            && chat
+                .attached
+                .get(&self.key)
+                .into_iter()
+                .flatten()
+                .map(|file| file.id)
+                .eq(self.attachments.iter().copied())
+    }
+}
 pub(super) enum WorkReply {
     List(String, bool, Vec<WorkingPost>),
-    Done(String, bool, bool, String, String, Vec<std::path::PathBuf>),
+    Done(String, bool, u64, Option<DraftRevision>),
+    Unconfirmed(String, bool),
     ReadAll(String),
     Preview(String, String, Option<Box<Post>>),
     History(String, WindowPage, String, f32),
@@ -332,7 +356,9 @@ impl Controller {
         let scheduled = d.scheduled;
         let op = d.action;
         let compose = d.from_composer;
-        let origin = d.original.clone();
+        let token = d.token;
+        // run() moves the permit into the controller for this one attempt.
+        let api = api.scoped_to(&d.permit);
         if scheduled && op != Operation::Cancel {
             if p.recurring() && op == Operation::Now {
                 return;
@@ -361,7 +387,15 @@ impl Controller {
             self.error = Some(Error::LocalFile);
             return;
         }
-        let paths = files.iter().map(|f| f.path.clone()).collect();
+        let revision = compose.then(|| {
+            let key = slot(&p.channel_id, &p.root_id);
+            DraftRevision {
+                quote: self.chat.drafts.1.get(&key).cloned(),
+                key,
+                text: d.original.clone(),
+                attachments: files.iter().map(|f| f.id).collect(),
+            }
+        });
         let meter = self.progress.reset();
         let team = self.chat.team.clone();
         self.error = None;
@@ -423,6 +457,11 @@ impl Controller {
                 }
                 .await;
                 if let Err(e) = result {
+                    // A malformed success response cannot authorize removal
+                    // of local data. Refresh the list without repeating POST.
+                    if e == Error::Protocol {
+                        return Ok(Reply::Work(WorkReply::Unconfirmed(team, scheduled)));
+                    }
                     if !scheduled || !e.uncertain() {
                         return Err(e);
                     }
@@ -450,12 +489,7 @@ impl Controller {
                     }
                 }
                 Ok(Reply::Work(WorkReply::Done(
-                    team,
-                    scheduled,
-                    compose,
-                    slot(&p.channel_id, &p.root_id),
-                    origin,
-                    paths,
+                    team, scheduled, token, revision,
                 )))
             });
         }
@@ -576,25 +610,36 @@ impl Controller {
                     c.desk.planned = rows;
                     self.ctx.request_repaint();
                 } else {
+                    // A list started before user_removed may still include a
+                    // channel that has since been evicted. Scheduled posts are
+                    // different: the API may still return the user's own jobs.
+                    let active: HashSet<_> = c.channels.iter().map(|ch| &ch.id).collect();
+                    rows.retain(|p| {
+                        active.contains(&p.channel_id)
+                            && p.fields
+                                .get("user_id")
+                                .is_none_or(|v| v.as_str() == Some(&c.me.id))
+                    });
                     c.desk.drafts = rows
                 }
             }
-            WorkReply::Done(team, scheduled, compose, ch, origin, paths) => {
+            WorkReply::Unconfirmed(team, scheduled) if team == c.team => {
+                self.error = Some(Error::Protocol);
+                self.fetch_work(scheduled);
+            }
+            WorkReply::Done(team, scheduled, token, revision) => {
                 if c.team != team {
                     return;
                 }
-                c.desk.dialog = None;
-                if compose
-                    && c.drafts.get(&ch) == origin
-                    && c.attached
-                        .get(&ch)
-                        .into_iter()
-                        .flatten()
-                        .map(|f| &f.path)
-                        .eq(paths.iter())
+                if c.desk.dialog.as_ref().is_some_and(|d| d.token == token) {
+                    c.desk.dialog = None;
+                }
+                if let Some(revision) = revision
+                    && revision.unchanged(c)
                 {
-                    c.drafts.clear(&ch);
-                    c.attached.remove(&ch);
+                    c.drafts.clear(&revision.key);
+                    c.attached.remove(&revision.key);
+
                 }
                 if c.team == team {
                     if scheduled {
@@ -639,6 +684,61 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delayed_save_targets_the_submitted_revision_only() {
+        let mut s = Controller::new(Default::default(), false);
+        let c = &mut s.chat;
+        c.team = "team".into();
+        *c.drafts.text("room") = "caption".into();
+        let file = |id| Attachment {
+            id,
+            path: "same.txt".into(),
+            stamp: None,
+            _lease: None,
+            image: None,
+            uploaded: None,
+        };
+        c.attached.insert("room".into(), vec![file(1)]);
+        let revision = || DraftRevision {
+            key: "room".into(),
+            text: "caption".into(),
+            quote: None,
+            attachments: vec![1],
+        };
+        let success = || WorkReply::Done("team".into(), true, 0, Some(revision()));
+        c.attached.insert("room".into(), vec![file(2)]);
+        s.completed_work(success());
+        assert_eq!(s.chat.attached["room"][0].id, 2);
+        s.chat.attached.insert("room".into(), vec![file(1)]);
+        s.chat.drafts.1.insert("room".into(), "quote".into());
+        s.completed_work(success());
+        assert_eq!(s.chat.drafts.1["room"], "quote");
+        s.chat.drafts.1.clear();
+        s.completed_work(success());
+        assert!(!s.chat.drafts.has("room") && !s.chat.attached.contains_key("room"));
+    }
+
+    #[test]
+    fn planner_cancel_does_not_depend_on_the_window() {
+        let mut s = Controller::new(Default::default(), false);
+        let plan = Plan::change(
+            WorkingPost {
+                channel_id: "room".into(),
+                ..Default::default()
+            },
+            true,
+            Operation::Save,
+        );
+        let observer = std::sync::Arc::downgrade(&plan.permit);
+        s.chat.desk.dialog = Some(plan);
+        s.run("worksave", std::future::pending());
+        s.refresh_connection();
+        s.stop_delivery(Some("another"));
+        assert!(s.running("worksave") && observer.upgrade().is_some());
+        s.stop_delivery(Some("room"));
+        assert!(!s.running("worksave") && observer.upgrade().is_none());
+    }
+
     #[test]
     fn schedule_scope_consistency() {
         let mut d = Desk::default();

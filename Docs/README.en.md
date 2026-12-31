@@ -15,8 +15,8 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 </p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.2 Beta · x86-64"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.2 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow_0.0.6_amd64.deb"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.6/Assets/Badges/download-en-linux-deb.svg" width="270" alt="Download DEB · Linux 0.0.6 Beta · x86-64"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow-0.0.6-1.x86_64.rpm"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/linux-v0.0.6/Assets/Badges/download-en-linux-rpm.svg" width="270" alt="Download RPM · Linux 0.0.6 Beta · x86-64"></a>
 <br>
 <a href="#linux-x86-64"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/bef6a8f6ef3917a23b928c8198b44e54af45740c/Assets/Badges/icon-linux.svg" width="22" height="22" align="absmiddle" alt="Installation on Linux"></a>&nbsp;<strong>Linux</strong> · DEB tested on Ubuntu 24.04. RPM adapted for Fedora 33–35.<br>Compatibility with other distributions is not guaranteed. <a href="#linux-x86-64">Installation and updates</a>
 </p>
@@ -27,7 +27,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-006-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-027-beta">Windows</a> · <a href="#android-006-beta">Android</a> · <a href="#macos-006-beta">macOS</a> · <a href="#linux-006-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -75,11 +75,13 @@ One installer supports Intel and Apple Silicon. Active Directory sync is in deve
 
 ![MatterFlow for macOS](Screenshots/macOS/chat.png)
 
-## Linux 0.0.2 Beta
+## Linux 0.0.6 Beta
+
+Read a message on your phone? Once Linux syncs, it clears the unread count and notification for that message. On supported desktops, you can open the chat or mark it as read directly from the notification.
 
 Open two chats side by side or hold a chat avatar to preview messages without marking them as read. Folders, threads, search, notifications and clipboard images are supported. After a restart, the app reminds you to reselect files attached to a draft.
 
-Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow_0.0.2_amd64.deb) or the [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/matterflow-0.0.2-1.x86_64.rpm). Both x86-64 builds support X11 and Wayland. [Install and update](#linux-x86-64) from the terminal. Run MatterFlow as your regular user.
+Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow_0.0.6_amd64.deb) or the [RPM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/matterflow-0.0.6-1.x86_64.rpm). Both x86-64 builds support X11 and Wayland. [Install and update](#linux-x86-64) from the terminal. Run MatterFlow as your regular user.
 
 ![MatterFlow for Linux](Screenshots/Linux/chat.png)
 
@@ -90,7 +92,7 @@ Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0
 | Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
 | Android 9+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.6) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SBOM.json) |
 | macOS 12+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.6) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.6/SHA256SUMS.txt) |
-| Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
+| Linux x86-64 | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.6) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.6/SBOM.json) |
 
 ### Windows x64
 
@@ -126,16 +128,16 @@ Quit MatterFlow, including the tray icon. In the folder containing the downloade
 **Ubuntu 24.04**
 
 ```bash
-sudo apt install ./matterflow_0.0.2_amd64.deb
+sudo apt install ./matterflow_0.0.6_amd64.deb
 ```
 
 **Fedora 33–35**
 
 ```bash
-sudo dnf install ./matterflow-0.0.2-1.x86_64.rpm
+sudo dnf install ./matterflow-0.0.6-1.x86_64.rpm
 ```
 
-For updates, download the new package and change the filename in the command. If you already have a test build of 0.0.2, use `sudo apt install --reinstall` or `sudo dnf reinstall` with the package path. Launch MatterFlow from the applications menu or run `matterflow`.
+For updates, download the new package and change the filename in the command. If you already have a test build of 0.0.6, use `sudo apt install --reinstall` or `sudo dnf reinstall` with the package path. Launch MatterFlow from the applications menu or run `matterflow`.
 
 These beta packages are unsigned. Check the SHA-256 sums in the table above. Fedora 33–35 require an archive mirror with updates. Fedora 33 needs Mesa 20.3.5 or later.
 

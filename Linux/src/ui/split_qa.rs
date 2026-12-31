@@ -580,6 +580,160 @@ fn window_frame(ctx: &Context, app: &mut App, size: Vec2, events: Vec<Event>) ->
 }
 
 #[test]
+fn visual27_draft_picker_accepts_first_click_after_mouse_jump() {
+    let ctx = Context::default();
+    let mut a = fixture(&ctx);
+    let key = a.state.chat.current.clone();
+    a.state.chat.extra.picker = Some(format!("draft/{key}"));
+    let paint = |a: &mut App, events| ctx.run(RawInput {
+        screen_rect: Some(place(0., 0., 990., 490.)),
+        events,
+        ..Default::default()
+    }, |ctx| a.popups(ctx));
+    for _ in 0..8 { paint(&mut a, vec![Event::PointerMoved(pos2(900., 455.))]); }
+    let out = paint(&mut a, vec![]);
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text() == "Эмодзи")));
+    let face = rect(&ctx,"qa_emoji");
+    for down in [true, false] { paint(&mut a, press(face.center(), down)); }
+    assert!(a.state.chat.extra.picker.is_none());
+    assert!(!a.state.chat.drafts.get(&key).is_empty());
+    assert!(a.state.chat.outbox.is_empty());
+}
+
+#[test]
+fn visual27_first_frame_after_dpi_change_keeps_send_visible() {
+    use crate::controller::{Delivery, Pending};
+    let ctx = Context::default();
+    let mut a = fixture(&ctx);
+    a.dock.cfg.interface_zoom = 125;
+    a.dock.cfg.text_size = 20;
+    a.state.pin_side("b".repeat(26));
+    a.state.chat.split.loaded = true;
+    for stack in [false, true] {
+        ctx.data_mut(|d| d.insert_temp(Id::new(("split-ratio", stack)), 0.8f32));
+    }
+    for key in ["a".repeat(26), "b".repeat(26)] {
+        a.state.chat.outbox.insert(key.clone(), Pending {
+            key, root: String::new(), quote: None, text: "Неподтверждённое сообщение".into(),
+            file: None, wire: String::new(), started: std::time::Instant::now(),
+            state: Delivery::Recovered(true),
+        });
+    }
+    for (w, h, dpi) in [(1600.,930.,1.), (700.,510.,1.5), (1040.,710.,2.),
+        (1270.,720.,1.25), (1536.,864.,1.75), (840.,540.,2.)] {
+        for _ in 0..6 {
+            let mut raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w,h)/ctx.zoom_factor())),
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+            ctx.data_mut(|d| d.remove::<Rect>(Id::new("qa_send_room")));
+            let _ = ctx.run(raw, |ctx| {
+                a.fit_window(ctx);
+                TopBottomPanel::top("test-services").exact_height(44.).show(ctx, |_| {});
+                a.workspace(ctx);
+            });
+            assert!(ctx.content_rect().expand(1.).contains_rect(rect(&ctx, "qa_send_room")));
+            assert_eq!(a.state.chat.outbox.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn visual27_small_lane_preserves_retry_and_composer() {
+    let ctx = Context::default();
+    let mut a = fixture(&ctx);
+    a.dock.cfg.text_size = 20;
+    a.state.pin_side("b".repeat(26));
+    a.state.chat.split.loaded = true;
+    a.state.chat.history_failed = true;
+    for key in ["a".repeat(26), "b".repeat(26)] {
+        *a.state.chat.drafts.text(&key) = "Несколько строк\n".repeat(9);
+    }
+    let size = vec2(840., 540.);
+    for _ in 0..10 { window_frame(&ctx, &mut a, size, vec![]); }
+    assert!(a.state.tail_retry(false, false));
+    let out = window_frame(&ctx, &mut a, size, vec![]);
+    let count = out.shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text().contains("Догрузить сообщения")
+           || t.galley.text().contains("История неполная"))).count();
+    assert_eq!(count, 1);
+    assert!(rect(&ctx, "qa_main_scroll").height() >= 45.);
+    let retry = out.shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text().contains("Догрузить сообщения") =>
+            Some(Rect::from_min_size(t.pos, t.galley.size())),
+        _ => None,
+    }).expect("compact retry");
+    assert!(!rect(&ctx, "qa_main_scroll").intersects(retry));
+    assert!(ctx.content_rect().contains_rect(rect(&ctx, "qa_send_room")));
+}
+
+#[test]
+fn visual27_thread_search_leaves_space_for_replies_after_error() {
+    use crate::controller::{Delivery, Pending};
+    for width in [650., 1040.] {
+        let ctx = Context::default();
+        let mut a = fixture(&ctx);
+        a.dock.cfg.text_size = 20;
+        let c = &mut a.state.chat;
+        let root = c.feed.posts[0].clone();
+        let slot = crate::controller::slot(&c.current, &root.id);
+        let mut reply = c.feed.posts[2].clone();
+        reply.root_id = root.id.clone();
+        c.panel = Panel::Thread(root.id.clone());
+        c.results = vec![root.clone(), reply.clone()];
+        c.extra.crt = true;
+        c.thread_ui.received_page = true;
+        c.thread_ui.search = true;
+        c.drafts.1.insert(slot.clone(), reply.id);
+        *c.drafts.text(&slot) = "Следующий ответ\n".repeat(9);
+        let id = Id::new(("compose", &c.dm_scope, &slot));
+        ctx.data_mut(|d| d.insert_temp(id.with("format"), true));
+        c.outbox.insert(slot, Pending {
+            key: "attempt".into(), root: root.id, quote: None, text: "Первый ответ".into(),
+            file: None, wire: String::new(), started: std::time::Instant::now(),
+            state: Delivery::Failed(matterflow::api::Error::Network),
+        });
+        let size = vec2(width, 490.);
+        for _ in 0..8 { window_frame(&ctx, &mut a, size, vec![]); }
+        ctx.data_mut(|d| d.remove::<Rect>(Id::new("qa_replies_scroll")));
+        let out = window_frame(&ctx, &mut a, size, vec![]);
+        assert!(rect(&ctx, "qa_replies_scroll").height() >= 40.);
+        assert!(ctx.content_rect().contains_rect(rect(&ctx, "qa_send_reply")));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == "В черновик" && s.clip_rect.contains(t.pos))));
+        a.state.chat.thread_ui.query = "нет-такой-строки".into();
+        a.state.chat.thread_ui.limited = true;
+        for failed in [false, true] {
+            a.state.chat.thread_ui.failed = failed;
+            ctx.data_mut(|d| d.remove::<Rect>(Id::new("qa_replies_scroll")));
+            let out = window_frame(&ctx, &mut a, size, vec![]);
+            assert!(rect(&ctx, "qa_replies_scroll").height() >= 45.);
+            let status = if failed { "Сбой загрузки" } else { "Пока не найдено" };
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == status && s.clip_rect.contains(t.pos))));
+        }
+    }
+}
+
+#[test]
+fn split27_compact_add_opens_without_sending() {
+    let ctx = Context::default();
+    let mut a = fixture(&ctx);
+    let id = "b".repeat(26);
+    a.state.pin_side(id);
+    a.state.chat.split.loaded = true;
+    let size = vec2(990.,490.);
+    ctx.data_mut(|d| d.insert_temp(Id::new(("split-ratio",false)),0.80_f32));
+    for _ in 0..6 { window_frame(&ctx,&mut a,size,vec![]); }
+    let add = rect(&ctx,"qa_compact_add");
+    assert!(Rect::from_min_size(Pos2::ZERO,size).contains_rect(add));
+    for down in [true,false] { window_frame(&ctx,&mut a,size,press(add.center(),down)); }
+    assert!(Popup::is_any_open(&ctx));
+    assert!(a.state.chat.outbox.is_empty());
+}
+#[test]
 fn split_actual_context_menu_fits_with_copy_actions() {
     // A standalone CentralPanel misses the default 400-point Popup area limit.
     for size in [vec2(700., 510.), vec2(912., 580.), vec2(1440., 920.)] {

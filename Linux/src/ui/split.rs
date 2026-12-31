@@ -141,10 +141,18 @@ impl App {
         let ink = acc_color();
         p.rect_filled(zone, 14, ink.gamma_multiply(0.13));
         p.rect_stroke(zone, 14, Stroke::new(1.5_f32, ink), StrokeKind::Inside);
-        let text = if c.split.id.is_empty() {
-            l.t("Открыть справа", "Open on the right")
-        } else if id == c.split.id {
+        let text = if id == c.split.id {
             l.t("Уже закреплено", "Already pinned")
+        } else if id == c.current {
+            l.t("Закрепить текущий чат", "Pin current chat")
+        } else if r.width() < MIN {
+            if c.split.id.is_empty() {
+                l.t("Закрепить второй чат", "Pin second chat")
+            } else {
+                l.t("Заменить второй чат", "Replace second chat")
+            }
+        } else if c.split.id.is_empty() {
+            l.t("Открыть справа", "Open on the right")
         } else {
             l.t("Заменить чат справа", "Replace right chat")
         };
@@ -185,9 +193,7 @@ impl App {
             if c.drafts.1.contains_key(channel) {
                 height += 56.;
             }
-            if c.drafts.2.contains_key(channel) {
-                height += 86.;
-            }
+            if c.drafts.2.contains_key(channel) { height += 86.; }
             if c.attached.contains_key(channel) {
                 height += 80.;
             }
@@ -203,7 +209,11 @@ impl App {
             }
             if let Some(p) = c.outbox.get(channel) {
                 height += match p.state {
-                    Delivery::Failed(_) | Delivery::Unknown | Delivery::Reselect(_) => 130.,
+                    Delivery::Failed(_)
+                    | Delivery::Unknown
+                    | Delivery::Reselect(_)
+                    | Delivery::Recovered(_)
+                    | Delivery::Cancelled => 130.,
                     Delivery::Uploading => 42.,
                     _ => 0.,
                 };
@@ -267,10 +277,13 @@ impl App {
                 token == c.split.token && ctx.cumulative_frame_nr().saturating_sub(frame) <= 1
             });
             let editor = Id::new(("compose", &c.dm_scope, &id));
-            if was_visible && !same && !blocked && (c.split.focus || ctx.memory(|m| m.has_focus(editor))) {
+            let picking = c.extra.picker.as_deref().and_then(|v| v.strip_prefix("draft/"))
+                == Some(id.as_str());
+            if was_visible && !same && (picking || (!blocked &&
+                (c.split.focus || ctx.memory(|m| m.has_focus(editor))))) {
                 self.state.chat.split.focus = false;
                 self.state.open(id);
-                self.focus = true;
+                self.focus = !picking;
                 ctx.request_discard("Keep focused conversation visible");
                 return;
             }
@@ -373,12 +386,14 @@ impl App {
                 });
             }
             let frame = ctx.cumulative_frame_nr();
+            self.state.chat.split.last_visible_frame = Some(ctx.cumulative_frame_nr_for(ViewportId::ROOT));
             ctx.data_mut(|d| {
                 d.insert_temp(
                     Id::new("visible-side"),
                     (self.state.chat.split.token, frame),
                 )
             });
+            self.route_typing(ctx, blocked || !open, true);
             self.compose_lane(ctx, Some(ui), "", true);
             if self.state.chat.extra.cache.contains_key(&id) && self.state.chat.current != id {
                 self.feed_lane(ui, false, true);
@@ -410,7 +425,8 @@ impl App {
         let status = peer.as_ref().and_then(|p| c.extra.presence.get(p));
         let can_meet = self.state.meeting_lane(false, true).is_some();
         let previous = c.split.previous.iter().any(|id| c.side_candidate(id));
-        let h = if stack { 50. } else { 65. };
+        let compact = stack && ui.available_height() < 225.;
+        let h = if compact { 36. } else if stack { 50. } else { 65. };
         let width = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
         ui.painter().rect_filled(r, 0, surface_color());
@@ -457,7 +473,7 @@ impl App {
         let mut prev = back
             && button(
                 "arrow-left",
-                t("Предыдущий чат справа", "Previous right chat"),
+                t("Предыдущий закреплённый чат", "Previous pinned chat"),
                 "qa_side_back",
             )
             .clicked();
@@ -503,7 +519,7 @@ impl App {
                 (
                     previous && !back,
                     "arrow-left",
-                    t("Предыдущий чат справа", "Previous right chat"),
+                    t("Предыдущий закреплённый чат", "Previous pinned chat"),
                     &mut prev,
                 ),
                 (
@@ -561,13 +577,13 @@ impl App {
         };
         truncated(
             ui,
-            pos2(tx, r.center().y - 10.),
+            if compact { pos2(tx + 16., r.center().y) } else { pos2(tx, r.center().y - 10.) },
             name,
             semibold(16.),
             color,
-            (title.width() - 16.).max(1.),
+            (title.width() - if compact { 32. } else { 16. }).max(1.),
         );
-        let y = r.center().y + 11.;
+        let y = r.center().y + if compact { 0. } else { 11. };
         if let Some(s) = status {
             ui.painter()
                 .circle_filled(pos2(tx + 4., y), 3.5, super::status::color(s));
@@ -577,15 +593,12 @@ impl App {
         let note = status
             .map(|s| super::panel::status(l, s))
             .unwrap_or_else(|| t("Закреплено", "Pinned"));
-        truncated(
-            ui,
-            pos2(tx + 16., y),
-            note,
-            font(12.),
-            dim_color(),
-            (title.width() - 32.).max(1.),
-        );
-        info |= hit.on_hover_text(name).clicked();
+        if compact {
+            info |= hit.on_hover_text(format!("{name} · {note}")).clicked();
+        } else {
+            truncated(ui, pos2(tx + 16., y), note, font(12.), dim_color(), (title.width() - 32.).max(1.));
+            info |= hit.on_hover_text(name).clicked();
+        }
         let s = &mut self.state;
         if close {
             s.chat.split.closing = true;
