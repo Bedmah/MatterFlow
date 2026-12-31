@@ -1,4 +1,4 @@
 windows - "0.2.7"
 android - "0.0.6"
 macos - "0.0.6"
-linux - "0.0.2"
+linux - "0.0.6"
