@@ -575,6 +575,7 @@ impl Manager {
                             self.view.note_page = d.notes.len() / 25;
                             self.view.focus_notes = true;
                         }
+                        d.partial |= p.partial;
                         d.notes.append(&mut p.notes);
                         d.more = p.more;
                         d.denied = p.denied;

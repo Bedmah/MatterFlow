@@ -54,6 +54,61 @@ async fn reply(mut s: TcpStream, status: u16, extra: &str, body: &str) {
     );
     s.write_all(response.as_bytes()).await.unwrap();
 }
+#[tokio::test]
+async fn read27_reject_incomplete_or_foreign_acknowledgements() {
+    let (listen, api) = local().await;
+    let server = tokio::spawn(async move {
+        for data in [
+            json!({"status":"OK","last_viewed_at_times":{(CH):123}}),
+            json!({"status":"OK","last_viewed_at_times":{(CH):-1}}),
+            json!({"status":"FAIL","last_viewed_at_times":{(CH):124}}),
+        ] {
+            let (s, raw) = request(&listen, "POST", "channels/members/me/mark_read").await;
+            assert!(raw.ends_with(&json!([CH]).to_string()));
+            reply(s,200,"",&data.to_string()).await;
+        }
+        let (s, _) = request(&listen,"GET",&format!("channels/{CH}/members/{USER}")).await;
+        reply(s,200,"",&json!({"channel_id":CH,"user_id":"foreign","msg_count":12,"mention_count":0}).to_string()).await;
+    });
+    assert_eq!(api.read_channel_time(CH).await, Ok(Some(123)));
+    assert_eq!(api.read_channel_time(CH).await, Err(Error::Protocol));
+    assert_eq!(api.read_channel_time(CH).await, Err(Error::Protocol));
+    assert!(matches!(api.own_membership(CH, USER).await,Err(Error::Protocol)));
+    server.await.unwrap();
+}
+#[tokio::test]
+async fn read27_two_devices_view_and_teamless_memberships() {
+    let (listener, sender) = local().await;
+    let receiver = Api::new(&sender.base).unwrap();
+    let task = tokio::spawn(async move {
+        for response in [
+            json!({"status":"OK","last_viewed_at_times":{(CH):120}}),
+            json!({"status":"OK","last_viewed_at_times":{"other":300}}),
+            json!({"status":"OK"}),
+        ] {
+            let (s, req) = request(&listener,"POST","channels/members/me/view").await;
+            let data: Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert_eq!(data["channel_id"],CH);
+            assert_eq!(data["collapsed_threads_supported"],true);
+            reply(s,200,"",&response.to_string()).await;
+        }
+        let row = |id: String| json!({"channel_id":id,"last_viewed_at":120,"msg_count":12,"mention_count":0});
+        for page in 0..=1 {
+            let (s,_) = request(&listener, "GET", &format!("users/me/channel_members?page={page}&per_page=100")).await;
+            let list = if page == 0 { (0..100).map(|i| row(format!("{i:026}"))).collect::<Vec<_>>() }
+                else { vec![row(CH.into())] };
+            reply(s,200,"",&json!(list).to_string()).await;
+        }
+    });
+    let edge = sender.view_time(CH).await.unwrap();
+    assert_eq!(edge, Some(120));
+    assert_eq!(sender.view_time(CH).await,Err(Error::Protocol));
+    assert_eq!(sender.view_time(CH).await,Ok(None));
+    let members = receiver.members("").await.unwrap();
+    assert_eq!(members.len(),101);
+    assert_eq!(Some(members[100].last_viewed_at),edge);
+    task.await.unwrap();
+}
 #[test]
 fn beta21_roles_decode(){
     let m:matterflow::model::Membership=serde_json::from_value(json!({"channel_id":CH,"msg_count":1,"mention_count":0,"scheme_admin":true})).unwrap();

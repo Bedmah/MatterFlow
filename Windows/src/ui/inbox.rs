@@ -353,6 +353,7 @@ impl App {
                     .flatten()
                     .enumerate()
                     .map(|(i, f)| crate::controller::Attachment {
+                        selected: None,
                         _lease: None,
                         id: rand::random(),
                         path: format!("Вложение {}", i + 1).into(),

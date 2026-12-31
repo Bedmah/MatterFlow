@@ -67,8 +67,10 @@ pub enum Error {
     Server(u16),
     Rejected(u16),
     Vault,
+    DraftStorage,
     TooLarge,
     LocalFile,
+    FileChanged,
     Terms,
 }
 impl Error {
@@ -249,6 +251,9 @@ pub struct Api {
     pub(crate) http: Client,
     pub(crate) token: Arc<Zeroizing<String>>,
     cooldown: Arc<Mutex<Option<Instant>>>,
+    // Only the operation's controller owns the strong reference. A revoked
+    // operation may finish an in-flight request, but cannot start another.
+    permit: Option<std::sync::Weak<()>>,
 }
 pub struct Site {
     pub base: String,
@@ -311,6 +316,7 @@ impl Api {
             system_only: false,
             token: Arc::new(Zeroizing::new(String::new())),
             cooldown: Default::default(),
+            permit: None,
         })
     }
     pub async fn with_system_first<T>(
@@ -376,7 +382,14 @@ impl Api {
     pub(crate) fn url(&self, path: &str) -> String {
         format!("{}/api/v4/{}", self.base, path)
     }
+    pub fn scoped_to(mut self, permit: &Arc<()>) -> Self {
+        self.permit = Some(Arc::downgrade(permit));
+        self
+    }
     pub(crate) fn ready(&self) -> Result<()> {
+        if self.permit.as_ref().is_some_and(|p| p.strong_count() == 0) {
+            return Err(Error::Forbidden);
+        }
         if self.base != self.bound_base.as_ref() {
             return Err(Error::Address);
         }
@@ -693,21 +706,45 @@ impl Api {
         self.get("users/me/teams").await
     }
     pub async fn channels(&self, team: &str) -> Result<Vec<Channel>> {
-        if team.is_empty() {
-            self.get("users/me/channels").await
+        let rows: Vec<Channel> = if team.is_empty() {
+            self.get("users/me/channels").await?
         } else {
             self.get(&format!("users/me/teams/{}/channels", id(team)?))
-                .await
+                .await?
+        };
+        // This response is also used to infer revoked access. Filtering malformed
+        // rows would turn a foreign or incomplete result into proof of removal.
+        let mut seen = std::collections::HashSet::new();
+        if rows.iter().any(|c| {
+            c.id.is_empty() || !seen.insert(&c.id)
+                || (!team.is_empty() && c.team_id != team && !matches!(c.kind.as_str(), "D" | "G"))
+        }) {
+            return Err(Error::Protocol);
         }
+        Ok(rows)
     }
     pub async fn own_membership(&self, channel:&str, user:&str)->Result<Membership>{
         let row:Membership=self.get(&format!("channels/{}/members/{}",id(channel)?,id(user)?)).await?;
-        if row.channel_id!=channel{return Err(Error::Protocol)}
+        if row.channel_id!=channel || !row.valid_for(user){return Err(Error::Protocol)}
         Ok(row)
     }
     pub async fn members(&self, team: &str) -> Result<Vec<Membership>> {
         if team.is_empty() {
-            Ok(vec![])
+            // Explicit pagination avoids the streaming NDJSON variant of this API.
+            let mut rows = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for page in 0..100 {
+                let batch: Vec<Membership> = self
+                    .get(&format!("users/me/channel_members?page={page}&per_page=100"))
+                    .await?;
+                let count = batch.len();
+                if batch.iter().any(|m| m.channel_id.is_empty() || !seen.insert(m.channel_id.clone())) {
+                    return Err(Error::Protocol);
+                }
+                rows.extend(batch);
+                if count < 100 { return Ok(rows); }
+            }
+            Err(Error::Protocol)
         } else {
             self.get(&format!("users/me/teams/{}/channels/members", id(team)?))
                 .await
@@ -737,13 +774,29 @@ impl Api {
         let r: Value = self
             .post(
                 "channels/members/me/view",
-                json!({"channel_id":id(channel)?}),
+                json!({"channel_id":id(channel)?, "collapsed_threads_supported":true}),
             )
             .await?;
+        Self::read_position(&r,channel)
+    }
+    pub async fn read_channel_time(&self, channel:&str) -> Result<Option<i64>> {
+        let r:Value = match self.post("channels/members/me/mark_read", json!([id(channel)?])).await {
+            Err(Error::Missing | Error::Rejected(405)) => return self.view_time(channel).await,
+            other => other?,
+        };
+        Self::read_position(&r,channel)
+    }
+    fn read_position(r:&Value,channel:&str)->Result<Option<i64>> {
         if r["status"] != "OK" {
             return Err(Error::Protocol);
         }
-        Ok(r["last_viewed_at_times"][channel].as_i64())
+        // Older servers only returned status. An explicit but malformed
+        // timestamp must not be interpreted as a successful legacy response.
+        match r.get("last_viewed_at_times") {
+            None | Some(Value::Null) => Ok(None),
+            Some(times) => times[channel].as_i64().filter(|t| *t >= 0)
+                .map(Some).ok_or(Error::Protocol),
+        }
     }
     pub async fn latest_visible(&self, ch: &str, collapsed: bool) -> Result<Option<Post>> {
         let mut path = format!(

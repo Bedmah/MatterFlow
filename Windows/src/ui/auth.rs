@@ -480,11 +480,12 @@ if f.oauth&&site.public_oauth&&!s.isolated{
                 );
                 ui.add_space(8.);
                 let can = !f.address.trim().is_empty();
-                if f.address != before { f.system_only_for = None; f.certificate = None; }
-                let origin = matterflow::api::normalize(&f.address).ok().filter(|v|v.starts_with("https://"));
-                let mut checked = f.system_only_for != origin;
+                if f.address != before { s.error = None; }
+                let origin = f.trust_site(&before);
+                let mut checked = origin.is_none() || f.system_only_for != origin;
+                let initial = checked;
                 trust_option(ui,l,&mut checked,origin.is_some(),f.certificate);
-                f.system_only_for=origin.filter(|_|!checked);
+                if checked != initial { f.system_trust(origin, !checked); }
                 ui.add_space(5.);
                 let submit = primary(if s.error.is_some(){t("Повторить","Retry")}else{t("Подключить","Connect")});
                 next |= ui

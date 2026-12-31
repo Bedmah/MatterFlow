@@ -255,6 +255,7 @@ async fn fetch(
         lease.handle = Some(out.into_std().await);
         matterflow::files::mark_download(&path)?;
         result.push(Attachment {
+            selected: None,
             id: rand::random(),
             path,
             image: None,

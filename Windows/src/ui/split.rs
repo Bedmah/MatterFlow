@@ -200,7 +200,7 @@ impl App {
             }
             if let Some(p) = c.outbox.get(channel) {
                 height += match p.state {
-                    Delivery::Failed(_) | Delivery::Unknown => 130.,
+                    Delivery::Failed(_) | Delivery::Unknown | Delivery::Recovered(_) | Delivery::Cancelled => 130.,
                     Delivery::Uploading => 42.,
                     _ => 0.,
                 };

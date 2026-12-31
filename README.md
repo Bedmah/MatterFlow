@@ -7,7 +7,7 @@
 Личные чаты, каналы, обсуждения и папки на компьютере и телефоне. В Windows и macOS также доступен eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.6 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/MatterFlow-0.2.7-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.7/Assets/Badges/download-ru.svg" width="270" alt="Скачать для Windows · 0.2.7 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="Assets/Badges/download-ru-android.svg" width="270" alt="Скачать для Android · 0.0.5 Beta · Android 9+ · APK"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-ru-macos.svg" width="270" alt="Скачать для macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <br>
@@ -27,7 +27,7 @@
 Настройка доступна на экране входа в Mattermost. В Linux сначала проверяется системное хранилище. Устанавливать встроенный сертификат в систему не нужно.</p>
 <p><sub>Для использования на корпоративных устройствах выбирайте версию, согласованную с вашей организацией.</sub></p>
 
-<p><a href="#windows-026-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
+<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#установка">Установка</a> · <a href="CHANGELOG.md">Что нового</a> · <a href="Docs/README.en.md" lang="en">English</a></p>
 <p><a href="LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/%D0%9B%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Windows за все версии" title="Загрузки установочных пакетов Windows за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Android за все версии" title="Загрузки установочных пакетов Android за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -35,7 +35,7 @@
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Загрузки установочных пакетов Linux за все версии" title="Загрузки установочных пакетов Linux за все версии" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/linux.svg"></a></p>
 </div>
 
-## Windows 0.2.6 Beta
+## Windows 0.2.7 Beta
 
 ![MatterFlow в тёмной теме. Слева папки и список чатов, справа переписка в канале](Docs/Screenshots/Windows/chat.png)
 
@@ -87,7 +87,7 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 
 | Платформа | Выпуск | Исходники | Проверка |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
+| Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
 | Android 9+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5) | [Kotlin](Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SBOM.json) |
 | macOS 12+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.5) | [Rust](macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) |
 | Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
@@ -98,9 +98,9 @@ MatterFlow — независимая альтернатива Mattermost Deskto
 2. Откройте MatterFlow из меню «Пуск». Выберите сервис, укажите адрес сервера и войдите.
 3. Пройдите быструю настройку или пропустите её. К ней можно вернуться в разделе «Удобства». Для второго аккаунта откройте «Аккаунты и подключения».
 
-В версиях 0.2.2–0.2.5 нажмите кнопку справа вверху и выберите [«Обновить»](Docs/Windows/UPDATING.md). Если у вас 0.2.1 или более ранняя версия, закройте приложение через значок в трее и запустите установщик вручную.
+В версиях 0.2.2–0.2.6 нажмите кнопку справа вверху и выберите [«Обновить»](Docs/Windows/UPDATING.md). Если у вас 0.2.1 или более ранняя версия, закройте приложение через значок в трее и запустите установщик вручную.
 
-**При обновлении с 0.2.3–0.2.5** правила уведомлений сохраняются. Если вы пропустили 0.2.3, проверьте уведомления и звук. Локальные правила для всех аккаунтов однократно возвращаются к значениям по умолчанию. Настройки приватности и заглушение в Mattermost сохраняются.
+**При обновлении с 0.2.3–0.2.6** правила уведомлений сохраняются. Если вы пропустили 0.2.3, проверьте уведомления и звук. Локальные правила для всех аккаунтов однократно возвращаются к значениям по умолчанию. Настройки приватности и заглушение в Mattermost сохраняются.
 
 Клиент проверяет подпись манифеста обновления и SHA-256 файла. У приложения и установщика нет подписи Authenticode. При ручной установке сверьте SHA-256 с таблицей выше.
 
@@ -148,15 +148,15 @@ sudo dnf install ./matterflow-0.0.2-1.x86_64.rpm
 
 Пакеты Beta не подписаны. Сверьте SHA-256 по таблице выше. Fedora 33–35 требуется доступ к архивному зеркалу с обновлениями. Для Fedora 33 нужна Mesa 20.3.5 или новее.
 
-## Что нового в 0.2.6 Beta
+## Что нового в 0.2.7 Beta
 
-- **Два чата в одном окне.** Перетащите чат из списка в область переписки. Он останется открытым при переключении диалогов. Размер панелей можно менять.
-- **Предпросмотр без отметки о прочтении.** Удерживайте аватар или выберите «Предпросмотр» в меню чата. Доступны фотографии, видео и файлы.
-- **Контур.Толк.** Создавайте встречи прямо в чате или обсуждении, если на сервере подключён совместимый плагин.
-- **История и непрочитанные.** Исправлены пропуски сообщений и преждевременные отметки о прочтении при медленной загрузке и переподключении.
-- **eXpress и интерфейс.** Упростили добавление аккаунта, исправили счётчик после выхода, отображение эмодзи и меню сообщений. Добавили копирование ссылки на канал.
+- **Прочтение на разных устройствах.** После переподключения клиент сверяет с сервером отметки о прочтении чатов и обсуждений, включая ручную отметку «Непрочитано».
+- **Загрузка переписки.** На медленном соединении основной и закреплённый чаты дожидаются загрузки нужных сообщений, прежде чем отметить их прочитанными.
+- **Черновики и файлы.** Запоздалый ответ сервера больше не сбрасывает новую цитату или вложения. В узком окне файлы можно прокручивать колесом, а ошибки видны на карточках.
+- **Обсуждения и встречи.** Поиск учитывает изменения текста и имён участников. Кнопку встречи теперь проще узнать по значку Контур.Толка.
+- **Jira.** Исправили потерю связей с сотрудниками при неполном ответе сервера и повторный показ комментариев.
 
-<p align="center"><img src="Docs/Screenshots/Windows/preview-026.png" width="720" alt="Предпросмотр чата с фотографией и PDF без отметки о прочтении"></p>
+<p align="center"><img src="Docs/Screenshots/Windows/meeting-027.png" width="900" alt="Встречи Контур.Толка в канале и обсуждении рядом"></p>
 
 [Как создать встречу в Толке](Docs/Windows/KTALK.md) · [Быстрая настройка](Docs/Windows/QUICK_SETUP.md) · [Настройки уведомлений](Docs/Screenshots/Windows/notifications.png) · [Обсуждения](Docs/Screenshots/Windows/discussions.png) · [Как считаются непрочитанные](Docs/Windows/NOTIFICATIONS.md)
 

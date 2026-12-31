@@ -129,13 +129,8 @@ pub(super) fn mark(ui: &Ui, at: Pos2, name: &str, size: f32, color: Color32) {
         return;
     }
     if name == "ktalk" {
-        let id = Id::new("ktalk-brand");
-        let texture = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
-            let rgba = include_bytes!(concat!(env!("OUT_DIR"), "/ktalk.rgba"));
-            let t = ui.ctx().load_texture("ktalk-brand", ColorImage::from_rgba_premultiplied([96, 96], rgba), TextureOptions::LINEAR);
-            ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
-            t
-        });
+        // https://app.ktalk.ru/manifest.json — original app icon, bundled offline.
+        let Some(texture) = img(ui.ctx(), "ktalk-brand", include_bytes!("../../assets/ktalk.png")) else { return };
         let side = if size == 18. { 21. } else { size };
         ui.painter().image(texture.id(), pixel_square(ui, at, side), Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
         return;

@@ -301,8 +301,10 @@ impl App {
                 surface_color()
             };
             let open = if compact {
-                let (bounds, b) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 48.), Sense::click());
+                // Retain a clickable root but yield its second line before hiding replies.
+                let one_line = room < 110.;
+                let (bounds, b) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), if one_line { 28. } else { 48. }), Sense::click());
                 let r = bounds.shrink2(vec2(8., 1.));
                 ui.painter().rect_filled(
                     r,
@@ -344,14 +346,11 @@ impl App {
                     16.,
                     dim_color(),
                 );
-                let preview = post_snippet(s, p, l, self.dock.cfg.link_cards);
-                nav::preview_line(ui,&mut self.media,c,
-                    at + vec2(0., 19.),
-                    &preview,
-                    font(14.),
-                    txt_color(),
-                    r.width() - 48.,
-                );
+                if !one_line {
+                    let preview = post_snippet(s, p, l, self.dock.cfg.link_cards);
+                    nav::preview_line(ui, &mut self.media, c, at + vec2(0., 19.),
+                        &preview, font(14.), txt_color(), r.width() - 48.);
+                }
                 Popup::context_menu(&b)
                     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
@@ -1082,24 +1081,90 @@ impl App {
     }
 }
 
-fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
+fn refresh_thread_hits(
+    state: &mut crate::controller::ThreadUi,
+    posts: &[Post],
+    users: &std::collections::HashMap<String, User>,
+) {
     use std::hash::{Hash, Hasher};
+    let text = state.query.trim();
+    let author = state.author.trim().trim_start_matches('@');
+    let mut hash = egui::ahash::AHasher::default();
+    text.hash(&mut hash);
+    author.hash(&mut hash);
+
+    // Replacements may keep both the profile count and the edit timestamp.
+    // Hash only active inputs and visit each participant's profile once.
+    let mut participants = egui::ahash::HashMap::<&str, bool>::default();
+    if !text.is_empty() || !author.is_empty() {
+        for p in posts.iter().filter(|p| p.delete_at == 0) {
+            p.id.hash(&mut hash);
+            if !text.is_empty() {
+                p.message.hash(&mut hash);
+            }
+            if !author.is_empty() {
+                p.user_id.hash(&mut hash);
+                if participants.insert(&p.user_id, false).is_none() {
+                    let profile = users.get(&p.user_id);
+                    profile.is_some().hash(&mut hash);
+                    if let Some(user) = profile {
+                        user.hash_search_name(&mut hash);
+                    }
+                }
+            }
+        }
+    }
+    let signature = hash.finish();
+    if state.signature == signature {
+        return;
+    }
+    state.signature = signature;
+    let q = text.to_lowercase();
+    let who = author.to_lowercase();
+    for (&id, matched) in &mut participants {
+        *matched = users.get(id).is_some_and(|user| {
+            user.matches_local(&who)
+                || format!(
+                    "{} {} {} {} {}",
+                    user.title(), user.username, user.first_name, user.last_name, user.nickname
+                )
+                .to_lowercase()
+                .contains(&who)
+        });
+    }
+    state.hits.clear();
+    if !q.is_empty() || !who.is_empty() {
+        state.hits.extend(posts.iter().filter(|p| {
+            p.delete_at == 0
+                && (who.is_empty() || participants.get(p.user_id.as_str()) == Some(&true))
+                && (q.is_empty() || p.message.to_lowercase().contains(&q))
+        }).map(|p| p.id.clone()));
+    }
+    if !state.selected.as_ref().is_some_and(|v| state.hits.contains(v)) {
+        state.selected = state.hits.last().cloned();
+        state.jump = state.selected.clone();
+    }
+}
+
+fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
     let t = |a, b| l.t(a, b);
     let loading = s.running("panel");
     let mut more = false;
     let c = &mut s.chat;
     let u = &mut c.thread_ui;
+    let compact = ui.available_height() < 235.;
+    let edit_margin = Margin::symmetric(7, if compact { 4 } else { 7 });
     Frame::NONE
-        .inner_margin(Margin::symmetric(10, 4))
+        .inner_margin(Margin::symmetric(10, if compact { 1 } else { 4 }))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(4., 4.);
+            ui.spacing_mut().item_spacing = vec2(4., if compact { 2. } else { 4. });
             ui.horizontal(|ui| {
                 let width = ui.available_width();
                 let edit = ui.add(
                     TextEdit::singleline(&mut u.query)
                         .desired_width(width * 0.52 - 12.)
-                        .margin(7)
+                        .margin(edit_margin)
                         .hint_text(t("Текст", "Text")),
                 );
                 if std::mem::take(&mut u.focus) {
@@ -1108,59 +1173,19 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                 ui.add(
                     TextEdit::singleline(&mut u.author)
                         .desired_width((width * 0.48 - 28.).max(60.))
-                        .margin(7)
+                        .margin(edit_margin)
                         .hint_text(t("Участник", "Participant")),
                 );
             });
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            u.query.hash(&mut hash);
-            u.author.hash(&mut hash);
-            c.users.len().hash(&mut hash);
-            for p in &c.results {
-                p.id.hash(&mut hash);
-                p.update_at.hash(&mut hash)
-            }
-            if u.signature != hash.finish() {
-                u.signature = hash.finish();
-                let q = u.query.trim().to_lowercase();
-                let who = u.author.trim().trim_start_matches('@').to_lowercase();
-                u.hits = c
-                    .results
-                    .iter()
-                    .filter(|p| {
-                        (!q.is_empty() || !who.is_empty())
-                            && p.message.to_lowercase().contains(&q)
-                            && (who.is_empty()
-                                || c.users.get(&p.user_id).is_some_and(|a| {
-                                    a.matches_local(&who)
-                                        || format!(
-                                            "{} {} {} {} {}",
-                                            a.title(),
-                                            a.username,
-                                            a.first_name,
-                                            a.last_name,
-                                            a.nickname
-                                        )
-                                        .to_lowercase()
-                                        .contains(&who)
-                                }))
-                    })
-                    .map(|p| p.id.clone())
-                    .collect();
-                if !u.selected.as_ref().is_some_and(|v| u.hits.contains(v)) {
-                    u.selected = u.hits.last().cloned();
-                    u.jump = u.selected.clone();
-                }
-            }
-            if !loading && u.failed {
+            refresh_thread_hits(u, &c.results, &c.users);
+            let no_hits = !loading && u.hits.is_empty()
+                && (!u.query.trim().is_empty() || !u.author.trim().is_empty());
+            if !compact && !loading && u.failed {
                 ui.colored_label(
                     bad_color(),
                     t("Не удалось загрузить страницу", "Page loading failed"),
                 );
-            } else if !loading
-                && u.hits.is_empty()
-                && (!u.query.trim().is_empty() || !u.author.trim().is_empty())
-            {
+            } else if !compact && no_hits {
                 ui.label(small(if c.extra.more_thread || u.limited {
                     t(
                         "В загруженных сообщениях совпадений нет",
@@ -1184,6 +1209,20 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                         u.jump = u.selected.clone();
                     }
                 }
+                // Use the navigation row for errors and empty results so that
+                // a failed search cannot push the last visible reply off screen.
+                let short_status = compact && !loading && (u.failed || no_hits);
+                if short_status {
+                    if u.failed {
+                        ui.colored_label(bad_color(), t("Сбой загрузки", "Load failed"));
+                    } else {
+                        ui.label(small(if c.extra.more_thread || u.limited {
+                            t("Пока не найдено", "No matches yet")
+                        } else {
+                            t("Совпадений нет", "No matches")
+                        }));
+                    }
+                }
                 if loading {
                     ui.spinner();
                 } else if c.extra.more_thread {
@@ -1197,12 +1236,12 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
                             .data_mut(|d| d.insert_temp(Id::new("qa_more_thread"), b.rect));
                     }
                     more = b.clicked();
-                } else if u.limited {
+                } else if !short_status && u.limited {
                     ui.label(small(t(
                         "Достигнут предел истории",
                         "History limit reached",
                     )));
-                } else {
+                } else if !short_status {
                     ui.label(small(t("Вся ветка", "All replies")));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1215,5 +1254,56 @@ fn thread_search(ui: &mut Ui, s: &mut Controller, l: Lang) {
         });
     if more {
         s.thread_page(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_search_tracks_profile_and_directory_changes_without_retyping() {
+        let mut state = crate::controller::ThreadUi::default();
+        state.author = "Примерова".into();
+        let posts = [Post { id: "p".into(), user_id: "u".into(), ..Default::default() }];
+        let mut users = std::collections::HashMap::from([("u".to_owned(), User::default())]);
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert!(state.hits.is_empty());
+        users.get_mut("u").unwrap().last_name = "Примерова".into();
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert_eq!(state.hits, ["p"]);
+        users.get_mut("u").unwrap().last_name.clear();
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert!(state.hits.is_empty());
+        let mut name = matterflow::directory::Identity::default();
+        name.label = "Примерова".into();
+        users.get_mut("u").unwrap().local = Some(name.into());
+        with_name_rules((1,false,true), NameRules::default(), || {
+            refresh_thread_hits(&mut state, &posts, &users);
+            assert_eq!(state.hits, ["p"]);
+        });
+        with_name_rules((3,false,true), NameRules::default(), || {
+            refresh_thread_hits(&mut state, &posts, &users);
+            assert!(state.hits.is_empty());
+        });
+    }
+
+    #[test]
+    fn thread_search_tracks_edits_at_same_timestamp_and_removal() {
+        let mut state = crate::controller::ThreadUi::default();
+        state.query = "фраза".into();
+        let mut posts = [Post { id: "p".into(), update_at: 20, ..Default::default() }];
+        let users = Default::default();
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert!(state.hits.is_empty());
+        posts[0].message = "Фраза".into();
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert_eq!(state.hits, ["p"]);
+        assert_eq!(state.jump.take().as_deref(), Some("p"));
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert!(state.jump.is_none());
+        posts[0].delete_at = 21;
+        refresh_thread_hits(&mut state, &posts, &users);
+        assert!(state.hits.is_empty() && state.selected.is_none());
     }
 }

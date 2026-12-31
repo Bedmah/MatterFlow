@@ -28,7 +28,9 @@ pub enum Event {
     DeletedAt(crate::removals::Position),
     Removed(String),
     Reload,
+    ThreadCursors(String),
     Viewed(String),
+    ExplicitUnread(String, i64, i64),
     Categories,
     Dialog(Value),
     Reaction(Reaction, bool),
@@ -44,6 +46,8 @@ pub enum Event {
     Work(bool),
     Mention(String),
     Revoked,
+    Permissions,
+    TeamRemoved(String),
 }
 fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
     let data = &v["data"];
@@ -117,15 +121,17 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         }
         "channel_deleted" => Event::Removed(ch()),
         "user_removed" if data["user_id"] == me || dest["user_id"] == me => Event::Removed(ch()),
-        "leave_team" if data["user_id"] == me => Event::Revoked,
+        "leave_team" if data["user_id"] == me => Event::TeamRemoved(
+            data["team_id"].as_str().or_else(||dest["team_id"].as_str()).unwrap_or_default().into()),
+        "delete_team" => Event::TeamRemoved(
+            data["team_id"].as_str().or_else(||dest["team_id"].as_str()).unwrap_or_default().into()),
         "permission_policy_updated"
         | "team_access_control_updated"
-        | "channel_access_control_updated"
-        | "delete_team" => Event::Revoked,
+        | "channel_access_control_updated" => Event::Revoked,
         "user_role_updated" | "memberrole_updated"
             if data["user_id"] == me || dest["user_id"] == me =>
         {
-            Event::Revoked
+            Event::Permissions
         }
         // A second client may create a channel without a separate user_added event.
         // Re-read memberships through the existing coalesced refresh, never grant
@@ -189,8 +195,31 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
         | "sidebar_category_created"
         | "sidebar_category_deleted"
         | "sidebar_category_order_updated" => Event::Categories,
+        // Server 12 sends the batched event even for a single /view.
+        // Timestamps are hints, never proof that every newer post was read.
+        "multiple_channels_viewed" => {
+            if dest["user_id"].as_str().is_some_and(|id| !id.is_empty() && id != me) {
+                return Ok(None);
+            }
+            let Some(times) = data["channel_times"].as_object().filter(|v| !v.is_empty()) else {
+                return Ok(None);
+            };
+            let id = if times.len() == 1 { times.keys().next().cloned() } else { None };
+            Event::Viewed(id.unwrap_or_default())
+        }
         "channel_viewed" => Event::Viewed(ch()),
-        "post_unread" | "channel_member_updated" => Event::Reload,
+        "post_unread" => {
+            if dest["user_id"].as_str().is_some_and(|id| !id.is_empty() && id != me) {
+                return Ok(None);
+            }
+            let room = ch();
+            match (data["last_viewed_at"].as_i64(), data["msg_count"].as_i64()) {
+                (Some(at), Some(count)) if !room.is_empty() && at >= 0 && count >= 0 =>
+                    Event::ExplicitUnread(room, at, count),
+                _ => Event::Reload,
+            }
+        }
+        "channel_member_updated" => Event::Reload,
         "draft_created" | "draft_updated" | "draft_deleted" => Event::Work(false),
         "scheduled_post_created" | "scheduled_post_updated" | "scheduled_post_deleted" => {
             Event::Work(true)
@@ -199,7 +228,11 @@ fn parse(v: &Value, me: &str) -> Result<Option<Event>> {
             (Some(id), Some(on)) if !id.is_empty() => Event::ThreadFollow(id.into(), on),
             _ => Event::Threads,
         },
-        "thread_updated" | "thread_read_changed" => Event::Threads,
+        "thread_read_changed" => {
+            if dest["user_id"].as_str().is_some_and(|u|!u.is_empty() && u!=me) {return Ok(None)}
+            Event::ThreadCursors(dest["team_id"].as_str().unwrap_or_default().into())
+        }
+        "thread_updated" => Event::Threads,
         _ => return Ok(None),
     };
     Ok(Some(result))
@@ -422,6 +455,21 @@ mod tests {
         assert!(parse(&v,"me").unwrap().is_none());
         v["data"]["meeting_url"]="https://talk.example/room".into();
         assert!(matches!(parse(&v,"me").unwrap(),Some(Event::Meeting(c,r,url)) if c=="channel" && r=="root" && url=="https://talk.example/room"));
+    }
+    #[test]
+    fn read27_explicit_unread_is_scoped_to_the_recipient() {
+        let v = serde_json::json!({"event":"post_unread","broadcast":{"user_id":"me","channel_id":"room"},
+            "data":{"msg_count":11,"last_viewed_at":110,"msg_count_root":8}});
+        assert!(matches!(parse(&v,"me").unwrap(), Some(Event::ExplicitUnread(room,110,11)) if room=="room"));
+        assert!(parse(&v,"other").unwrap().is_none());
+    }
+    #[test]
+    fn read27_batch_event_is_a_scoped_invalidation() {
+        let mut v=serde_json::json!({"event":"multiple_channels_viewed","broadcast":{"user_id":"me"},"data":{"channel_times":{"room":20}}});
+        assert!(matches!(parse(&v,"me").unwrap(),Some(Event::Viewed(id)) if id=="room"));
+        v["data"]["channel_times"]["other"]=42.into();
+        assert!(matches!(parse(&v,"me").unwrap(),Some(Event::Viewed(id)) if id.is_empty()));
+        assert!(parse(&v,"different").unwrap().is_none());
     }
     #[test]
     fn live23_channel_viewed_is_not_mark_unread(){

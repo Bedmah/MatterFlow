@@ -30,7 +30,7 @@ pub struct User {
 // The UI and desktop alerts share the same per-UI-thread display policy.
 // No replacement ever enters a server payload, mention or account identifier.
 type NamePolicy = (u8,bool,bool);
-#[derive(Clone,Copy,PartialEq,serde::Serialize,serde::Deserialize)]
+#[derive(Clone,Copy,PartialEq,Hash,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
 pub struct NameRules {
     pub order: [u8;3], // Directory, local transliteration, server
@@ -113,6 +113,18 @@ impl User {
         self.full_name()
     }
     pub fn contactable(&self)->bool{!self.id.is_empty()&&!self.username.is_empty()&&self.delete_at==0&&!self.is_bot}
+    /// Inputs of title(), matches_local() and the participant filter.
+    /// Include the directory index even when its visible label hasn't changed.
+    pub fn hash_search_name(&self, hash: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        NAMES.get().hash(hash);
+        self.username.hash(hash);
+        self.first_name.hash(hash);
+        self.last_name.hash(hash);
+        self.nickname.hash(hash);
+        self.is_bot.hash(hash);
+        self.local.hash(hash);
+    }
     pub fn matches_local(&self, lower: &str) -> bool {
         let ((mode,local,full),rules)=NAMES.get();
         let allowed=full&&mode!=3;
@@ -217,8 +229,10 @@ impl Channel {
 pub fn short(id: &str) -> String {
     id.chars().take(7).collect()
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct Membership {
+    #[serde(default)]
+    pub user_id: String,
     #[serde(default)]
     pub scheme_admin:bool,
     #[serde(default)]
@@ -234,6 +248,13 @@ pub struct Membership {
     pub notify_props: serde_json::Value,
     #[serde(default)]
     pub msg_count_root: i64,
+}
+impl Membership {
+    pub fn valid_for(&self, user: &str) -> bool {
+        !self.channel_id.is_empty() && (self.user_id.is_empty() || self.user_id == user)
+            && self.last_viewed_at >= 0 && self.msg_count >= 0 && self.msg_count_root >= 0
+            && self.mention_count >= 0 && self.mention_count_root.is_none_or(|n| n >= 0)
+    }
 }
 #[derive(Deserialize, Clone, Default)]
 pub struct Post {

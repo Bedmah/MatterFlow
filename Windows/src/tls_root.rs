@@ -100,7 +100,7 @@ impl ScopedVerifier {
         if url.scheme() != "https" {
             return Err(Error::Address);
         }
-        let host = ServerName::try_from(url.host_str().ok_or(Error::Address)?.to_owned())
+        let host = ServerName::try_from(url.host_str().ok_or(Error::Address)?.trim_start_matches('[').trim_end_matches(']').to_owned())
             .map_err(|_| Error::Address)?;
         let mut roots = RootCertStore::empty();
         roots.add(root.into()).map_err(|_| Error::Address)?;

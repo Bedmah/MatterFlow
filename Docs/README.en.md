@@ -7,7 +7,7 @@
 Chat, follow threads and organize your conversations in folders. Windows and macOS also support eXpress.</p>
 
 <p>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/MatterFlow-0.2.6-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.6/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.6 Beta · x64 · EXE"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/MatterFlow-0.2.7-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.7/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.7 Beta · x64 · EXE"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <br>
@@ -27,7 +27,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 You can configure it on the Mattermost sign-in screen. Linux checks the system trust store first. No system-wide installation is needed.</p>
 <p><sub>For corporate devices, choose the version approved by your organization.</sub></p>
 
-<p><a href="#windows-026-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
+<p><a href="#windows-027-beta">Windows</a> · <a href="#android-005-beta">Android</a> · <a href="#macos-005-beta">macOS</a> · <a href="#linux-002-beta">Linux</a> · <a href="#installation">Installation</a> · <a href="../CHANGELOG.md">Changelog (RU)</a> · <a href="../README.md" lang="ru">Русский</a></p>
 <p><a href="../LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/License-MIT-187a68"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Windows across all releases" title="Package downloads for Windows across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/windows.svg"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Android across all releases" title="Package downloads for Android across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/android.svg"></a>
@@ -35,7 +35,7 @@ You can configure it on the Mattermost sign-in screen. Linux checks the system t
 <a href="https://github.com/Bedmah/MatterFlow/releases"><img alt="Package downloads for Linux across all releases" title="Package downloads for Linux across all releases" src="https://raw.githubusercontent.com/Bedmah/MatterFlow/download-badges/linux.svg"></a></p>
 </div>
 
-## Windows 0.2.6 Beta
+## Windows 0.2.7 Beta
 
 ![MatterFlow in dark mode with folders, chat list and a sample channel](Screenshots/Windows/chat.png)
 
@@ -87,7 +87,7 @@ Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0
 
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
-| Windows x64 | [0.2.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.6) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.6/SBOM.json) |
+| Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
 | Android 9+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SBOM.json) |
 | macOS 12+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.5) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) |
 | Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
@@ -98,9 +98,9 @@ Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0
 2. Open MatterFlow from the Start menu, choose a service, enter your server address and sign in.
 3. Complete or skip quick setup. Reopen it from Convenience or add another account under Accounts and connections.
 
-On 0.2.2–0.2.5, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
+On 0.2.2–0.2.6, select **Update** in the top-right [update menu](Windows/UPDATING.md). On 0.2.1 or earlier, exit from the system tray and run the installer manually.
 
-**Upgrading from 0.2.3–0.2.5** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
+**Upgrading from 0.2.3–0.2.6** keeps your notification rules. If you skipped 0.2.3, review your notifications and sounds. Local alert rules reset once across all accounts. Privacy and Mattermost mute settings are preserved.
 
 The updater verifies the signed manifest and the SHA-256 digest. The application and installer have no Authenticode signature. For manual installs, check the SHA-256 digest using the table above.
 
@@ -139,15 +139,15 @@ For updates, download the new package and change the filename in the command. If
 
 These beta packages are unsigned. Check the SHA-256 sums in the table above. Fedora 33–35 require an archive mirror with updates. Fedora 33 needs Mesa 20.3.5 or later.
 
-## What’s new in 0.2.6 Beta
+## What’s new in 0.2.7 Beta
 
-- **Two chats in one window.** Drag a chat from the list onto the conversation area. It stays open as you switch chats. Drag the divider to resize the panes.
-- **Preview without marking as read.** Hold the avatar or choose Preview from the chat menu to see messages, photos, videos and files.
-- **Kontur Talk.** Start a meeting from a chat or thread on servers with a compatible plugin.
-- **History and unread messages.** Fixed gaps and premature read receipts when loading messages over slow connections or reconnecting.
-- **eXpress and chat controls.** Adding an account is simpler. Fixed stale badges after sign-out, emoji display and message menus. You can now copy channel links.
+- **Read status across devices.** After reconnecting, MatterFlow checks chat and thread read status with the server, including conversations you manually marked as unread.
+- **Chat loading.** On slow connections, the main and pinned chats wait for the relevant messages to load before marking them as read.
+- **Drafts and files.** Late server responses no longer clear a new quote or attachments. In narrow windows, scroll through files with the mouse wheel and see errors directly on the file cards.
+- **Threads and meetings.** Search results reflect changes to messages and participant names. Look for the Kontur Talk icon to start a meeting.
+- **Jira.** Fixed lost links to users after partial server responses and duplicate comments.
 
-<p align="center"><img src="Screenshots/Windows/preview-026.png" width="720" alt="Previewing a chat with a photo and a PDF without marking it as read"></p>
+<p align="center"><img src="Screenshots/Windows/meeting-027.png" width="900" alt="Kontur Talk meetings in a channel and a thread side by side"></p>
 
 [Kontur Talk guide (RU)](Windows/KTALK.md) · [Quick setup guide (RU)](Windows/QUICK_SETUP.md) · [Notification settings](Screenshots/Windows/notifications.png) · [Threads](Screenshots/Windows/discussions.png) · [Badge rules in Russian](Windows/NOTIFICATIONS.md)
 

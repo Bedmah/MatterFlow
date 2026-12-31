@@ -16,6 +16,32 @@ fn key(s: &str) -> Result<&str> {
         Ok(s)
     }
 }
+// A missing map entry must not silently disappear between valid IDs.
+// Keep pagination cursors and read positions at the last coherent page.
+fn checked_history(page: PostList) -> Result<PostList> {
+    // Repeated order entries still refer to one object. Keep the raw
+    // pagination boundary, PostList::ordered removes each ID just once.
+    if page.posts.iter().any(|(id, post)| id.is_empty() || &post.id != id)
+        || page.order.iter().any(|id| !page.posts.contains_key(id))
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(page)
+}
+#[test]
+fn history27_rejects_missing_or_mismatched_page_entries() {
+    let mut list = PostList { order: vec!["a".into()], posts: Default::default(), prev_post_id: None, has_next: None };
+    assert!(matches!(checked_history(list), Err(Error::Protocol)));
+    list = PostList { order: vec!["a".into()], posts: Default::default(), prev_post_id: None, has_next: None };
+    list.posts.insert("a".into(), Post { id:"b".into(), ..Default::default() });
+    assert!(matches!(checked_history(list), Err(Error::Protocol)));
+    let mut list = PostList { order: vec!["a".into()], posts: Default::default(), prev_post_id: None, has_next: None };
+    list.posts.insert("a".into(), Post { id:"a".into(), ..Default::default() });
+    list.posts.insert("root".into(), Post { id:"root".into(), ..Default::default() });
+    let mut list = checked_history(list).unwrap();
+    list.order.push("a".into());
+    assert_eq!(checked_history(list).unwrap().ordered().len(), 1);
+}
 struct PartialFile(Option<PathBuf>);
 impl Drop for PartialFile {
     fn drop(&mut self) {
@@ -222,7 +248,7 @@ impl Api {
             .max_by_key(|p|p.create_at).ok_or(Error::Missing)?;
         let m:Membership=self.post(&format!("users/{}/posts/{}/set_unread",id(user)?,id(&tail.id)?),
             json!({"collapsed_threads_supported":crt})).await?;
-        if m.channel_id!=ch{return Err(Error::Protocol)}
+        if m.channel_id!=ch || !m.valid_for(user) {return Err(Error::Protocol)}
         Ok(m)
     }
     pub async fn participants(&self, ch: &str, page: usize) -> Result<Vec<User>> {
@@ -458,6 +484,8 @@ impl Api {
     pub async fn unread_topics(&self, team: &str) -> Result<Vec<Thread>> {
         let mut list = vec![];
         let mut before = String::new();
+        let mut expected = None;
+        let mut seen=std::collections::HashSet::new();
         loop {
             let mut path = format!(
                 "users/me/teams/{}/threads?per_page=100&unread=true",
@@ -466,13 +494,20 @@ impl Api {
             if !before.is_empty() {
                 path.push_str(&format!("&before={}", id(&before)?));
             }
-            let page: Threads = self.get(&path).await?;
-            let posts = page.threads.unwrap_or_default();
+            let raw:Value=self.get(&path).await?;
+            let total=raw["total_unread_threads"].as_u64().ok_or(Error::Protocol)?;
+            if total>10000 || expected.replace(total).is_some_and(|prev|prev!=total) {return Err(Error::Protocol)}
+            let page: Threads=serde_json::from_value(raw).map_err(|_|Error::Protocol)?;
+            let posts=match page.threads {
+                Some(threads) => threads,
+                None if total == 0 => Vec::new(),
+                None => return Err(Error::Protocol),
+            };
             let len = posts.len();
-            let Some(last) = posts.last() else { break };
-            if last.id == before {
-                break;
+            if len>100 || posts.iter().any(|t| t.id.is_empty() || !seen.insert(t.id.clone()) || t.unread_replies<0 || t.unread_mentions<0) {
+                return Err(Error::Protocol);
             }
+            let Some(last) = posts.last() else { break };
             before = last.id.clone();
             for mut v in posts {
                 if v.unread_mentions > 0 || v.unread_replies > 0 {
@@ -486,13 +521,10 @@ impl Api {
                     list.push(v);
                 }
             }
-            if len < 100
-                || list.len() >= page.total_unread_threads.max(0) as usize
-                || list.len() > 10000
-            {
-                break;
-            }
+            if len<100 || list.len()>=total as usize {break}
+            if seen.len()>=10000 {return Err(Error::Protocol)}
         }
+        if expected!=Some(list.len() as u64) {return Err(Error::Protocol)}
         Ok(list)
     }
     pub async fn read_thread(&self, team: &str, root: &str, at: i64) -> Result<()> {
@@ -509,7 +541,7 @@ impl Api {
         if let Some((before, ts)) = cursor {
             path.push_str(&format!("&fromPost={}&fromCreateAt={ts}", id(before)?))
         }
-        let result: PostList = self.get(&path).await?;
+        let result = checked_history(self.get(&path).await?)?;
         let mut posts: Vec<_> = result
             .posts
             .into_values()
@@ -604,7 +636,7 @@ impl Api {
     }
     pub async fn unread_window(&self,ch:&str,crt:bool,edge:i64)->Result<WindowPage>{
         let path=format!("users/me/channels/{}/posts/unread?limit_before=30&limit_after=60&collapsedThreads={crt}&collapsedThreadsExtended={crt}",id(ch)?);
-        let list:PostList=self.get(&path).await?;
+        let list = checked_history(self.get(&path).await?)?;
         let mut posts:Vec<_>=list.ordered().into_iter().filter(|p|p.channel_id==ch && (!crt||p.root_id.is_empty())).collect();
         posts.sort_by_key(|p|p.create_at);
         if !posts.iter().any(|p|p.create_at>edge && p.delete_at==0){return Err(Error::Missing)}
@@ -613,7 +645,7 @@ impl Api {
     pub async fn thread_since(&self,root:&str,ts:i64,cursor:Option<&str>)->Result<Vec<Post>>{
         let mut path=format!("posts/{}/thread?perPage=60&direction=down&fromCreateAt={ts}&collapsedThreads=true",id(root)?);
         if let Some(pid)=cursor{path.push_str("&fromPost=");path.push_str(id(pid)?);}
-        let result:PostList=self.get(&path).await?;
+        let result = checked_history(self.get(&path).await?)?;
         let mut posts:Vec<_>=result.posts.into_values().filter(|p|p.id==root||p.root_id==root).collect();
         posts.sort_by_key(|p|p.create_at);
         Ok(posts)
@@ -636,7 +668,7 @@ impl Api {
                 path.push_str(if forward { "&after=" } else { "&before=" });
                 path.push_str(id(p)?);
             }
-            let list: PostList = self.get(&path).await?;
+            let list = checked_history(self.get(&path).await?)?;
             // The server cursor points to the neighbour, but "before" is exclusive.
             // Use the oldest returned ID, otherwise a post is skipped. Older
             // servers omit prev_post_id, so fall back to the raw page length.
@@ -727,6 +759,15 @@ impl Api {
         path: &Path,
         progress: impl Fn(u64, u64) + Send + Sync + 'static,
     ) -> Result<String> {
+        self.upload_selected(ch, path, None, progress).await
+    }
+    pub async fn upload_selected(
+        &self,
+        ch: &str,
+        path: &Path,
+        selected: Option<&crate::files::Selection>,
+        progress: impl Fn(u64, u64) + Send + Sync + 'static,
+    ) -> Result<String> {
         local(path)?;
         let name = path
             .file_name()
@@ -736,10 +777,11 @@ impl Api {
         let meta = tokio::fs::symlink_metadata(path)
             .await
             .map_err(|_| Error::LocalFile)?;
-        let size = meta.len();
-        if !meta.is_file() || size == 0 {
-            return Err(Error::LocalFile);
+        let stamp = crate::files::Stamp::read(&meta)?;
+        if let Some(selected) = selected && selected.stamp().await? != stamp {
+            return Err(Error::FileChanged);
         }
+        let size = stamp.size;
         let cfg = self.config().await?;
         if cfg["EnableFileAttachments"] == "false" || cfg["EnableFileAttachments"] == false {
             return Err(Error::Forbidden);
@@ -752,9 +794,21 @@ impl Api {
         {
             return Err(Error::TooLarge);
         }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|_| Error::LocalFile)?;
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            // Do not follow a reparse point substituted while waiting for
+            // config. Relay files have a writer lease that already denies
+            // other writers. For user-selected files deny writes ourselves.
+            options.custom_flags(0x0020_0000);
+            if selected.is_some() { options.share_mode(1 | 4); }
+        }
+        let file = options.open(path).await.map_err(|_| Error::LocalFile)?;
+        let actual = file.metadata().await.map_err(|_| Error::LocalFile)?;
+        if crate::files::Stamp::read(&actual)? != stamp {
+            return Err(Error::FileChanged);
+        }
         let mut sent = 0;
         let reader = ReaderStream::with_capacity(file.take(size), 64 * 1024).inspect_ok(move |b| {
             sent += b.len() as u64;
@@ -945,6 +999,9 @@ impl Api {
         let saved: WorkingPost = decode(self.request(req.json(post)).await?).await?;
         if saved.channel_id != post.channel_id
             || saved.root_id != post.root_id
+            || saved.file_ids.as_deref().unwrap_or_default()
+                != post.file_ids.as_deref().unwrap_or_default()
+            || saved.fields.get("user_id").is_some_and(|who| Some(who) != post.fields.get("user_id"))
             || scheduled && (id(&saved.id).is_err() || !post.id.is_empty() && post.id != saved.id)
         {
             return Err(Error::Protocol);

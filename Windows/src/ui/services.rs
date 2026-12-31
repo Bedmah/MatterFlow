@@ -1114,6 +1114,12 @@ fn window_title(page: Page) -> String {
         "Mattermost  ·  MatterFlow".into()
     }
 }
+fn express_badge(unread: Option<u32>, active: bool) -> Option<String> {
+    match unread {
+        Some(n) if n > 0 => amount(n as i64),
+        _ => active.then(|| "•".to_string()),
+    }
+}
 fn amount(n: i64) -> Option<String> {
     (n > 0).then(|| {
         if n > 999 {
@@ -1211,10 +1217,7 @@ impl App {
                                     let w = d.webs.get(&p);
                                     let native = d.controller(s, p);
                                     let count = if let Some(w) = w {
-                                        match w.unread {
-                                            Some(v) => amount(v as i64),
-                                            None => w.activity.then(|| "•".to_string()),
-                                        }
+                                        express_badge(w.unread, w.activity)
                                     } else {
                                         native.and_then(|s| amount(Services::count(s)))
                                     };
@@ -2473,6 +2476,14 @@ ui.collapsing(t("Выход и данные","Sign out and data"),|ui|{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn express27_activity_survives_a_zero_dom_counter() {
+        for n in [None, Some(0)] {
+            assert_eq!(express_badge(n, true).as_deref(), Some("•"));
+            assert_eq!(express_badge(n, false), None);
+        }
+        assert_eq!(express_badge(Some(3), true).as_deref(), Some("3"));
+    }
     #[test]
     fn native_relaunch_retains_geometry_order_and_scoped_reactions() {
         let normalize = matterflow::api::normalize;

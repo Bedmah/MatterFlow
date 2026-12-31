@@ -55,9 +55,19 @@ impl Transfer {
         }
     }
 }
+// Draft snapshots intentionally exclude attachment bytes. A temporary
+// session (or a locked snapshot) cannot retain text either.
+fn work_at_risk(s: &Controller) -> bool {
+    let c = &s.chat;
+    c.attached.values().any(|files| !files.is_empty())
+        || c.outbox.values().any(|p| p.file.as_ref().is_some_and(|files| !files.is_empty()))
+        || c.desk.dialog.as_ref().is_some_and(|d| d.post.message != d.original)
+        || ((!s.saved_ok || s.isolated || c.draft_storage_blocked() || s.error == Some(Error::DraftStorage))
+            && (!c.outbox.is_empty() || c.drafts.entries().next().is_some() || !c.drafts.1.is_empty()))
+}
 fn busy(s: &Controller) -> bool {
     s.form.busy
-        || !s.chat.outbox.is_empty()
+        || s.delivery_busy()
         || s.transfer.busy_update()
         || s.relay.busy_update()
         || [
@@ -78,6 +88,8 @@ fn busy(s: &Controller) -> bool {
 pub(crate) struct Manager {
     transfer: Transfer,
     blocked: bool,
+    work_warning: bool,
+    accept_loss: bool,
     restart: bool,
     installing: Option<std::process::Child>,
     auto_attempt: Option<String>,
@@ -124,6 +136,8 @@ impl Manager {
             opts,
             transfer: Transfer::Idle,
             blocked: false,
+            work_warning: false,
+            accept_loss: false,
             restart: false,
             installing: None,
             auto_attempt: None,
@@ -444,8 +458,14 @@ impl Manager {
         }
         self.blocked = matches!(self.transfer, Transfer::Ready(_))
             && (busy(s) || d.natives.values().any(|n| busy(&n.state)));
+        self.work_warning = matches!(self.transfer, Transfer::Ready(_))
+            && (work_at_risk(s) || d.natives.values().any(|n| work_at_risk(&n.state)));
+        if !self.work_warning || self.blocked {
+            self.accept_loss = false;
+        }
         if std::mem::take(&mut self.restart)
             && !self.blocked
+            && (!self.work_warning || self.accept_loss)
             && !d.quit
             && let Transfer::Ready(pkg) = &mut self.transfer
             && let Some((v, _)) = &self.offer
@@ -498,8 +518,18 @@ impl Manager {
                     "Finish sending messages and transferring files in all accounts.",
                 )));
             }
+            if self.work_warning && !self.blocked {
+                ui.label(small(t(
+                    "При перезапуске могут пропасть несохранённые черновики или вложения. Проверьте все аккаунты.",
+                    "Unsaved drafts or attachments may be lost on restart. Check all accounts.",
+                )));
+                ui.checkbox(&mut self.accept_loss, t(
+                    "Продолжить без сохранения",
+                    "Continue without saving",
+                ));
+            }
             if ui
-                .add_enabled_ui(!self.blocked, |ui| {
+                .add_enabled_ui(!self.blocked && (!self.work_warning || self.accept_loss), |ui| {
                     kit::row(
                         ui,
                         "refresh-cw",
@@ -804,6 +834,11 @@ mod tests {
         let ctx = Context::default();
         let mut a = App::new(&ctx, false);
         assert!(!busy(&a.state));
+        assert!(!work_at_risk(&a.state));
+        *a.state.chat.drafts.text("room") = "unsaved".into();
+        assert!(work_at_risk(&a.state));
+        a.state.chat.drafts.clear("room");
+        assert!(!work_at_risk(&a.state));
         a.state.qa_download();
         assert!(busy(&a.state));
         assert!(!Options::default().preload);

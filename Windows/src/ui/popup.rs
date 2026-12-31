@@ -325,7 +325,7 @@ impl App {
                             t("Избранные реакции", "Favorite reactions")
                         } else if status {
                             t("Эмодзи статуса", "Status emoji")
-                        } else if target.is_empty() {
+                        } else if target.is_empty() || target.starts_with("draft/") {
                             t("Эмодзи", "Emoji")
                         } else {
                             t("Реакция", "Reaction")
@@ -512,7 +512,16 @@ impl App {
                 if names.is_empty() {
                     ui.label(small(t("Нет подходящих эмодзи", "No matching emoji")));
                 }
+                // A mouse press may share a frame with a long pointer move.
+                // Drag-to-scroll would apply that pre-press delta to the emoji grid.
+                let source = if ui.input(|i| i.any_touches()) {
+                    egui::scroll_area::ScrollSource::ALL
+                } else {
+                    egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                };
                 ScrollArea::vertical()
+                    .scroll_source(source)
                     .id_salt(("emojis", ex.picker_group, query))
                     .max_height((ctx.content_rect().height() - 268.).clamp(66., 276.))
                     .show_rows(ui, 36., names.len().div_ceil(10), |ui, range| {
@@ -536,6 +545,7 @@ impl App {
                                         .posts
                                         .iter()
                                         .chain(&s.chat.results)
+                                        .chain(s.chat.extra.cache.get(&s.chat.split.id).into_iter().flat_map(|t| &t.posts))
                                         .find(|p| p.id == target)
                                         .is_some_and(|p| {
                                             p.reactions().iter().any(|r| {
@@ -610,7 +620,10 @@ impl App {
                         }
                         let id = Id::new(("compose", &s.chat.dm_scope, key));
                         editor::insert(ctx, id, s.chat.drafts.text(key), &format!(":{name}:"));
-                        if key.contains(':') {
+                        if key == s.chat.split.id && key != s.chat.current && s.chat.pinned(key) {
+                            self.focus = false;
+                            s.chat.split.focus = true;
+                        } else if key.contains(':') {
                             s.chat.thread_ui.editor_focus = true
                         } else {
                             self.focus = true
@@ -623,6 +636,7 @@ impl App {
                         .posts
                         .iter()
                         .chain(&s.chat.results)
+                        .chain(s.chat.extra.cache.get(&s.chat.split.id).into_iter().flat_map(|t| &t.posts))
                         .find(|p| p.id == target)
                         .is_some_and(|p| {
                             p.reactions()

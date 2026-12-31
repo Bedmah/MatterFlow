@@ -97,7 +97,7 @@ fn layout(s: &str) -> String {
         })
         .collect()
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Hash)]
 pub struct Identity {
     pub manual:bool,
     pub label: String,
@@ -112,6 +112,9 @@ impl Identity {
     }
 }
 // Accept only surname-first Cyrillic names, never arbitrary whitespace-delimited prose.
+fn validated_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(personal(&String::deserialize(d)?).unwrap_or_default())
+}
 pub fn personal(s: &str) -> Option<String> {
     if s.len() > 256 || s.chars().any(char::is_control) {
         return None;
@@ -161,8 +164,18 @@ pub fn personal(s: &str) -> Option<String> {
             }
         }
     }
+    // A description is free text. For an unfamiliar given name require a
+    // specific patronymic, not just a generic Russian word ending in "-на".
+    static GIVEN: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| include_str!("../assets/names/given.txt").split_whitespace().collect());
+    if !w[1].split('-').all(|name| GIVEN.contains(name))
+        && (w.len() != 3 || !["ович", "евич", "овна", "евна", "ична", "оглы", "кызы"]
+            .iter().any(|e| w[2].ends_with(e)))
+    {
+        return None;
+    }
     if w.len() == 3
-        && !["ич", "на", "оглы", "кызы"]
+        && !["ич", "овна", "евна", "ична", "оглы", "кызы"]
             .iter()
             .any(|e| w[2].ends_with(e))
     {
@@ -226,6 +239,7 @@ pub fn formatted(s: &str, mode: u8) -> String {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Person {
     pub login: String,
+    #[serde(deserialize_with = "validated_name")]
     pub russian: String,
     pub display: String,
     pub alternate: String,
@@ -450,6 +464,14 @@ mod tests {
         ] {
             assert!(personal(bad).is_none(), "{bad}")
         }
+    }
+    #[test]
+    fn reject_free_text_and_short_subqueries() {
+        for s in ["Магазин Запчастей","Резервная Копия Сохранена","Плановая Проверка Выполнена","Техническая Поддержка"] {
+            assert!(personal(s).is_none());
+        }
+        let filter = Select::User("a b sample".into()).filter(true, false).unwrap();
+        assert!(!filter.contains("(&(sn="));
     }
     #[test]
     fn filters_and_minimization() {
@@ -734,11 +756,10 @@ impl Select {
                     } else {
                         for _ in 0..2 {
                             let pair = escape(&w.join(" "));
-                            or += &format!(
-                                "(&(sn={}*)(givenName={}*))(displayName={pair}*)",
-                                escape(w[0]),
-                                escape(w[1])
-                            );
+                            if w.len() == 2 && strength(w[0]) + strength(w[1]) >= 3 {
+                                or += &format!("(&(sn={}*)(givenName={}*))", escape(w[0]), escape(w[1]));
+                            }
+                            or += &format!("(displayName={pair}*)");
                             if desc {
                                 or += &format!("(description={pair}*)")
                             }

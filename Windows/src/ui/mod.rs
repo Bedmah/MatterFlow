@@ -230,9 +230,17 @@ impl Lang {
             Error::Rejected(code) => {
                 return format!("{} · HTTP {code}", t("Запрос отклонён", "Request rejected"));
             }
+            Error::DraftStorage => t(
+                "Не удалось прочитать или сохранить черновики. Скопируйте текст перед выходом.",
+                "Could not read or save drafts. Copy your text before closing.",
+            ),
             Error::Vault => t(
                 "Ошибка Диспетчера учётных данных Windows. Проверьте запись MatterFlow/Session/v1.",
                 "Check Windows Credential Manager entry MatterFlow/Session/v1.",
+            ),
+            Error::FileChanged => t(
+                "Файл изменился. Верните сообщение в черновик и прикрепите файл заново.",
+                "File changed. Restore the draft and reattach the file.",
             ),
             Error::LocalFile => t(
                 "Выберите локальный файл или новое имя для сохранения.",
@@ -427,6 +435,9 @@ pub struct App {
 impl App {
     pub fn new(ctx: &Context, restore: bool) -> Self {
         theme(ctx);
+        // A DPI change and reflow of composer accessories can each invalidate
+        // a pass in the same frame. Extra passes run only on request_discard.
+        ctx.options_mut(|o| o.max_passes = 3usize.try_into().unwrap());
         if restore {
             icons::load_brand(ctx);
         }
@@ -508,6 +519,9 @@ impl App {
         let effective = desired.min(limit);
         if (effective - current).abs() > 0.002 {
             ctx.set_zoom_factor(effective);
+            // egui applies a new zoom at the start of the next pass. Skip
+            // painting one clipped frame when the window shrinks abruptly.
+            ctx.request_discard("fit window scale");
             ctx.request_repaint();
         }
     }
@@ -1086,6 +1100,9 @@ mod tests {
                     .unwrap()
                     .native_pixels_per_point = Some(dpi);
                 let _ = ctx.run(raw, |ctx| app.fit_window(ctx));
+                let painted = ctx.content_rect();
+                assert!(painted.width() >= 649. && painted.height() >= 489.,
+                    "first visible frame: {w} {h} {zoom} {painted:?}");
                 if frame >= 3 {
                     assert!(w / zoom >= 649. && h / zoom >= 489., "{w} {h} {zoom}");
                     assert_eq!(zoom, last);
