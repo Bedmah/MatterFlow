@@ -80,7 +80,7 @@ class ConnectionService:Service(){
    flow.serviceFailed();stopSelf();return START_NOT_STICKY
   }
   if(!flow.alerts||!canNotify()){stopSelf();return START_NOT_STICKY}
-  if(intent==null)flow.resumeService()
+  if(intent==null||intent.action=="restore")flow.resumeService()
   flow.serviceAttached(true)
   if(observer==null){
    runCatching{network.registerDefaultNetworkCallback(callback)}

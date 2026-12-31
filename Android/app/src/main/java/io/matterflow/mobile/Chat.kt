@@ -235,7 +235,7 @@ private val markup=Regex("""(?m)\[([^\[\]\n]+)]\(((?:https?|mattermost)://[^\s)]
   if(deleteTarget==null)del=null
  }
  val canRead=focusedWindow.isWindowFocused&&!more&&selected==null&&reactionTarget==null&&reminderTarget==null&&deleteTarget==null&&v.forward==null
- LaunchedEffect(state,canRead,visible.firstOrNull()?.id,bottom,v.foreground,v.meeting,v.feedBusy,v.jump,v.newer,v.profile,v.picture,v.playback,v.sharing,v.page){
+ LaunchedEffect(state,canRead,visible.firstOrNull()?.id,bottom,v.syncAt,v.foreground,v.meeting,v.feedBusy,v.jump,v.newer,v.profile,v.picture,v.playback,v.sharing,v.page){
   if(canRead&&v.foreground&&v.meeting==null&&!v.feedBusy&&visible.isNotEmpty()&&bottom&&v.jump.isEmpty()&&!v.newer){
    delay(400)
    if(focusedWindow.isWindowFocused&&v.page=="chat"&&v.chat===state&&v.profile==null&&v.picture==null&&v.playback==null&&v.sharing==null&&!v.feedBusy&&

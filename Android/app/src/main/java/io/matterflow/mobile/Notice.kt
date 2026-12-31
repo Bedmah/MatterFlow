@@ -81,6 +81,7 @@ internal class NoticeWindow {
   return item in lines
  }
  fun remove(id:String)=lines.removeAll{it.id==id}
+ fun through(time:Long)=lines.removeAll{it.time in 1..time}
  fun author(id:String,name:String){
   if(name.isNotBlank())lines.replaceAll{if(it.uid==id)it.copy(name=name.snippet(80))else it}
  }

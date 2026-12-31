@@ -133,6 +133,10 @@ class Fixture(context:android.content.Context):Dispatcher(){
  }
  @Volatile var meetingInput:JSONObject?=null
  @Volatile var views=0
+ @Volatile var readFailures=0
+ @Volatile var checkRequests=0
+ @Volatile var collapsedView=false
+ @Volatile var threadResult:JSONObject?=null
  @Volatile var threadAt=0L
  val commentOffsets=mutableListOf<Int>()
  @Volatile var lag=false
@@ -253,7 +257,10 @@ class Fixture(context:android.content.Context):Dispatcher(){
     "channel_id" to id(101),"user_id" to id(2),"last_viewed_at" to (rooms[1].optLong("last_post_at")-180000),
     "msg_count" to if(peerRead)100 else 98))
    path.startsWith("/plugins/")->MockResponse().setResponseCode(403)
-   path.endsWith("/channels/members")->ok(JSONArray(members))
+   path.endsWith("/channels/members")->{
+    checkRequests++
+    if(readFailures>0){readFailures--;MockResponse().setResponseCode(503)}else ok(JSONArray(members))
+   }
    path.endsWith("/channels")->ok(JSONArray(rooms))
    path=="users/ids"->ok(JSONArray(users.filter{it.s("id") in JSONArray(raw).strings()}))
    path=="users/status/ids"->ok(JSONArray(users.mapIndexed{i,u->obj("user_id" to u.s("id"),"status" to if(i%3==0)"away" else "online")}))
@@ -263,8 +270,9 @@ class Fixture(context:android.content.Context):Dispatcher(){
    path.endsWith("/posts/search")->list(posts.filter{it.s("message").contains(b.s("terms"),true)})
    path.endsWith("/members/ids")->ok(JSONArray(JSONArray(raw).strings().mapIndexed{i,u->obj("user_id" to u,"channel_id" to r?.s("id"),"scheme_admin" to (i==0))}))
    path.endsWith("/stats")->ok(obj("member_count" to 6))
-   path=="channels/members/me/view"->{views++;members.find{it.s("channel_id")==b.s("channel_id")}?.put("msg_count",rooms.find{it.s("id")==b.s("channel_id")}?.optInt("total_msg_count")?:100)?.put("mention_count",0);ok()}
+   path=="channels/members/me/view"->{views++;collapsedView=b.optBoolean("collapsed_threads_supported");members.find{it.s("channel_id")==b.s("channel_id")}?.put("msg_count",rooms.find{it.s("id")==b.s("channel_id")}?.optInt("total_msg_count")?:100)?.put("mention_count",0);ok()}
    path.endsWith("/set_unread")->{members.find{it.s("channel_id")==posts.find{it.s("id")==parts[3]}?.s("channel_id")}?.put("msg_count",99);ok()}
+   path.endsWith("/threads")&&threadResult!=null->ok(threadResult!!)
    path.endsWith("/threads")->ok(obj("threads" to JSONArray().put(obj("post" to root,"reply_count" to 1,"unread_replies" to 1))))
    path.endsWith("/thread")->list(posts.filter{it.s("id")==parts[1]||it.s("root_id")==parts[1]})
    path.endsWith("/pinned")->list(posts.filter{it.s("channel_id")==parts[1]&&it.optBoolean("is_pinned")})

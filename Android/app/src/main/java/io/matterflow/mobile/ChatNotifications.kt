@@ -158,6 +158,44 @@ internal class ChatNotifications(private val app:Context) {
   card.group?.let{group->if(cards.values.none{it.group==group&&it.published})nm.cancel(group,6)}
  }
  fun dismiss(tag:String){cards.values.firstOrNull{it.tag==tag}?.let{drop(it,false)}}
+ val pending get()=cards.isNotEmpty()
+ val roots get()=cards.keys.mapNotNull{it.root.takeIf(String::isNotEmpty)}.toSet()
+ fun through(scope:CoroutineScope,ch:String,root:String,at:Long){
+  if(at<=0)return
+  cards.values.filter{it.key.channel==ch&&it.key.root==root}.forEach{card->
+   if(card.lines.through(at)){
+    if(card.lines.messages.isEmpty())drop(card)else queue(scope,card,false)
+   }
+  }
+ }
+ // After process death Android still owns the old notifications. Use an opaque
+ // account-scoped marker, never room IDs or message text in the routing extras.
+ private fun marker(nonce:String,key:Conversation)=android.util.Base64.encodeToString(
+  java.security.MessageDigest.getInstance("SHA-256").digest((nonce+"|"+key.channel+"|"+key.root).toByteArray()),android.util.Base64.NO_WRAP)
+ fun reconcileOrphans(nonce:String,rooms:List<Room>,topics:List<Topic>,extra:Map<Conversation,Long> = emptyMap()){
+  val active=runCatching{nm.activeNotifications}.getOrNull()?:return
+  val old=active.filter{n->n.id==2&&n.tag!=null&&cards.values.none{it.tag==n.tag}}
+  if(old.isEmpty())return
+  val markers=old.mapNotNull{it.notification.extras?.getString("mf.scope")}.toSet()
+  val through=mutableMapOf<String,Long>()
+  for(r in rooms){
+   val m=marker(nonce,Conversation(r.id,""))
+   if(m in markers)through[m]=if(r.muted||r.push=="none")Long.MAX_VALUE else if(r.unread==0)maxOf(r.seen,r.time)else r.seen
+  }
+  for(topic in topics){
+   val m=marker(nonce,Conversation(topic.root.ch,topic.root.id))
+   if(m in markers)through[m]=if(topic.unread==0)maxOf(topic.lastReply,topic.viewed)else topic.viewed
+  }
+  extra.forEach{(key,edge)->through[marker(nonce,key)]=edge}
+  val removed=old.filter{n->
+   val m=n.notification.extras?.getString("mf.scope")
+   m==null||n.notification.`when`<=(through[m]?:-1L)
+  }
+  removed.forEach{nm.cancel(it.tag,2)}
+  active.filter{it.id==6&&it.tag!=null}.forEach{g->
+   if(active.none{it.id==2&&it !in removed&&it.notification.group==g.tag})nm.cancel(g.tag,6)
+  }
+ }
  fun readThread(root:String){cards.values.filter{it.key.root==root}.forEach{drop(it)}}
  fun clear(channel:String,root:String?=null){
   cards.values.filter{it.key.channel==channel&&(root==null||it.key.root==root)}.forEach{drop(it)}
@@ -176,8 +214,8 @@ internal class ChatNotifications(private val app:Context) {
   }
  }
  // The server can confirm a count without revealing which individual posts mentioned us.
- fun mentionSummary(scope:CoroutineScope,nonce:String,room:Room,mode:NoticeMode,silent:Boolean=false,look:NoticeLook=NoticeLook(),account:String?=null){
-  val key=look.grouping.key(room.id,"",":mentions")
+ fun mentionSummary(scope:CoroutineScope,nonce:String,room:Room,mode:NoticeMode,silent:Boolean=false,look:NoticeLook=NoticeLook(),account:String?=null,root:String=""){
+  val key=look.grouping.key(room.id,root,":mentions")
   val previous=cards[key]
   if(previous?.lines?.messages?.any{it.id==":mentions"&&it.time>=room.time}==true)return
   val title=if(mode==NoticeMode.FULL&&look.title)room.title.take(80).ifBlank{"Канал"} else null
@@ -299,6 +337,7 @@ internal class ChatNotifications(private val app:Context) {
   val result=Notification.Builder(app,if(card.silent)QUIET_CHANNEL else CHAT_CHANNEL).setSmallIcon(R.drawable.notice)
    .setCategory(Notification.CATEGORY_MESSAGE).setVisibility(if(card.look.secret)Notification.VISIBILITY_SECRET else Notification.VISIBILITY_PRIVATE)
    .setPublicVersion(safe).setAutoCancel(true).setContentIntent(pi).setDeleteIntent(dismiss)
+   .addExtras(android.os.Bundle().apply{putString("mf.scope",marker(card.nonce,card.key))})
    .setOnlyAlertOnce(!ring).setWhen(lines.last().time)
   card.group?.let{result.setGroup(it).setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)}
   if(card.mode.identify)card.account?.let{result.setSubText(it)}

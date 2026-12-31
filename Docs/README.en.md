@@ -8,7 +8,7 @@ Chat, follow threads and organize your conversations in folders. Windows and mac
 
 <p>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/MatterFlow-0.2.7-Setup-x64.exe"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/v0.2.7/Assets/Badges/download-en.svg" width="270" alt="Download for Windows · 0.2.7 Beta · x64 · EXE"></a>
-<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk"><img src="../Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.5 Beta · Android 9+ · APK"></a>
+<a href="https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/MatterFlow-0.0.6.apk"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/android-v0.0.6/Assets/Badges/download-en-android.svg" width="270" alt="Download for Android · 0.0.6 Beta · Android 9+ · APK"></a>
 <a href="https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/MatterFlow-0.0.5-universal.zip"><img src="https://raw.githubusercontent.com/Bedmah/MatterFlow/macos-v0.0.5/Assets/Badges/download-en-macos.svg" width="270" alt="Download for macOS · 0.0.5 Beta · Intel + Apple Silicon · ZIP"></a>
 <br>
 <a href="#macos-12"><img src="../Assets/Badges/icon-macos.svg" width="22" height="22" align="absmiddle" alt="Installation on macOS"></a>&nbsp;<strong>macOS</strong> · The ZIP includes the installer and a guide. <a href="#macos-12">Can’t open the installer?</a>
@@ -55,13 +55,13 @@ MatterFlow is an independent alternative to Mattermost Desktop. The native Matte
 
 The table describes Mattermost. [eXpress features](Windows/EXPRESS.md) depend on the web client and your organization's settings.
 
-## Android 0.0.5 Beta
+## Android 0.0.6 Beta
 
-Press and hold an avatar to preview messages and attachments without marking the chat as read. Keep a second chat one tap away or view both conversations side by side on a wide screen. If your server has the compatible plugin, you can start a Kontur.Talk meeting from a chat or thread.
+Read a chat on your computer? Once MatterFlow syncs with Mattermost, your phone clears the notification and updates the unread count. Thread replies are tracked separately. After a connection loss, the app checks for missed messages.
 
 <p align="center"><img src="Screenshots/Android/chats-005.png" width="30%" alt="Chat list and unread counts"> <img src="Screenshots/Android/preview-005.png" width="30%" alt="Chat preview without marking messages as read"> <img src="Screenshots/Android/second-chat-005.png" width="30%" alt="Quick access to a second chat"></p>
 
-**Updating from 0.0.4?** Open Settings → Updates or [download the APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk) and install it over the existing app.
+**Updating from 0.0.5?** Open Settings → Updates or [download the APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/MatterFlow-0.0.6.apk) and install it over the existing app.
 
 ## macOS 0.0.5 Beta
 
@@ -88,7 +88,7 @@ Choose the [DEB](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0
 | Platform | Release | Source | Verification |
 | --- | --- | --- | --- |
 | Windows x64 | [0.2.7 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/v0.2.7) | [Rust](../Windows/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/v0.2.7/SBOM.json) |
-| Android 9+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/SBOM.json) |
+| Android 9+ | [0.0.6 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.6) | [Kotlin](../Android/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/SBOM.json) |
 | macOS 12+ | [0.0.5 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/macos-v0.0.5) | [Rust](../macOS/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/macos-v0.0.5/SHA256SUMS.txt) |
 | Linux x86-64 | [0.0.2 Beta](https://github.com/Bedmah/MatterFlow/releases/tag/linux-v0.0.2) | [Rust](../Linux/) | [SHA-256](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SHA256SUMS.txt) · [SBOM](https://github.com/Bedmah/MatterFlow/releases/download/linux-v0.0.2/SBOM.json) |
 
@@ -106,7 +106,7 @@ The updater verifies the signed manifest and the SHA-256 digest. The application
 
 ### Android 9+
 
-[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.5/MatterFlow-0.0.5.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.5)
+[Download the signed APK](https://github.com/Bedmah/MatterFlow/releases/download/android-v0.0.6/MatterFlow-0.0.6.apk) and open it on your phone. Background notifications are optional. [Android guide and source](../Android/) · [Release notes](https://github.com/Bedmah/MatterFlow/releases/tag/android-v0.0.6)
 
 ### macOS 12+
 

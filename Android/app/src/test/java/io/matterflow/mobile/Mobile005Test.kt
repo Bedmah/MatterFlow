@@ -70,7 +70,10 @@ class Mobile005Test {
   assertTrue(runCatching{webClientsInput("https://pw@one.example")}.isFailure)
  }
  @Test fun androidUpdateOnly(){
-  assertEquals("0.0.5",BuildConfig.VERSION_NAME)
+  assertEquals("0.0.6",BuildConfig.VERSION_NAME)
+  assertEquals(26,BuildConfig.VERSION_CODE)
+  assertTrue(newerVersion(BuildConfig.VERSION_NAME,"0.0.5"))
+  assertFalse(newerVersion("0.0.5",BuildConfig.VERSION_NAME))
   assertTrue(newerVersion("0.0.5","0.0.4"))
   assertFalse(newerVersion("0.0.4","0.0.5"))
   assertEquals("0.0.5",androidVersion("windows - \"0.2.6\"\nandroid - \"0.0.5\""))

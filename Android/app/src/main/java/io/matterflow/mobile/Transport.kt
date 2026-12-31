@@ -32,7 +32,7 @@ fun origin(input:String,lab:Boolean=false):String {
  require(u.isHttps || (lab&&Lab.testing&&u.toString().trimEnd('/')==Lab.base))
  return u.toString().trimEnd('/')
 }
-class Remote(val status:Int):IOException()
+class Remote(val status:Int,val retryMillis:Long=0):IOException()
 class Limit:IOException()
 fun problem(t:Throwable)=when(t) {
  is FolderConflict->"Папки изменились. Проверьте список и повторите действие."
@@ -166,7 +166,10 @@ class Api(val base:String,private var token:String="",private val jira:Boolean=f
   val pending=client.newCall(req)
   if(timeoutSeconds>0)pending.timeout().timeout(timeoutSeconds,TimeUnit.SECONDS)
   val r=pending.execute()
-  if(!r.isSuccessful){r.close();throw Remote(r.code)}
+  if(!r.isSuccessful){
+   val wait=r.header("Retry-After")?.toLongOrNull()?.coerceIn(0,86400)?.times(1000L)?:0L
+   r.close();throw Remote(r.code,wait)
+  }
   return r
  }
  private fun Response.bytes(limit:Int):ByteArray {
@@ -255,10 +258,10 @@ fun person(o:JSONObject):Person {
  return Person(o.getString("id"),username,(o.s("first_name")+" "+o.s("last_name")).trim().ifBlank{username},o.s("position"),o.s("email"),o.s("nickname"),mood(o.o("props")),userZone(o.o("timezone")),!o.optBoolean("is_bot")&&o.o("props").optBoolean("show_last_active",true),o.s("first_name"),o.s("last_name"),o.optBoolean("is_bot"),o.optLong("delete_at")>0)
 }
 data class Room(val id:String,val kind:String,val name:String,val title:String,val time:Long,val peer:String,val unread:Int,val mentions:Int,val seen:Long,val muted:Boolean,val admin:Boolean,val header:String,val purpose:String,val push:String,val rootTime:Long=0)
-fun room(c:JSONObject,m:JSONObject,me:String):Room {
+fun room(c:JSONObject,m:JSONObject,me:String,flatDM:Boolean=true):Room {
  val type=c.s("type")
  val peer=if(type=="D") c.s("name").split("__").firstOrNull{it!=me}?:me else ""
- val root=c.optLong("total_msg_count_root")>0&&m.has("msg_count_root")&&type!="D"
+ val root=c.optLong("total_msg_count_root")>0&&m.has("msg_count_root")&&!inlineEnabled(flatDM,type)
  val total=c.optLong(if(root)"total_msg_count_root" else "total_msg_count")
  val read=m.optLong(if(root)"msg_count_root" else "msg_count")
  val mentions=m.optInt(if(root)"mention_count_root" else "mention_count")
@@ -296,14 +299,16 @@ data class Session(val base:String,val key:String,val user:Person,val team:Strin
  val scope get()=java.security.MessageDigest.getInstance("SHA-256").digest(base.toByteArray()).joinToString(""){"%02x".format(it)}+"_"+user.id+"_"
  fun encoded()=obj("base" to base,"token" to key,"id" to user.id,"username" to user.login,"first_name" to user.first,"last_name" to user.last,"is_bot" to user.bot,"team" to team,"embedded_root" to embedded)
 }
-fun Api.loadRooms(team:String,me:String):Pair<List<Room>,List<Folder>?> {
+fun Api.loadRooms(team:String,me:String,flatDM:Boolean=true,sidebarNeeded:Boolean=true):Pair<List<Room>,List<Folder>?> {
  val url="users/me/teams/"+team.seg()+"/channels"
  val channels=array(url).filter{c->
   c.optLong("delete_at")==0L&&(c.s("type") in listOf("D","G")||c.s("team_id").ifBlank{team}==team)
  }.distinctBy{it.s("id")}
- val members=array(url+"/members").filter{it.s("user_id").ifBlank{me}==me}.associateBy{it.s("channel_id")}
- val rooms=channels.filter{members.containsKey(it.s("id"))}.map{room(it,members.getValue(it.s("id")),me)}
+ val rows=array(url+"/members").filter{it.s("user_id")==me}
+ val members=rows.associateBy{it.s("channel_id")}
+ if(members.size!=rows.size)throw IOException("Ambiguous channel memberships")
+ val rooms=channels.filter{members.containsKey(it.s("id"))}.map{room(it,members.getValue(it.s("id")),me,flatDM)}
  if(channels.size!=rooms.size)throw IOException("Missing channel memberships")
- val folders=runCatching{sidebar(get(url+"/categories"),me,team)}.getOrNull()
+ val folders=if(sidebarNeeded)runCatching{sidebar(get(url+"/categories"),me,team)}.getOrNull()else null
  return rooms to folders
 }

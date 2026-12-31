@@ -93,9 +93,17 @@ import androidx.compose.ui.graphics.Color
  OptionGroup("Фоновая работа"){
   CheckLine(v.alerts,if(v.alerts)"Фоновые уведомления включены" else "Уведомления в фоне выключены","Включите их в настройках MatterFlow")
   if(v.alerts)CheckLine(v.background,if(v.background)"Служба работает" else "Служба не запущена","Проверьте разрешения и ограничения Android")
+  if(v.alerts){
+   val scheduled=remember(now,v.background){NoticeBackup.scheduled(ctx)}
+   CheckLine(scheduled,if(scheduled)"Резервная проверка включена" else "Резервная проверка недоступна","Проверьте разрешения и повторите проверку")
+   Line("При перезагрузке телефона связь восстанавливается после разблокировки, если Android разрешает запуск.",M.padding(horizontal=16.dp,vertical=6.dp),13,sub,n=4)
+  }
   Line(if(v.connectionHidden)"Уведомление о связи скрыто" else "Уведомление о связи включено",M.padding(16.dp),13,sub,n=2)
  }
  OptionGroup("Подключение MatterFlow"){
+  val sync=if(v.syncAt>0)"Последняя сверка · "+stamp(v.syncAt,"dd.MM HH:mm:ss") else "Ожидаем первую сверку"
+  Line(sync,M.padding(horizontal=16.dp,vertical=8.dp),14,sub,n=2)
+  if(v.syncProblem)Line("Сверка отложена. Повторим при восстановлении связи.",M.padding(horizontal=16.dp),13,sub,n=3)
   CheckLine(v.live,if(v.live)"Есть связь с сервером" else "Нет постоянной связи","Проверьте сеть и доступность сервера")
  }
  OptionGroup("Энергосбережение"){
@@ -111,7 +119,7 @@ import androidx.compose.ui.graphics.Color
   Line("Содержимое · "+if(v.limitedPreview)"скрыто сервером" else v.effectiveMode.label,M.padding(16.dp),14,sub,n=3)
  }
  OptionGroup("Последняя проверка · "+stamp(now,"HH:mm:ss")){
-  TextButton({now=System.currentTimeMillis();result="";v.checkPermission()}){Text("Проверить снова")}
+  TextButton({now=System.currentTimeMillis();result="";v.verifyConnection()}){Text("Проверить снова")}
   TextButton({now=System.currentTimeMillis();result=if(ctx.simpleNotice("Проверка уведомлений на этом устройстве",5))"Передано Android. Проверьте баннер или шторку." else "Не удалось передать. Проверьте разрешения Android."}){Text("Тестовое уведомление")}
   if(result.isNotEmpty())Line(result,M.padding(16.dp),14,sub,n=4)
  }

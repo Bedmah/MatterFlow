@@ -63,6 +63,7 @@ class OfflineDialogTest {
   for(key in listOf("sideId","peekId","jump","divider","feedError","error"))f.state(key,"")
   for(key in listOf("feedBusy","more","newer","flatDM","loadFailed"))f.state(key,false)
   for(key in listOf("eventMode","tailRequest"))f.inject(key+"\$delegate",mutableIntStateOf(0))
+  f.inject("fence",ReadFence())
   f.state("sideRows",emptyList<Post>())
   return f
  }
